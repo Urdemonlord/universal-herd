@@ -22,7 +22,7 @@ use herd_daemon::{DaemonState, serve};
 use herd_protocol::{Request, Response};
 use hickory_proto::{
     op::ResponseCode,
-    rr::{Name, RData, Record, RecordType, rdata::A},
+    rr::{Name, RData, Record, RecordType, rdata::A, rdata::SOA},
 };
 use hickory_resolver::{
     TokioResolver,
@@ -114,7 +114,8 @@ fn dns_client(port: u16) -> TokioResolver {
 
 /// The fake upstream: answers `example.com` A with a fixed IP,
 /// NOERROR with no records for other types on that name, NXDOMAIN
-/// for everything else. TCP only; the daemon's forwarder is TCP.
+/// with an SOA record for everything else. TCP only; the daemon's
+/// forwarder is TCP.
 struct FakeUpstream;
 
 #[async_trait]
@@ -143,7 +144,34 @@ impl RequestHandler for FakeUpstream {
             let response = builder.build_no_records(metadata);
             response_handler.send_response(response).await.expect("fake upstream send")
         } else {
-            let response = builder.error_msg(&request.metadata, ResponseCode::NXDomain);
+            // NXDOMAIN with an SOA record in the authority section,
+            // like a real upstream: the daemon's forwarder must
+            // preserve both the code and the SOA, not flatten the
+            // answer to SERVFAIL. `build` keeps the metadata as
+            // given, so the NXDOMAIN code is set explicitly here;
+            // without it the response would go out as NOERROR.
+            let soa = Record::from_rdata(
+                "example.".parse().unwrap(),
+                60,
+                RData::SOA(SOA::new(
+                    "ns.example.".parse().unwrap(),
+                    "hostmaster.example.".parse().unwrap(),
+                    1,
+                    3600,
+                    600,
+                    86400,
+                    60,
+                )),
+            );
+            let mut metadata = metadata;
+            metadata.response_code = ResponseCode::NXDomain;
+            let response = builder.build(
+                metadata,
+                std::iter::empty(),
+                std::iter::empty(),
+                std::iter::once(&soa),
+                std::iter::empty(),
+            );
             response_handler.send_response(response).await.expect("fake upstream send")
         }
     }
@@ -270,13 +298,32 @@ async fn dns_answers_forward_and_doctor() {
     assert!(debug.contains("NoError"), "{debug}");
     assert!(!debug.contains("NXDomain"), "{debug}");
     assert!(!debug.contains("ServFail"), "{debug}");
-    // Unlinked .test names are NXDOMAIN, not a silent failure.
-    assert!(lookup("other.test").await.is_err());
-    assert!(lookup("notweb.test").await.is_err());
+    // Unlinked .test names are NXDOMAIN, not a silent failure:
+    // the error itself must carry NXDOMAIN, not SERVFAIL or a
+    // timeout, or the assertion would pass for a broken server
+    // too. Same pattern as the AAAA check above.
+    for name in ["other.test", "notweb.test"] {
+        let error =
+            resolver.lookup(name.parse::<Name>().unwrap(), RecordType::A).await.unwrap_err();
+        let debug = format!("{error:?}");
+        assert!(debug.contains("NXDomain"), "{debug}");
+        assert!(!debug.contains("ServFail"), "{debug}");
+    }
     // Non-.test names are forwarded to the fake upstream.
     let ips: Vec<IpAddr> = lookup("example.com").await.unwrap().iter().collect();
     assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
-    assert!(lookup("unknown.example").await.is_err());
+    // A forwarded NXDOMAIN keeps its code and its SOA record:
+    // the upstream answers NXDOMAIN with an SOA, so the client
+    // must see NXDOMAIN (not SERVFAIL) and the SOA must survive
+    // the forward.
+    let error = resolver
+        .lookup("unknown.example".parse::<Name>().unwrap(), RecordType::A)
+        .await
+        .unwrap_err();
+    let debug = format!("{error:?}");
+    assert!(debug.contains("NXDomain"), "{debug}");
+    assert!(!debug.contains("ServFail"), "{debug}");
+    assert!(error.into_soa().is_some(), "upstream SOA was not preserved: {debug}");
 
     // A link made after the server started is answered at once:
     // no reload step, the handler reads the store per request.
@@ -335,6 +382,13 @@ async fn dns_answers_forward_and_doctor() {
     let dns_status = client.ok("dns.status", json!({})).await;
     assert_eq!(dns_status["running"], false);
 
+    // A fresh resolver has no cached answer: the stopped server
+    // must fail the lookup. (The shared `resolver` above looked
+    // up web.test minutes ago and would still answer from its
+    // TTL-60 cache, so it cannot prove anything here.)
+    let fresh = dns_client(dns_port);
+    assert!(fresh.lookup_ip("web.test".parse::<Name>().unwrap()).await.is_err());
+
     // -32010 when the port is already taken (checked while the
     // DNS server is stopped, so the bind is the only failure).
     let taken_port = free_port().await;
@@ -350,7 +404,10 @@ async fn dns_answers_forward_and_doctor() {
     assert!(message.contains("Address already in use"), "{message}");
     drop(_holder);
 
-    // Restart after stop works.
+    // Restart after stop works. A fresh resolver proves the
+    // restarted server answers: the shared `resolver` above
+    // looked up web.test before the stop and would answer from
+    // its TTL-60 cache even if the restart had failed.
     let restarted = client
         .ok(
             "dns.start",
@@ -362,22 +419,41 @@ async fn dns_answers_forward_and_doctor() {
         )
         .await;
     assert_eq!(restarted["running"], true);
-    let ips: Vec<IpAddr> = lookup("web.test").await.unwrap().iter().collect();
+    let fresh = dns_client(dns_port);
+    let ips: Vec<IpAddr> =
+        fresh.lookup_ip("web.test".parse::<Name>().unwrap()).await.unwrap().iter().collect();
     assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]);
 
-    // Install/uninstall shape: in the sandbox there is no
-    // resolvectl, so install fails -32010 with a clear message.
-    // On a machine with systemd-resolved it may succeed instead;
-    // either way the result is a shaped answer, never a crash.
+    // Live install/uninstall is opt-in (HERD_TEST_LIVE_RESOLVER=1):
+    // with privilege these RPCs change the host resolver settings
+    // without restoring the previous state, so the default test
+    // never touches the host resolver. In CI the calls fail
+    // -32010 before any mutation (no privilege), so the opt-in
+    // run is safe there; on a privileged dev machine it is a
+    // deliberate choice. A fully injected resolver backend, so
+    // the default test could cover the success path too, is out
+    // of scope for this round.
+    if std::env::var("HERD_TEST_LIVE_RESOLVER").is_ok() {
+        live_install_uninstall(&mut client).await;
+    }
+
+    client.ok("dns.stop", json!({})).await;
+    upstream_token.cancel();
+    fs::remove_dir_all(base).unwrap();
+}
+
+/// The live install/uninstall shape, only called when
+/// HERD_TEST_LIVE_RESOLVER=1 (see the call site). In the sandbox
+/// there is no resolvectl, so install fails -32010 with a clear
+/// message. On a machine with systemd-resolved it may succeed
+/// instead; either way the result is a shaped answer, never a
+/// crash.
+async fn live_install_uninstall(client: &mut Client) {
     let install = client.call("dns.install", json!({})).await;
     match install.error {
         Some(error) => {
             assert_eq!(error.code, -32010, "{}", error.message);
-            assert!(
-                error.message.contains("resolvectl") || error.message.contains("privilege"),
-                "{}",
-                error.message
-            );
+            assert!(install_error_matches(&error.message), "{}", error.message);
         }
         None => {
             assert_eq!(install.result.unwrap()["installed"], true);
@@ -390,8 +466,23 @@ async fn dns_answers_forward_and_doctor() {
             assert_eq!(uninstall.result.unwrap()["installed"], false);
         }
     }
+}
 
-    client.ok("dns.stop", json!({})).await;
-    upstream_token.cancel();
-    fs::remove_dir_all(base).unwrap();
+/// The install failure message must name the mechanism or the
+/// privilege problem on every platform: "resolvectl" on Linux,
+/// "privilege" on macOS, "elevated" on Windows (the Windows
+/// installer reports "Registration needs an elevated
+/// PowerShell").
+fn install_error_matches(message: &str) -> bool {
+    message.contains("resolvectl") || message.contains("privilege") || message.contains("elevated")
+}
+
+#[test]
+fn install_error_message_matches_every_platform() {
+    assert!(install_error_matches("systemd-resolved (resolvectl) was not found"));
+    assert!(install_error_matches("Registration needs privilege: run as root"));
+    assert!(install_error_matches(
+        "Registration needs an elevated PowerShell: run PowerShell as Administrator"
+    ));
+    assert!(!install_error_matches("something else went wrong"));
 }

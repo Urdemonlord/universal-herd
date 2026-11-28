@@ -26,7 +26,12 @@ measured as a 10s SERVFAIL when the upstream is dead; 2s x 1
 fails fast for a local forwarder. TCP forwarding measured a 1ms
 median in the spike. The server itself still binds UDP 53 as
 well as TCP 53, but DNS-over-UDP could not be tested in the
-sandbox (see Limits).
+sandbox (see Limits). An upstream negative answer is preserved,
+not flattened to SERVFAIL: NXDOMAIN and NOERROR-with-no-records
+keep their response code, their authority records, and their SOA
+record, so a client can tell "no such name" from "the upstream
+is dead". Only a transport failure (timeout, refused connection)
+becomes SERVFAIL.
 
 ## Methods
 
@@ -50,6 +55,14 @@ upstream is the first nameserver in `/etc/resolv.conf`
   the message says to pass `params.upstream` explicitly.
 - `-32602` for an out-of-range port or an upstream that is not
   an IP address.
+
+Validation order: the port, the explicit upstream, the upstream
+port, and the already-running check all run before the system
+upstream is resolved. That order matters on a machine with no
+system resolver (Windows): a second start reports "already
+running" and a bad upstream port reports -32602, instead of
+both being masked by "cannot determine the system DNS
+resolver".
 
 `--port` and `--upstream-port` are test/dev escape hatches;
 resolvers query port 53, so production use is port 53.
@@ -76,13 +89,22 @@ explicit stop first.
 ### `dns.install`
 
 Params: none. Registers the OS resolver so `*.test` queries
-reach this daemon. Linux: `resolvectl dns lo 127.0.0.1` +
-`resolvectl domain lo ~test`. macOS: writes
+reach this daemon. Linux: creates a dummy interface named
+`herd-dns` (`ip link add herd-dns type dummy`, then `ip link
+set herd-dns up`) and points it at the daemon (`resolvectl dns
+herd-dns 127.0.0.1`, `resolvectl domain herd-dns ~test`). A
+dummy interface is used because systemd-resolved refuses DNS
+settings on the loopback interface: `resolvectl dns lo ...`
+fails with "Link lo is loopback device", and no privilege
+bypasses it. The `ip` command must exist (`iproute2`); without
+it install fails -32010 with a clear message. macOS: writes
 `/etc/resolver/test` (`nameserver 127.0.0.1`) and nudges
-mDNSResponder. Windows: `Add-DnsClientNrptRule -Namespace
-".test" -NameServers "127.0.0.1" -DisplayName "Herd"` in an
-elevated PowerShell. Returns `{"installed": true, "method":
-"resolvectl", "detail": "..."}`. Errors:
+mDNSResponder; the suggested recovery command creates the
+directory first (`sudo mkdir -p /etc/resolver`). Windows:
+`Add-DnsClientNrptRule -Namespace ".test" -NameServers
+"127.0.0.1" -DisplayName "Herd"` in an elevated PowerShell.
+Returns `{"installed": true, "method": "resolvectl",
+"detail": "..."}`. Errors:
 
 - `-32010` when the OS mechanism is not available (no
   `resolvectl` on a system without systemd-resolved) or the
@@ -98,11 +120,16 @@ that is still an open product decision (plan section 10).
 ### `dns.uninstall`
 
 Params: none. Removes the registration: Linux `resolvectl
-revert lo`, macOS removes `/etc/resolver/test`, Windows
-removes the Herd NRPT rule. Returns `{"installed": false,
-"method": "resolvectl", "detail": "..."}`. Idempotent: a
-missing registration is not an error on macOS (the file is
-simply absent).
+revert herd-dns` and then `ip link del herd-dns` (tolerated
+when the interface is already gone), macOS removes
+`/etc/resolver/test`, Windows removes the Herd NRPT rule.
+Returns `{"installed": false, "method": "resolvectl",
+"detail": "..."}`. Idempotent: a missing registration is not
+an error on macOS (the file is simply absent). On macOS only a
+missing file is a silent success; any other removal failure
+(a root-owned file the daemon cannot remove) is reported as
+-32010 with the privileged removal command, instead of
+claiming success while macOS keeps using the registration.
 
 ### `system.doctor`
 
@@ -116,7 +143,7 @@ cannot be detected is `unknown`, never a guessed yes.
    "direct_answer": "ok",
    "direct_detail": "api.test resolves to 127.0.0.1 via the Herd DNS server",
    "resolver_registered": "no",
-   "registration_detail": "resolvectl: lo does not route ~test to 127.0.0.1; run `herd dns install`",
+   "registration_detail": "resolvectl: herd-dns does not route ~test to 127.0.0.1; run `herd dns install`",
    "system_resolves": "no",
    "system_detail": "api.test does not resolve through the system resolver"
  },
@@ -129,7 +156,7 @@ cannot be detected is `unknown`, never a guessed yes.
   daemon's own DNS port and looks up the first linked domain
   (sorted). `ok` / `fail` / `not_running` / `no_domain`.
 - DNS, registration: Linux reads the live `resolvectl domain
-  lo` / `resolvectl dns lo` settings; macOS reads
+  herd-dns` / `resolvectl dns herd-dns` settings; macOS reads
   `/etc/resolver/test`; Windows reports `unknown` (NRPT
   detection is not implemented yet).
 - DNS, end to end: the first linked domain is resolved through
@@ -139,8 +166,12 @@ cannot be detected is `unknown`, never a guessed yes.
 - CA: `exists` is whether `certs/ca.crt` exists. `trusted` on
   Linux checks whether the Debian/Ubuntu bundle
   `/etc/ssl/certs/ca-certificates.crt` contains the CA text;
-  on macOS it asks the System keychain; on Windows it is
-  `unknown`. Trust installation itself is PR-3.
+  on macOS it asks the System keychain and compares the found
+  certificate with the current CA (PEM body), so an older Herd
+  CA in the keychain does not report the current one as
+  trusted; a mismatch reports `no`, and only a CA file that
+  cannot be read reports `unknown`. On Windows it is `unknown`.
+  Trust installation itself is PR-3.
 
 ## CLI
 
@@ -155,12 +186,18 @@ herd doctor
 
 ## Testing
 
-- Unit tests in `crates/herd-daemon/src/dns.rs` (10 tests):
+- Unit tests in `crates/herd-daemon/src/dns.rs` (20 tests):
   local answers (exact, subdomain, child link beats parent),
   NXDOMAIN for unlinked `.test` names, non-`.test` names not
   answered locally, case-insensitive and trailing-dot matching,
   suffix lookalikes, `resolv.conf` first-nameserver parsing,
-  and the forwarder timeout (2s) and attempts (1).
+  the forwarder timeout (2s) and attempts (1), upstream
+  negative answers kept (NXDOMAIN/NOERROR with SOA and
+  authorities, transport failure stays SERVFAIL), the Linux
+  dummy-interface install/uninstall sequences against fake
+  `ip`/`resolvectl` shims, macOS uninstall outcomes (removed,
+  missing, other errors reported), and PEM identity matching
+  for the macOS CA trust check.
 - Integration test `crates/herd-daemon/tests/dns_pr2.rs`: a
   real daemon on a port 0 listener, a fake upstream DNS server
   (a second hickory server in the test) answering
@@ -174,6 +211,16 @@ herd doctor
   127.0.0.1 to 127.0.0.2 fails 5 unit tests; restoring the
   hickory defaults (5s timeout, 2 attempts) fails the
   forwarder tuning test. Both reverted green.
+- The live install/uninstall part of the integration test only
+  runs with `HERD_TEST_LIVE_RESOLVER=1`. Without it the test
+  never touches the host resolver: on a privileged machine the
+  real `dns.install` would change resolver state without
+  restoring it, so the live step is opt-in. The error-message
+  contract for install is checked on every run by a unit test
+  that accepts the Linux/macOS substrings ("resolvectl",
+  "privilege") and the Windows one ("elevated"). Replacing the
+  live step with an injected resolver backend is out of scope
+  for this PR; the opt-in gate is the honest fix for now.
 - Smoke test (manual, real daemon + CLI + dig, no resolver
   registration): `herd dns start --port 15353` then `dig
   @127.0.0.1 -p 15353 web.test A +tcp` answers 127.0.0.1.
@@ -201,7 +248,10 @@ must be spawned async, never with a blocking wait.
 - Resolver registration per OS is implemented but not verified
   live: the sandbox has no `resolvectl` and no systemd-resolved,
   and there is no macOS or Windows here. `dns.install` on this
-  machine fails -32010 with a clear message, as designed.
+  machine fails -32010 with a clear message, as designed. The
+  Linux dummy-interface registration (`herd-dns`) has never
+  been tried on a real machine with systemd-resolved; it must
+  be verified live before PR-2 merges.
 - No setuid/sudo helper: install/uninstall run the OS command
   directly and fail clearly without privilege. The helper is an
   open product decision (plan section 10).

@@ -41,12 +41,12 @@ use crate::{
 use async_trait::async_trait;
 use hickory_proto::{
     op::{Header, HeaderCounts, ResponseCode},
-    rr::{RData, Record, RecordType, rdata::A},
+    rr::{RData, Record, RecordType, rdata::A, rdata::SOA},
 };
 use hickory_resolver::{
     TokioResolver,
     config::{ConnectionConfig, NameServerConfig, ResolverConfig},
-    net::runtime::TokioRuntimeProvider,
+    net::{DnsError, NetError, runtime::TokioRuntimeProvider},
 };
 use hickory_server::{
     net::runtime::Time,
@@ -212,17 +212,60 @@ impl RequestHandler for HerdDnsHandler {
         }
 
         // Everything else: forward to the upstream resolver.
+        // A negative upstream answer keeps its response code
+        // and its authority records; only a transport failure
+        // becomes SERVFAIL.
         match self.resolver.lookup(query.name().clone(), qtype).await {
             Ok(lookup) => {
                 let answers: Vec<Record> = lookup.answers().to_vec();
                 let response = builder.build(metadata, answers.iter(), &[], &[], &[]);
                 send(response_handler, request, response).await
             }
-            Err(_) => {
-                let response = builder.error_msg(&request.metadata, ResponseCode::ServFail);
-                send(response_handler, request, response).await
-            }
+            Err(error) => match negative_response_parts(&error) {
+                Some((code, soa, authorities)) => {
+                    let mut metadata = metadata;
+                    metadata.response_code = code;
+                    let soa_record = soa.map(|record| {
+                        Record::from_rdata(
+                            record.name.clone(),
+                            record.ttl,
+                            RData::SOA(record.data.clone()),
+                        )
+                    });
+                    let response = builder.build(
+                        metadata,
+                        std::iter::empty(),
+                        authorities.iter(),
+                        soa_record.iter(),
+                        std::iter::empty(),
+                    );
+                    send(response_handler, request, response).await
+                }
+                None => {
+                    let response = builder.error_msg(&request.metadata, ResponseCode::ServFail);
+                    send(response_handler, request, response).await
+                }
+            },
         }
+    }
+}
+
+/// The parts of an upstream negative answer worth preserving:
+/// its response code, its SOA record, and its authority
+/// records. `None` when the error is not a negative answer (a
+/// transport failure, a timeout, a refused connection), which
+/// stays SERVFAIL. Split out so the mapping is unit-testable
+/// without a live upstream.
+type NegativeResponse<'a> = Option<(ResponseCode, Option<&'a Record<SOA>>, &'a [Record])>;
+
+fn negative_response_parts(error: &NetError) -> NegativeResponse<'_> {
+    match error {
+        NetError::Dns(DnsError::NoRecordsFound(no_records)) => Some((
+            no_records.response_code,
+            no_records.soa.as_deref(),
+            no_records.authorities.as_deref().unwrap_or_default(),
+        )),
+        _ => None,
     }
 }
 
@@ -350,6 +393,71 @@ fn run_command(program: &str, args: &[&str]) -> Result<String, String> {
     Err(format!("{program} {} failed: {detail}", args.join(" ")))
 }
 
+/// Name of the dummy interface the Linux resolver
+/// registration uses. systemd-resolved refuses DNS settings on
+/// the loopback link (`lo` is rejected as a loopback device by
+/// `verify_unmanaged_link`, and root cannot bypass that check),
+/// so the registration lives on this dummy link instead. The
+/// link carries no traffic; it only gives resolvectl a
+/// non-loopback link to attach the 127.0.0.1 DNS server and the
+/// `~test` routing domain to.
+#[cfg(target_os = "linux")]
+const DUMMY_LINK: &str = "herd-dns";
+
+/// Create the herd-dns dummy interface and bring it up, if it
+/// does not exist yet. Idempotent: an existing link is left
+/// alone, and a link that appears between the check and the
+/// create is tolerated.
+#[cfg(target_os = "linux")]
+fn ensure_dummy_link() -> Result<(), String> {
+    if run_command("ip", &["link", "show", DUMMY_LINK]).is_ok() {
+        return Ok(());
+    }
+    match run_command("ip", &["link", "add", DUMMY_LINK, "type", "dummy"]) {
+        Ok(_) => {}
+        Err(error) if error.contains("exists") => {}
+        Err(error) => {
+            return Err(format!(
+                "{error}. Registration needs privilege: run as root, or run \
+                `sudo ip link add {DUMMY_LINK} type dummy && sudo ip link set {DUMMY_LINK} up` yourself"
+            ));
+        }
+    }
+    run_command("ip", &["link", "set", DUMMY_LINK, "up"]).map_err(|error| {
+        format!(
+            "{error}. Registration needs privilege: run as root, or run \
+            `sudo ip link set {DUMMY_LINK} up` yourself"
+        )
+    })?;
+    Ok(())
+}
+
+/// Remove the herd-dns dummy interface, if it exists. A missing
+/// link is not an error; uninstall is idempotent. The returned
+/// string describes what happened to the link, for the uninstall
+/// detail. When `ip` is not installed the inert link, if any,
+/// is left in place and the detail says so, instead of failing
+/// an uninstall whose registration is already gone.
+#[cfg(target_os = "linux")]
+fn remove_dummy_link() -> Result<String, String> {
+    if find_program("ip", &path_dirs()).is_none() {
+        return Ok(
+            "`ip` (iproute2) is not installed; the herd-dns dummy link, if any, was left in place"
+                .into(),
+        );
+    }
+    if run_command("ip", &["link", "show", DUMMY_LINK]).is_err() {
+        return Ok("herd-dns dummy link already absent".into());
+    }
+    run_command("ip", &["link", "del", DUMMY_LINK]).map_err(|error| {
+        format!(
+            "{error}. Uninstall needs privilege: run as root, or run \
+            `sudo ip link del {DUMMY_LINK}` yourself"
+        )
+    })?;
+    Ok("removed the herd-dns dummy link".into())
+}
+
 /// Register the OS resolver so `*.test` queries reach this
 /// daemon's DNS server on 127.0.0.1:53. This only registers the
 /// resolver; it does not start the DNS server (run `herd dns
@@ -368,21 +476,29 @@ pub fn install_resolver() -> Result<(ResolverMethod, String), String> {
                 (NetworkManager, dnsmasq) instead"
                 .into());
         }
-        run_command("resolvectl", &["dns", "lo", "127.0.0.1"]).map_err(|error| {
+        if find_program("ip", &path_dirs()).is_none() {
+            return Err("`ip` (iproute2) was not found on this machine; \
+                Herd cannot create the herd-dns dummy interface. Install \
+                iproute2, or register 127.0.0.1 for .test with your DNS manager \
+                (NetworkManager, dnsmasq) instead"
+                .into());
+        }
+        ensure_dummy_link()?;
+        run_command("resolvectl", &["dns", DUMMY_LINK, "127.0.0.1"]).map_err(|error| {
             format!(
                 "{error}. Registration needs privilege: run as root, or run \
-                `sudo resolvectl dns lo 127.0.0.1 && sudo resolvectl domain lo ~test` yourself"
+                `sudo resolvectl dns {DUMMY_LINK} 127.0.0.1 && sudo resolvectl domain {DUMMY_LINK} ~test` yourself"
             )
         })?;
-        run_command("resolvectl", &["domain", "lo", "~test"]).map_err(|error| {
+        run_command("resolvectl", &["domain", DUMMY_LINK, "~test"]).map_err(|error| {
             format!(
                 "{error}. Registration needs privilege: run as root, or run \
-                `sudo resolvectl domain lo ~test` yourself"
+                `sudo resolvectl domain {DUMMY_LINK} ~test` yourself"
             )
         })?;
         Ok((
             ResolverMethod::Resolvectl,
-            "resolvectl dns lo 127.0.0.1; resolvectl domain lo ~test".into(),
+            format!("resolvectl dns {DUMMY_LINK} 127.0.0.1; resolvectl domain {DUMMY_LINK} ~test"),
         ))
     }
     #[cfg(target_os = "macos")]
@@ -391,13 +507,13 @@ pub fn install_resolver() -> Result<(ResolverMethod, String), String> {
         if let Err(error) = std::fs::create_dir_all(dir) {
             return Err(format!(
                 "cannot create /etc/resolver: {error}. Registration needs privilege: run as root, \
-                or run `sudo sh -c 'printf \"nameserver 127.0.0.1\\n\" > /etc/resolver/test'` yourself"
+                or run `sudo mkdir -p /etc/resolver && sudo sh -c 'printf \"nameserver 127.0.0.1\\n\" > /etc/resolver/test'` yourself"
             ));
         }
         if let Err(error) = std::fs::write(dir.join("test"), "nameserver 127.0.0.1\n") {
             return Err(format!(
                 "cannot write /etc/resolver/test: {error}. Registration needs privilege: run as root, \
-                or run `sudo sh -c 'printf \"nameserver 127.0.0.1\\n\" > /etc/resolver/test'` yourself"
+                or run `sudo mkdir -p /etc/resolver && sudo sh -c 'printf \"nameserver 127.0.0.1\\n\" > /etc/resolver/test'` yourself"
             ));
         }
         // Best effort: nudge mDNSResponder to re-read /etc/resolver.
@@ -432,6 +548,53 @@ pub fn install_resolver() -> Result<(ResolverMethod, String), String> {
     }
 }
 
+/// Map a `/etc/resolver/test` removal result to the macOS
+/// uninstall outcome. Only a missing file is a silent success:
+/// every other failure (a root-owned file the daemon cannot
+/// remove, a permission error) is reported with the privileged
+/// removal command, instead of claiming success while macOS
+/// keeps using the registration. Pure over the io result so it
+/// is unit-testable without touching the system file; the
+/// caller is macOS-only, the tests run everywhere.
+#[cfg(any(test, target_os = "macos"))]
+fn macos_uninstall_outcome(result: std::io::Result<()>) -> Result<bool, String> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!(
+            "cannot remove /etc/resolver/test: {error}. Uninstall needs privilege: run as root, \
+            or run `sudo rm /etc/resolver/test` yourself"
+        )),
+    }
+}
+
+/// Normalized body of a PEM certificate (the base64 payload,
+/// no header, footer, or whitespace), so the same certificate
+/// compares equal regardless of line wrapping.
+#[cfg(any(test, target_os = "macos"))]
+fn pem_body(pem: &str) -> String {
+    pem.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("-----"))
+        .collect()
+}
+
+/// True when any certificate in `keychain_pem` (PEM blocks
+/// printed by `security find-certificate -p`) is the same
+/// certificate as `ca_pem`. Pure over the text so it is
+/// unit-testable without a keychain.
+#[cfg(any(test, target_os = "macos"))]
+fn keychain_has_current_ca(ca_pem: &str, keychain_pem: &str) -> bool {
+    let current = pem_body(ca_pem);
+    if current.is_empty() {
+        return false;
+    }
+    keychain_pem.split("-----BEGIN CERTIFICATE-----").skip(1).any(|block| {
+        let end = block.find("-----END CERTIFICATE-----").unwrap_or(block.len());
+        pem_body(&block[..end]) == current
+    })
+}
+
 /// Undo `install_resolver`: remove the OS resolver registration.
 /// A missing registration is not an error; uninstall is
 /// idempotent.
@@ -444,22 +607,31 @@ pub fn uninstall_resolver() -> Result<(ResolverMethod, String), String> {
                     .into(),
             );
         }
-        match run_command("resolvectl", &["revert", "lo"]) {
-            Ok(_) => Ok((ResolverMethod::Resolvectl, "resolvectl revert lo".into())),
-            Err(error) => Err(format!(
+        run_command("resolvectl", &["revert", DUMMY_LINK]).map_err(|error| {
+            format!(
                 "{error}. Uninstall needs privilege: run as root, or run \
-                `sudo resolvectl revert lo` yourself"
-            )),
-        }
+                `sudo resolvectl revert {DUMMY_LINK}` yourself"
+            )
+        })?;
+        let link_note = remove_dummy_link()?;
+        Ok((ResolverMethod::Resolvectl, format!("resolvectl revert {DUMMY_LINK}; {link_note}")))
     }
     #[cfg(target_os = "macos")]
     {
         let path = std::path::Path::new("/etc/resolver/test");
-        match std::fs::remove_file(path) {
-            Ok(()) | Err(_) => {
+        match macos_uninstall_outcome(std::fs::remove_file(path)) {
+            Ok(removed) => {
                 let _ = run_command("killall", &["-HUP", "mDNSResponder"]);
-                Ok((ResolverMethod::EtcResolver, "removed /etc/resolver/test".into()))
+                Ok((
+                    ResolverMethod::EtcResolver,
+                    if removed {
+                        "removed /etc/resolver/test".into()
+                    } else {
+                        "/etc/resolver/test was already absent".into()
+                    },
+                ))
             }
+            Err(message) => Err(message),
         }
     }
     #[cfg(target_os = "windows")]
@@ -519,17 +691,18 @@ fn probe_registration() -> (Check, String) {
                 "resolvectl not found; cannot tell whether .test is registered".into(),
             );
         }
-        let dns = run_command("resolvectl", &["dns", "lo"]);
-        let domains = run_command("resolvectl", &["domain", "lo"]);
+        let dns = run_command("resolvectl", &["dns", DUMMY_LINK]);
+        let domains = run_command("resolvectl", &["domain", DUMMY_LINK]);
         match (dns, domains) {
             (Ok(dns), Ok(domains)) => {
                 if dns.contains("127.0.0.1") && domains.contains("~test") {
-                    (Check::Yes, "resolvectl: lo routes ~test to 127.0.0.1".into())
+                    (Check::Yes, format!("resolvectl: {DUMMY_LINK} routes ~test to 127.0.0.1"))
                 } else {
                     (
                         Check::No,
-                        "resolvectl: lo does not route ~test to 127.0.0.1; run `herd dns install`"
-                            .into(),
+                        format!(
+                            "resolvectl: {DUMMY_LINK} does not route ~test to 127.0.0.1; run `herd dns install`"
+                        ),
                     )
                 }
             }
@@ -607,17 +780,48 @@ fn probe_ca_trust(config_dir: &std::path::Path) -> (bool, Check, String) {
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = ca;
-        match run_command(
-            "security",
-            &["find-certificate", "-c", CA_ISSUER, "-a", "/Library/Keychains/System.keychain"],
-        ) {
-            Ok(_) => (true, Check::Yes, "Herd CA is in the System keychain".into()),
-            Err(_) => (
-                true,
-                Check::No,
-                "Herd CA is not in the System keychain; trust install is PR-3".into(),
-            ),
+        // `find-certificate -c` matches by name only, so an
+        // older Herd CA would report the current one as trusted.
+        // Compare the certificate itself instead: print the
+        // keychain matches as PEM and check whether any of them
+        // is byte-for-byte the current CA.
+        match std::fs::read_to_string(&ca) {
+            Err(error) => (true, Check::Unknown, format!("cannot read the Herd CA: {error}")),
+            Ok(ca_pem) => match run_command(
+                "security",
+                &[
+                    "find-certificate",
+                    "-p",
+                    "-c",
+                    CA_ISSUER,
+                    "-a",
+                    "/Library/Keychains/System.keychain",
+                ],
+            ) {
+                Ok(found_pem)
+                    if !found_pem.contains("-----BEGIN CERTIFICATE-----") =>
+                {
+                    (
+                        true,
+                        Check::No,
+                        "Herd CA is not in the System keychain; trust install is PR-3".into(),
+                    )
+                }
+                Ok(found_pem) if keychain_has_current_ca(&ca_pem, &found_pem) => {
+                    (true, Check::Yes, "Herd CA is in the System keychain".into())
+                }
+                Ok(_) => (
+                    true,
+                    Check::No,
+                    "a Herd CA is in the System keychain, but it is not the current one; trust install is PR-3"
+                        .into(),
+                ),
+                Err(_) => (
+                    true,
+                    Check::No,
+                    "Herd CA is not in the System keychain; trust install is PR-3".into(),
+                ),
+            },
         }
     }
     #[cfg(target_os = "windows")]
@@ -880,10 +1084,251 @@ mod tests {
         assert_eq!(resolver.options().attempts, 1);
     }
 
+    fn soa_record() -> Box<Record<SOA>> {
+        Box::new(Record::from_rdata(
+            "example.".parse().unwrap(),
+            60,
+            SOA::new(
+                "ns.example.".parse().unwrap(),
+                "hostmaster.example.".parse().unwrap(),
+                1,
+                3600,
+                600,
+                86400,
+                60,
+            ),
+        ))
+    }
+
+    fn no_records_error(
+        code: ResponseCode,
+        soa: Option<Box<Record<SOA>>>,
+        authorities: Option<std::sync::Arc<[Record]>>,
+    ) -> NetError {
+        use hickory_proto::op::Query;
+        use hickory_resolver::net::NoRecords;
+        let query = Query::query("unknown.example.".parse().unwrap(), RecordType::A);
+        let mut no_records = NoRecords::new(query, code);
+        no_records.soa = soa;
+        no_records.authorities = authorities;
+        NetError::Dns(DnsError::NoRecordsFound(no_records))
+    }
+
+    #[test]
+    fn negative_upstream_answer_keeps_its_code_and_soa() {
+        let authority = Record::from_rdata(
+            "example.".parse().unwrap(),
+            60,
+            RData::A(A(Ipv4Addr::new(93, 184, 216, 34))),
+        );
+        let error = no_records_error(
+            ResponseCode::NXDomain,
+            Some(soa_record()),
+            Some(std::sync::Arc::new([authority])),
+        );
+        let parts = negative_response_parts(&error);
+        let (code, soa, authorities) = parts.expect("negative answer");
+        assert_eq!(code, ResponseCode::NXDomain);
+        assert!(soa.is_some());
+        assert_eq!(authorities.len(), 1);
+    }
+
+    #[test]
+    fn negative_upstream_answer_without_records_keeps_its_code() {
+        let error = no_records_error(ResponseCode::NoError, None, None);
+        let parts = negative_response_parts(&error);
+        let (code, soa, authorities) = parts.expect("negative answer");
+        assert_eq!(code, ResponseCode::NoError);
+        assert!(soa.is_none());
+        assert!(authorities.is_empty());
+    }
+
+    #[test]
+    fn transport_failure_has_no_negative_answer() {
+        let error = NetError::Io(std::sync::Arc::new(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "upstream timed out",
+        )));
+        assert!(negative_response_parts(&error).is_none());
+    }
+
+    #[test]
+    fn macos_uninstall_outcome_removed_is_success() {
+        assert_eq!(macos_uninstall_outcome(Ok(())), Ok(true));
+    }
+
+    #[test]
+    fn macos_uninstall_outcome_missing_file_is_success() {
+        assert_eq!(
+            macos_uninstall_outcome(Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"))),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn macos_uninstall_outcome_other_errors_are_reported() {
+        let error = macos_uninstall_outcome(Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
+        )))
+        .expect_err("permission error must be reported");
+        assert!(error.contains("sudo rm /etc/resolver/test"), "{error}");
+    }
+
+    #[test]
+    fn pem_body_ignores_line_wrapping() {
+        let a = "-----BEGIN CERTIFICATE-----\nAAAABBBB\nCCCC\n-----END CERTIFICATE-----\n";
+        let b = "-----BEGIN CERTIFICATE-----\nAAAA\nBBBBCCCC\n-----END CERTIFICATE-----\n";
+        assert_eq!(pem_body(a), pem_body(b));
+        assert_eq!(pem_body(a), "AAAABBBBCCCC");
+    }
+
+    #[test]
+    fn keychain_match_needs_the_same_certificate() {
+        let ca = "-----BEGIN CERTIFICATE-----\nAAAABBBB\n-----END CERTIFICATE-----\n";
+        let same_wrapped = "-----BEGIN CERTIFICATE-----\nAAAA\nBBBB\n-----END CERTIFICATE-----\n";
+        let other = "-----BEGIN CERTIFICATE-----\nXXXXYYYY\n-----END CERTIFICATE-----\n";
+        assert!(keychain_has_current_ca(ca, same_wrapped));
+        assert!(!keychain_has_current_ca(ca, other));
+        assert!(!keychain_has_current_ca(ca, ""));
+        assert!(!keychain_has_current_ca("", same_wrapped));
+        // An older cert next to the current one still matches.
+        let both = format!("{other}{same_wrapped}");
+        assert!(keychain_has_current_ca(ca, &both));
+    }
+
     #[test]
     fn links_from_state_answer_the_same_as_links() {
         let state = State { version: 1, links: links(), ..Default::default() };
         assert_eq!(resolve_local("blog.test", &state.links), Some(Ipv4Addr::new(127, 0, 0, 1)));
         assert_eq!(resolve_local("other.test", &state.links), None);
+    }
+
+    /// Fake `ip` and `resolvectl` binaries for the Linux
+    /// install/uninstall tests: they log every invocation and
+    /// succeed, except `ip link show`, which fails when the dummy
+    /// link does not exist yet (controlled by
+    /// HERD_SHIM_LINK_EXISTS). The shims are prepended to the
+    /// process-wide PATH, so the tests hold a lock while they
+    /// run and restore PATH afterwards; no other test looks up
+    /// `ip` or `resolvectl`, so the shimmed PATH cannot leak
+    /// into another test's behavior.
+    #[cfg(target_os = "linux")]
+    mod resolver_shim_tests {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Mutex;
+
+        static SHIM_LOCK: Mutex<()> = Mutex::new(());
+        static SHIM_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+        struct Shims {
+            dir: std::path::PathBuf,
+            log: std::path::PathBuf,
+            _guard: std::sync::MutexGuard<'static, ()>,
+            old_path: std::ffi::OsString,
+            old_flag: Option<std::ffi::OsString>,
+        }
+
+        impl Shims {
+            fn new(link_exists: bool) -> Self {
+                // A previous shim test may have panicked while
+                // holding the lock; its Shims drop restores PATH
+                // before the guard is released, so recovering
+                // from poisoning is safe.
+                let guard = SHIM_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let n = SHIM_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let dir =
+                    std::env::temp_dir().join(format!("herd-dns-shim-{}-{n}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let log = dir.join("calls.log");
+                std::fs::write(&log, "").unwrap();
+                std::fs::write(
+                    dir.join("ip"),
+                    format!(
+                        "#!/bin/sh\necho \"ip $*\" >> \"{log}\"\n\
+                        if [ \"$1\" = link ] && [ \"$2\" = show ]; then\n  \
+                        if [ -n \"$HERD_SHIM_LINK_EXISTS\" ]; then exit 0; else exit 1; fi\nfi\nexit 0\n",
+                        log = log.display()
+                    ),
+                )
+                .unwrap();
+                std::fs::write(
+                    dir.join("resolvectl"),
+                    format!(
+                        "#!/bin/sh\necho \"resolvectl $*\" >> \"{log}\"\nexit 0\n",
+                        log = log.display()
+                    ),
+                )
+                .unwrap();
+                for name in ["ip", "resolvectl"] {
+                    let mut perms = std::fs::metadata(dir.join(name)).unwrap().permissions();
+                    perms.set_mode(0o755);
+                    std::fs::set_permissions(dir.join(name), perms).unwrap();
+                }
+                let old_path = std::env::var_os("PATH").unwrap_or_default();
+                let mut new_path = std::ffi::OsString::from(&dir);
+                new_path.push(":");
+                new_path.push(&old_path);
+                let old_flag = std::env::var_os("HERD_SHIM_LINK_EXISTS");
+                unsafe {
+                    std::env::set_var("PATH", &new_path);
+                    if link_exists {
+                        std::env::set_var("HERD_SHIM_LINK_EXISTS", "1");
+                    } else {
+                        std::env::remove_var("HERD_SHIM_LINK_EXISTS");
+                    }
+                }
+                Self { dir, log, _guard: guard, old_path, old_flag }
+            }
+
+            fn calls(&self) -> Vec<String> {
+                std::fs::read_to_string(&self.log).unwrap().lines().map(str::to_string).collect()
+            }
+        }
+
+        impl Drop for Shims {
+            fn drop(&mut self) {
+                unsafe {
+                    std::env::set_var("PATH", &self.old_path);
+                    match &self.old_flag {
+                        Some(value) => std::env::set_var("HERD_SHIM_LINK_EXISTS", value),
+                        None => std::env::remove_var("HERD_SHIM_LINK_EXISTS"),
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        #[test]
+        fn install_registers_the_dummy_link_not_loopback() {
+            let shims = Shims::new(false);
+            let (method, detail) = install_resolver().expect("install with shims");
+            assert_eq!(method, ResolverMethod::Resolvectl);
+            assert_eq!(
+                shims.calls(),
+                [
+                    "ip link show herd-dns",
+                    "ip link add herd-dns type dummy",
+                    "ip link set herd-dns up",
+                    "resolvectl dns herd-dns 127.0.0.1",
+                    "resolvectl domain herd-dns ~test",
+                ]
+            );
+            assert!(detail.contains("herd-dns"), "{detail}");
+        }
+
+        #[test]
+        fn uninstall_reverts_and_removes_the_dummy_link() {
+            let shims = Shims::new(true);
+            let (method, detail) = uninstall_resolver().expect("uninstall with shims");
+            assert_eq!(method, ResolverMethod::Resolvectl);
+            assert_eq!(
+                shims.calls(),
+                ["resolvectl revert herd-dns", "ip link show herd-dns", "ip link del herd-dns"]
+            );
+            assert!(detail.contains("herd-dns"), "{detail}");
+        }
     }
 }

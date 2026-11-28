@@ -856,6 +856,14 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             }
         }
         "dns.start" => {
+            // Validation order matters: the port, the upstream
+            // port, and the already-running check all run before
+            // the system upstream is resolved. Resolving it first
+            // gave the wrong error on machines without a
+            // resolv.conf nameserver (Windows): a second start
+            // reported "cannot determine the system DNS resolver"
+            // instead of "already running", and a bad
+            // upstream_port reported -32010 instead of -32602.
             let port = match request.params.get("port") {
                 Some(Value::Null) | None => dns::DEFAULT_DNS_PORT,
                 Some(value) => match value.as_u64() {
@@ -863,19 +871,11 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     _ => return invalid_params(request.id, "params.port must be 1-65535"),
                 },
             };
-            let upstream = match request.params.get("upstream") {
-                Some(Value::Null) | None => match dns::system_upstream() {
-                    Some(upstream) => upstream,
-                    None => {
-                        return internal_error(
-                            request.id,
-                            "cannot determine the system DNS resolver from /etc/resolv.conf; pass params.upstream explicitly, e.g. your router address or 8.8.8.8",
-                        );
-                    }
-                },
+            let explicit_upstream = match request.params.get("upstream") {
+                Some(Value::Null) | None => None,
                 Some(value) => {
                     match value.as_str().and_then(|text| text.parse::<std::net::IpAddr>().ok()) {
-                        Some(upstream) => upstream,
+                        Some(upstream) => Some(upstream),
                         None => {
                             return invalid_params(
                                 request.id,
@@ -908,6 +908,18 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     );
                 }
             }
+            let upstream = match explicit_upstream {
+                Some(upstream) => upstream,
+                None => match dns::system_upstream() {
+                    Some(upstream) => upstream,
+                    None => {
+                        return internal_error(
+                            request.id,
+                            "cannot determine the system DNS resolver from /etc/resolv.conf; pass params.upstream explicitly, e.g. your router address or 8.8.8.8",
+                        );
+                    }
+                },
+            };
             match dns::start_dns(Arc::clone(&state), port, upstream, upstream_port).await {
                 Ok(handle) => {
                     let started_at = unix_secs(handle.started_at);
