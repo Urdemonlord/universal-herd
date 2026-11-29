@@ -1,5 +1,5 @@
-//! HTTP proxy + static file server for linked `.test` domains (PR-1,
-//! protocol 1.3). Routes are computed from `state.json` (links,
+//! HTTP + HTTPS proxy + static file server for linked `.test` domains (PR-1,
+//! protocol 1.3; TLS termination PR-3, protocol 1.5). Routes are computed from `state.json` (links,
 //! services) every time they are needed; no route table is stored.
 //!
 //! Route order for one domain (plan section 3):
@@ -14,16 +14,19 @@
 //!    connection error. Subdomains `<sub>.name.test` go to the same
 //!    site as `name.test`.
 //!
-//! The HTTP server listens on 127.0.0.1 only. HTTP first; TLS is PR-3,
-//! DNS is PR-2. The route computation here is a port of the proven
+//! Both listeners bind 127.0.0.1 only. TLS (PR-3) terminates on 443
+//! with the leaf for the SNI name (`tls.rs`); DNS is PR-2. The route
+//! computation here is a port of the proven
 //! spike code (`spike-pr0/src/route.rs`, 8 tests) adapted to the
 //! daemon's `State` and `ServiceDef` types; the HTTP plumbing is a
-//! port of `spike-pr0/src/http_server.rs` (HTTP part only, no TLS).
+//! port of `spike-pr0/src/http_server.rs` (HTTP part, plus the TLS
+//! acceptor pattern from `spike-pr0/src/tls.rs`).
 //! API usage was verified against hyper 1.13.0 / hyper-util 0.1.21 /
 //! http-body-util 0.1.5 docs.rs and crate sources (see the spike
 //! report, section 0); the versions are pinned exactly in the
 //! workspace `Cargo.toml`.
 
+use crate::tls::build_tls_config;
 use crate::{DaemonState, lexical_normalize, state::State};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
@@ -46,10 +49,12 @@ use std::{
     time::{Duration, SystemTime},
 };
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     net::TcpListener,
     sync::{Mutex, watch},
     task::{JoinHandle, JoinSet},
 };
+use tokio_rustls::TlsAcceptor;
 
 /// Default HTTP listen port. `proxy.start` accepts an explicit port
 /// for tests and for machines where 80 is taken; production use is
@@ -297,34 +302,40 @@ fn accept_retry_delay(consecutive_errors: u32) -> Option<Duration> {
     Some((Duration::from_millis(100) * (1u32 << shift)).min(Duration::from_secs(1)))
 }
 
-/// A running proxy server: its port, start time, the shutdown signal,
-/// the accept-loop task, the accepted connections it owns, and
-/// whether its listener gave up after repeated accept errors.
+/// A running proxy server: its HTTP port and TLS port (when TLS
+/// is enabled), start time, the shutdown signal, the accept-loop
+/// tasks, the accepted connections it owns, and whether a
+/// listener gave up after repeated accept errors.
 pub struct ProxyHandle {
     pub port: u16,
+    pub tls_port: Option<u16>,
     pub started_at: SystemTime,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
+    tls_task: Option<JoinHandle<()>>,
     connections: Arc<Mutex<JoinSet<()>>>,
     terminated: Arc<AtomicBool>,
 }
 
 impl ProxyHandle {
-    /// True when the accept loop gave up after repeated accept errors.
+    /// True when an accept loop gave up after repeated accept errors.
     /// The slot still holds the handle, but `proxy.status` reports
     /// not running and `proxy.start` may replace it.
     pub fn is_terminated(&self) -> bool {
         self.terminated.load(Ordering::SeqCst)
     }
 
-    /// Signal the accept loop to stop, wait for it to finish, then
-    /// wait for every accepted connection to finish its graceful
-    /// shutdown. `stop` does not return while a connection is still
-    /// serving: a client with an open keep-alive connection cannot
-    /// send another request after `stop` returns.
+    /// Signal the accept loops to stop, wait for them to finish,
+    /// then wait for every accepted connection to finish its
+    /// graceful shutdown. `stop` does not return while a connection
+    /// is still serving: a client with an open keep-alive connection
+    /// cannot send another request after `stop` returns.
     pub async fn stop(self) {
         let _ = self.shutdown.send(true);
         let _ = self.task.await;
+        if let Some(tls_task) = self.tls_task {
+            let _ = tls_task.await;
+        }
         let mut connections = self.connections.lock().await;
         while connections.join_next().await.is_some() {}
     }
@@ -353,100 +364,225 @@ fn bind_error_message(port: u16, error: &io::Error) -> String {
     format!("cannot bind 127.0.0.1:{port}: {}", bind_error_text(error))
 }
 
-/// Start the HTTP proxy on 127.0.0.1:`port`. Fails -32010-style with a
-/// clear message when the port is already taken, naming the owning
-/// process when it can be detected.
-pub async fn start_proxy(state: Arc<DaemonState>, port: u16) -> Result<ProxyHandle, String> {
-    let listener = TcpListener::bind(("127.0.0.1", port)).await.map_err(|error| {
+/// Start the HTTP proxy on 127.0.0.1:`port`, plus the TLS proxy on
+/// 127.0.0.1:`tls_port` when it is `Some`. Fails -32010-style with a
+/// clear message when a port is already taken, naming the owning
+/// process when it can be detected. Both listeners are bound before
+/// either task starts: if the TLS bind fails, the HTTP listener is
+/// dropped, never left running on its own. Pass `tls_port: None`
+/// to serve HTTP only.
+pub async fn start_proxy(
+    state: Arc<DaemonState>,
+    port: u16,
+    tls_port: Option<u16>,
+) -> Result<ProxyHandle, String> {
+    // Build the TLS config first: it cannot fail in practice (the
+    // ring provider is always available), but a failure here must
+    // not leave a bound HTTP listener behind.
+    let tls_acceptor = match tls_port {
+        Some(_) => Some(
+            build_tls_config(state.config_dir())
+                .map_err(|error| format!("cannot build the TLS acceptor: {error}"))?,
+        ),
+        None => None,
+    };
+    let http_listener = TcpListener::bind(("127.0.0.1", port)).await.map_err(|error| {
         let owner = port_owner(port).map(|name| format!(" (owned by {name})")).unwrap_or_default();
         format!("{}{owner}", bind_error_message(port, &error))
     })?;
+    let tls_listener = match tls_port {
+        Some(tls_port) => {
+            Some(TcpListener::bind(("127.0.0.1", tls_port)).await.map_err(|error| {
+                let owner = port_owner(tls_port)
+                    .map(|name| format!(" (owned by {name})"))
+                    .unwrap_or_default();
+                format!("{}{owner}", bind_error_message(tls_port, &error))
+            })?)
+        }
+        None => None,
+    };
     let client: Client<HttpConnector, Full<Bytes>> =
         Client::builder(TokioExecutor::new()).build_http();
-    let http = Arc::new(HttpState { client, daemon: state });
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    // One HttpState per listener: the only difference is the
+    // scheme reported to upstreams as `X-Forwarded-Proto`.
+    let http =
+        Arc::new(HttpState { client: client.clone(), daemon: Arc::clone(&state), proto: "http" });
+    let https = Arc::new(HttpState { client, daemon: state, proto: "https" });
+    let (shutdown_tx, _) = watch::channel(false);
     let connections: Arc<Mutex<JoinSet<()>>> = Arc::new(Mutex::new(JoinSet::new()));
     let terminated = Arc::new(AtomicBool::new(false));
-    let task = tokio::spawn({
-        let connections = Arc::clone(&connections);
-        let terminated = Arc::clone(&terminated);
-        let shutdown_tx = shutdown_tx.clone();
-        async move {
-            let mut consecutive_errors = 0u32;
-            loop {
-                tokio::select! {
-                    _ = shutdown_rx.changed() => break,
-                    accepted = listener.accept() => {
-                        match accepted {
-                            Ok((stream, _)) => {
-                                consecutive_errors = 0;
+    let task = tokio::spawn(accept_loop(
+        http_listener,
+        http,
+        None,
+        shutdown_tx.clone(),
+        Arc::clone(&connections),
+        Arc::clone(&terminated),
+        "proxy",
+    ));
+    let tls_task = match (tls_listener, tls_acceptor) {
+        (Some(listener), Some(acceptor)) => Some(tokio::spawn(accept_loop(
+            listener,
+            https,
+            Some(acceptor),
+            shutdown_tx.clone(),
+            Arc::clone(&connections),
+            Arc::clone(&terminated),
+            "tls proxy",
+        ))),
+        _ => None,
+    };
+    Ok(ProxyHandle {
+        port,
+        tls_port,
+        started_at: SystemTime::now(),
+        shutdown: shutdown_tx,
+        task,
+        tls_task,
+        connections,
+        terminated,
+    })
+}
+
+/// Accept loop for one listener (plain HTTP, or TLS when `tls` is
+/// `Some`). One loop per listener; both share the shutdown signal,
+/// the connection set, and the terminated flag, so a dead listener
+/// stops the whole proxy instead of leaving the other half serving.
+async fn accept_loop(
+    listener: TcpListener,
+    http: Arc<HttpState>,
+    tls: Option<TlsAcceptor>,
+    shutdown_tx: watch::Sender<bool>,
+    connections: Arc<Mutex<JoinSet<()>>>,
+    terminated: Arc<AtomicBool>,
+    label: &'static str,
+) {
+    let mut shutdown_rx = shutdown_tx.subscribe();
+    let mut consecutive_errors = 0u32;
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => break,
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _)) => {
+                        consecutive_errors = 0;
+                        match &tls {
+                            None => {
+                                serve_connection(
+                                    stream,
+                                    Arc::clone(&http),
+                                    shutdown_tx.subscribe(),
+                                    Arc::clone(&connections),
+                                )
+                                .await;
+                            }
+                            Some(acceptor) => {
+                                // The handshake is async: track it
+                                // in the connection set so `stop`
+                                // waits for it, and abort it when
+                                // the proxy stops mid-handshake. A
+                                // handshake that finishes after
+                                // stop is dropped, never served.
+                                let acceptor = acceptor.clone();
                                 let http = Arc::clone(&http);
                                 let mut conn_shutdown = shutdown_tx.subscribe();
                                 let conns = Arc::clone(&connections);
+                                let conns_inner = Arc::clone(&conns);
                                 conns.lock().await.spawn(async move {
-                                    let mut conn = Box::pin(http1::Builder::new()
-                                        .serve_connection(
-                                            TokioIo::new(stream),
-                                            service_fn(move |req| {
-                                                handle_request(Arc::clone(&http), req)
-                                            }),
-                                        ));
-                                    tokio::select! {
-                                        _ = conn_shutdown.changed() => {
-                                            // Keep polling until the
-                                            // connection finishes its
-                                            // graceful shutdown below.
-                                            conn.as_mut().graceful_shutdown();
-                                        }
-                                        result = conn.as_mut() => {
-                                            if let Err(error) = result {
-                                                tracing::warn!(%error, "proxy connection error");
+                                    let tls_stream = tokio::select! {
+                                        _ = conn_shutdown.changed() => return,
+                                        accepted = acceptor.accept(stream) => match accepted {
+                                            Ok(stream) => stream,
+                                            Err(error) => {
+                                                // A failed handshake is
+                                                // a client error (wrong
+                                                // SNI, plain HTTP on the
+                                                // TLS port, ...), not a
+                                                // listener failure: drop
+                                                // the connection and keep
+                                                // listening. Counting
+                                                // these toward termination
+                                                // would let a port scan
+                                                // kill the proxy.
+                                                tracing::debug!(%error, "tls handshake failed");
+                                                return;
                                             }
-                                            return;
-                                        }
+                                        },
+                                    };
+                                    if *conn_shutdown.borrow() {
+                                        return;
                                     }
-                                    if let Err(error) = conn.as_mut().await {
-                                        tracing::warn!(%error, "proxy connection error");
-                                    }
+                                    serve_connection(tls_stream, http, conn_shutdown, conns_inner)
+                                        .await;
                                 });
                             }
-                            Err(error) => {
-                                tracing::warn!(%error, "proxy accept error");
-                                consecutive_errors += 1;
-                                match accept_retry_delay(consecutive_errors) {
-                                    Some(delay) => tokio::time::sleep(delay).await,
-                                    None => {
-                                        tracing::error!(
-                                            "proxy listener failed repeatedly; proxy terminated"
-                                        );
-                                        // Wake the connections too: a
-                                        // dead listener must not leave
-                                        // keep-alive connections serving.
-                                        let _ = shutdown_tx.send(true);
-                                        terminated.store(true, Ordering::SeqCst);
-                                        break;
-                                    }
-                                }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "{label} accept error");
+                        consecutive_errors += 1;
+                        match accept_retry_delay(consecutive_errors) {
+                            Some(delay) => tokio::time::sleep(delay).await,
+                            None => {
+                                tracing::error!(
+                                    "{label} listener failed repeatedly; proxy terminated"
+                                );
+                                // Wake the connections too: a
+                                // dead listener must not leave
+                                // keep-alive connections serving.
+                                let _ = shutdown_tx.send(true);
+                                terminated.store(true, Ordering::SeqCst);
+                                break;
                             }
                         }
                     }
                 }
             }
         }
+    }
+}
+
+/// Serve one accepted connection (plain HTTP, or a TLS stream
+/// whose handshake already succeeded) as HTTP/1.1, until it
+/// closes or the proxy shuts down. Tracked in the connection set
+/// so `proxy.stop` waits for its graceful shutdown.
+async fn serve_connection(
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    http: Arc<HttpState>,
+    mut conn_shutdown: watch::Receiver<bool>,
+    connections: Arc<Mutex<JoinSet<()>>>,
+) {
+    connections.lock().await.spawn(async move {
+        let mut conn = Box::pin(http1::Builder::new().serve_connection(
+            TokioIo::new(stream),
+            service_fn(move |req| handle_request(Arc::clone(&http), req)),
+        ));
+        tokio::select! {
+            _ = conn_shutdown.changed() => {
+                // Keep polling until the connection finishes its
+                // graceful shutdown below.
+                conn.as_mut().graceful_shutdown();
+            }
+            result = conn.as_mut() => {
+                if let Err(error) = result {
+                    tracing::warn!(%error, "proxy connection error");
+                }
+                return;
+            }
+        }
+        if let Err(error) = conn.as_mut().await {
+            tracing::warn!(%error, "proxy connection error");
+        }
     });
-    Ok(ProxyHandle {
-        port,
-        started_at: SystemTime::now(),
-        shutdown: shutdown_tx,
-        task,
-        connections,
-        terminated,
-    })
 }
 
 struct HttpState {
     client: Client<HttpConnector, Full<Bytes>>,
     daemon: Arc<DaemonState>,
+    /// Scheme of the listener that accepted this connection
+    /// ("http" or "https"), reported to upstreams as
+    /// `X-Forwarded-Proto`.
+    proto: &'static str,
 }
 
 /// Hop-by-hop headers that must not be copied through the proxy.
@@ -557,7 +693,7 @@ async fn proxy_forward(
     }
     builder = builder.header("host", format!("127.0.0.1:{port}"));
     builder = builder.header("x-forwarded-for", "127.0.0.1");
-    builder = builder.header("x-forwarded-proto", "http");
+    builder = builder.header("x-forwarded-proto", http.proto);
     let body_bytes = req.into_body().collect().await?.to_bytes();
     let out_req = builder.body(Full::new(body_bytes))?;
     let response = http.client.request(out_req).await?;

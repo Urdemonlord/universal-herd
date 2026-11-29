@@ -34,6 +34,8 @@ pub mod proxy;
 pub mod runtimes;
 pub mod state;
 pub mod supervisor;
+pub mod tls;
+pub mod trust;
 
 pub const DEFAULT_PORT: u16 = 47831;
 
@@ -896,6 +898,22 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     _ => return invalid_params(request.id, "params.port must be 1-65535"),
                 },
             };
+            // TLS is on by default (443); an explicit null disables
+            // it, so an unprivileged `proxy.start` on a custom HTTP
+            // port keeps working without a TLS listener.
+            let tls_port = match request.params.get("tls_port") {
+                Some(Value::Null) => None,
+                None => Some(tls::DEFAULT_TLS_PORT),
+                Some(value) => match value.as_u64() {
+                    Some(port) if (1..=65535).contains(&port) => Some(port as u16),
+                    _ => {
+                        return invalid_params(
+                            request.id,
+                            "params.tls_port must be 1-65535 or null",
+                        );
+                    }
+                },
+            };
             let mut slot = state.proxy.lock().await;
             if let Some(handle) = slot.as_ref() {
                 if handle.is_terminated() {
@@ -911,13 +929,14 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     );
                 }
             }
-            match proxy::start_proxy(Arc::clone(&state), port).await {
+            match proxy::start_proxy(Arc::clone(&state), port, tls_port).await {
                 Ok(handle) => {
                     let started_at = unix_secs(handle.started_at);
+                    let tls_port = handle.tls_port;
                     *slot = Some(handle);
                     Response::success(
                         request.id,
-                        json!({"running": true, "port": port, "started_at": started_at}),
+                        json!({"running": true, "port": port, "tls_port": tls_port, "started_at": started_at}),
                     )
                 }
                 Err(message) => internal_error(request.id, message),
@@ -929,8 +948,12 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 return invalid_params(request.id, "proxy is not running");
             };
             let port = handle.port;
+            let tls_port = handle.tls_port;
             handle.stop().await;
-            Response::success(request.id, json!({"running": false, "port": port}))
+            Response::success(
+                request.id,
+                json!({"running": false, "port": port, "tls_port": tls_port}),
+            )
         }
         "proxy.status" => {
             let slot = state.proxy.lock().await;
@@ -940,11 +963,11 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 // accept loop had died.
                 Some(handle) if !handle.is_terminated() => Response::success(
                     request.id,
-                    json!({"running": true, "port": handle.port, "started_at": unix_secs(handle.started_at)}),
+                    json!({"running": true, "port": handle.port, "tls_port": handle.tls_port, "started_at": unix_secs(handle.started_at)}),
                 ),
                 _ => Response::success(
                     request.id,
-                    json!({"running": false, "port": null, "started_at": null}),
+                    json!({"running": false, "port": null, "tls_port": null, "started_at": null}),
                 ),
             }
         }
@@ -1091,6 +1114,34 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             Ok(Err(message)) => internal_error(request.id, message),
             Err(error) => internal_error(request.id, format!("uninstall task failed: {error}")),
         },
+        // Trust install/uninstall run on a blocking thread: they
+        // shell out to the OS trust store (update-ca-certificates,
+        // security, PowerShell) and must not block the RPC loop.
+        // The CLI asks for explicit confirmation before calling
+        // these; the daemon itself does not prompt.
+        "trust.install" => {
+            let config_dir = state.config_dir().to_path_buf();
+            match tokio::task::spawn_blocking(move || trust::install_ca_trust(&config_dir)).await {
+                Ok(Ok((method, detail))) => Response::success(
+                    request.id,
+                    json!({"installed": true, "method": method.as_str(), "detail": detail}),
+                ),
+                Ok(Err(message)) => internal_error(request.id, message),
+                Err(error) => internal_error(request.id, format!("install task failed: {error}")),
+            }
+        }
+        "trust.uninstall" => {
+            let config_dir = state.config_dir().to_path_buf();
+            match tokio::task::spawn_blocking(move || trust::uninstall_ca_trust(&config_dir)).await
+            {
+                Ok(Ok((method, detail))) => Response::success(
+                    request.id,
+                    json!({"installed": false, "method": method.as_str(), "detail": detail}),
+                ),
+                Ok(Err(message)) => internal_error(request.id, message),
+                Err(error) => internal_error(request.id, format!("uninstall task failed: {error}")),
+            }
+        }
         "system.doctor" => {
             let report = dns::doctor_report(&state).await;
             Response::success(request.id, report)

@@ -29,16 +29,9 @@
 //! `ResolverOpts` via `ResolverBuilder::options_mut`. Versions
 //! are pinned exactly in the workspace `Cargo.toml`.
 
-#[cfg(target_os = "macos")]
-use crate::certs::CA_ISSUER;
 #[cfg(target_os = "linux")]
 use crate::runtimes::{find_program, path_dirs};
-use crate::{
-    DaemonState,
-    certs::{ca_crt_path, certs_dir},
-    proxy::port_owner,
-    state::Link,
-};
+use crate::{DaemonState, proxy::port_owner, state::Link};
 use async_trait::async_trait;
 use hickory_proto::{
     op::{Header, HeaderCounts, ResponseCode},
@@ -403,7 +396,7 @@ impl ResolverMethod {
     }
 }
 
-fn run_command(program: &str, args: &[&str]) -> Result<String, String> {
+pub(crate) fn run_command(program: &str, args: &[&str]) -> Result<String, String> {
     // Resolve through the search path first: `Command::new`
     // would resolve a bare name through the process-wide PATH,
     // which the tests must not mutate (see the test-only
@@ -609,33 +602,6 @@ fn macos_uninstall_outcome(result: std::io::Result<()>) -> Result<bool, String> 
             or run `sudo rm /etc/resolver/test` yourself"
         )),
     }
-}
-
-/// Normalized body of a PEM certificate (the base64 payload,
-/// no header, footer, or whitespace), so the same certificate
-/// compares equal regardless of line wrapping.
-#[cfg(any(test, target_os = "macos"))]
-fn pem_body(pem: &str) -> String {
-    pem.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with("-----"))
-        .collect()
-}
-
-/// True when any certificate in `keychain_pem` (PEM blocks
-/// printed by `security find-certificate -p`) is the same
-/// certificate as `ca_pem`. Pure over the text so it is
-/// unit-testable without a keychain.
-#[cfg(any(test, target_os = "macos"))]
-fn keychain_has_current_ca(ca_pem: &str, keychain_pem: &str) -> bool {
-    let current = pem_body(ca_pem);
-    if current.is_empty() {
-        return false;
-    }
-    keychain_pem.split("-----BEGIN CERTIFICATE-----").skip(1).any(|block| {
-        let end = block.find("-----END CERTIFICATE-----").unwrap_or(block.len());
-        pem_body(&block[..end]) == current
-    })
 }
 
 /// Whether an `ip link show` failure confirms the dummy link is
@@ -846,110 +812,6 @@ fn probe_registration() -> (Check, String) {
     }
 }
 
-/// Probe whether the Herd CA is in the system trust store.
-/// Linux checks the Debian/Ubuntu bundle for the CA text;
-/// macOS asks the System keychain; Windows is not probed yet.
-fn probe_ca_trust(config_dir: &std::path::Path) -> (bool, Check, String) {
-    let ca = ca_crt_path(&certs_dir(config_dir));
-    if !ca.exists() {
-        return (
-            false,
-            Check::No,
-            "no Herd CA yet; run `herd domains secure <domain>` first".into(),
-        );
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let bundle = std::path::Path::new("/etc/ssl/certs/ca-certificates.crt");
-        match (std::fs::read_to_string(&ca), std::fs::read_to_string(bundle)) {
-            (Ok(ca_text), Ok(bundle_text)) => {
-                if bundle_text.contains(ca_text.trim()) {
-                    (true, Check::Yes, "Herd CA is in /etc/ssl/certs/ca-certificates.crt".into())
-                } else {
-                    (
-                        true,
-                        Check::No,
-                        "Herd CA exists but is not in the system bundle; trust install is PR-3"
-                            .into(),
-                    )
-                }
-            }
-            (Err(error), _) => (true, Check::Unknown, format!("cannot read the Herd CA: {error}")),
-            (_, Err(_)) => (
-                true,
-                Check::Unknown,
-                "no Debian/Ubuntu CA bundle found; RHEL-style trust stores are not probed yet"
-                    .into(),
-            ),
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // `find-certificate -c` matches by name only, so an
-        // older Herd CA would report the current one as trusted.
-        // Compare the certificate itself instead: print the
-        // keychain matches as PEM and check whether any of them
-        // is byte-for-byte the current CA.
-        match std::fs::read_to_string(&ca) {
-            Err(error) => (true, Check::Unknown, format!("cannot read the Herd CA: {error}")),
-            Ok(ca_pem) => match run_command(
-                "security",
-                &[
-                    "find-certificate",
-                    "-p",
-                    "-c",
-                    CA_ISSUER,
-                    "-a",
-                    "/Library/Keychains/System.keychain",
-                ],
-            ) {
-                Ok(found_pem)
-                    if !found_pem.contains("-----BEGIN CERTIFICATE-----") =>
-                {
-                    (
-                        true,
-                        Check::No,
-                        "Herd CA is not in the System keychain; trust install is PR-3".into(),
-                    )
-                }
-                Ok(found_pem) if keychain_has_current_ca(&ca_pem, &found_pem) => {
-                    (true, Check::Yes, "Herd CA is in the System keychain".into())
-                }
-                Ok(_) => (
-                    true,
-                    Check::No,
-                    "a Herd CA is in the System keychain, but it is not the current one; trust install is PR-3"
-                        .into(),
-                ),
-                // The query itself failed to run (no `security`
-                // binary, a broken keychain): that is not proof
-                // the CA is absent, so report unknown with the
-                // diagnostic instead of a confident no.
-                Err(error) => (
-                    true,
-                    Check::Unknown,
-                    format!("cannot query the System keychain: {error}"),
-                ),
-            },
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = ca;
-        (
-            true,
-            Check::Unknown,
-            "Windows trust store detection is not implemented yet; check with `certutil -store Root`"
-                .into(),
-        )
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        let _ = ca;
-        (true, Check::Unknown, "CA trust detection is not implemented for this OS yet".into())
-    }
-}
-
 /// The `system.doctor` report: the three layers (DNS resolve,
 /// proxy listen, CA trust), one by one. Every probe reports what
 /// it actually found; anything that cannot be detected is
@@ -1016,19 +878,17 @@ pub async fn doctor_report(state: &DaemonState) -> Value {
         let slot = state.proxy.lock().await;
         match slot.as_ref() {
             Some(handle) if !handle.is_terminated() => {
-                json!({"running": true, "port": handle.port})
+                json!({"running": true, "port": handle.port, "tls_port": handle.tls_port})
             }
-            _ => json!({"running": false, "port": null}),
+            _ => json!({"running": false, "port": null, "tls_port": null}),
         }
     };
 
     // Layer 3, CA: does it exist, and is it trusted?
     let (ca_exists, ca_trusted, ca_detail) =
-        tokio::task::spawn_blocking(move || probe_ca_trust(&config_dir)).await.unwrap_or((
-            false,
-            Check::Unknown,
-            "CA probe task failed".into(),
-        ));
+        tokio::task::spawn_blocking(move || crate::trust::probe_ca_trust(&config_dir))
+            .await
+            .unwrap_or((false, Check::Unknown, "CA probe task failed".into()));
 
     json!({
         "dns": {
@@ -1365,28 +1225,6 @@ mod tests {
             dns_bind_error_message("UDP", 53, &error),
             "cannot bind UDP 127.0.0.1:53: Address already in use (os error 98)"
         );
-    }
-
-    #[test]
-    fn pem_body_ignores_line_wrapping() {
-        let a = "-----BEGIN CERTIFICATE-----\nAAAABBBB\nCCCC\n-----END CERTIFICATE-----\n";
-        let b = "-----BEGIN CERTIFICATE-----\nAAAA\nBBBBCCCC\n-----END CERTIFICATE-----\n";
-        assert_eq!(pem_body(a), pem_body(b));
-        assert_eq!(pem_body(a), "AAAABBBBCCCC");
-    }
-
-    #[test]
-    fn keychain_match_needs_the_same_certificate() {
-        let ca = "-----BEGIN CERTIFICATE-----\nAAAABBBB\n-----END CERTIFICATE-----\n";
-        let same_wrapped = "-----BEGIN CERTIFICATE-----\nAAAA\nBBBB\n-----END CERTIFICATE-----\n";
-        let other = "-----BEGIN CERTIFICATE-----\nXXXXYYYY\n-----END CERTIFICATE-----\n";
-        assert!(keychain_has_current_ca(ca, same_wrapped));
-        assert!(!keychain_has_current_ca(ca, other));
-        assert!(!keychain_has_current_ca(ca, ""));
-        assert!(!keychain_has_current_ca("", same_wrapped));
-        // An older cert next to the current one still matches.
-        let both = format!("{other}{same_wrapped}");
-        assert!(keychain_has_current_ca(ca, &both));
     }
 
     #[test]

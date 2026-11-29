@@ -3,8 +3,9 @@
 Embedded DNS server for linked `.test` domains, built into the
 daemon on hickory-server 0.26.3. Listens on 127.0.0.1:53 (UDP and
 TCP). Answers `.test` from the link table, forwards everything
-else to the system resolver. No TLS (PR-3), no proxy changes
-(PR-1 already serves HTTP on port 80).
+else to the system resolver. TLS termination is PR-3 (see
+`docs/daemon-tls-pr3.md`); no proxy changes here (PR-1 already
+serves HTTP on port 80).
 
 ## Answer model
 
@@ -179,8 +180,10 @@ cannot be detected is `unknown`, never a guessed yes.
   certificate with the current CA (PEM body), so an older Herd
   CA in the keychain does not report the current one as
   trusted; a mismatch reports `no`, and only a CA file that
-  cannot be read reports `unknown`. On Windows it is `unknown`.
-  Trust installation itself is PR-3.
+  cannot be read reports `unknown`. On Windows it checks the
+  Local Machine Root store by subject (a stale Herd CA reports
+  trusted; see `docs/daemon-tls-pr3.md`). Trust installation
+  itself is PR-3 (see `docs/daemon-tls-pr3.md`).
 
 ## CLI
 
@@ -264,8 +267,9 @@ must be spawned async, never with a blocking wait.
 - No setuid/sudo helper: install/uninstall run the OS command
   directly and fail clearly without privilege. The helper is an
   open product decision (plan section 10).
-- CA trust install is PR-3; `system.doctor` only reports
-  whether the CA is trusted, it never installs trust.
+- CA trust install landed in PR-3 (see `docs/daemon-tls-pr3.md`);
+  `system.doctor` only reports whether the CA is trusted, it
+  never installs trust.
 - Windows NRPT detection in the doctor reports `unknown`;
   the install/uninstall commands exist but are untested.
 - The macOS 26 `/etc/resolver/` risk from the spike (a single
@@ -274,11 +278,13 @@ must be spawned async, never with a blocking wait.
   open and needs a live Mac test.
 - Firefox uses its own NSS store and will not trust the Herd
   CA from the system store; that needs the enterprise-roots
-  step documented in the spike (PR-3 scope).
-- The desktop Tauri tests still assert protocol `"1.3"`
-  (`apps/desktop/src-tauri/src/client.rs` mock and
-  `tests/smoke_real_daemon.rs`); they are test-only staleness
-  (the client passes the version through, it does not enforce
-  it) and need a one-line update each to `"1.4"` with the
-  desktop touch. The workspace test suite does not run them
-  (`apps/desktop/src-tauri` is excluded from the workspace).
+  step documented in the spike (PR-3 scope, still open after
+  PR-3).
+- The desktop Tauri test client mock still returns protocol
+  `"1.4"` (`apps/desktop/src-tauri/src/client.rs`); it is
+  arbitrary test data for the passthrough test, not the real
+  version (the client passes the version through, it does not
+  enforce it). `tests/smoke_real_daemon.rs` asserts the real
+  protocol (`"1.5"`). The workspace test suite does not run
+  them (`apps/desktop/src-tauri` is excluded from the
+  workspace).
