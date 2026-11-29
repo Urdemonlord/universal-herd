@@ -1,10 +1,12 @@
-# Daemon DNS PR-2 (protocol 1.4)
+# Daemon DNS PR-2 (protocol 1.4 introduced the DNS methods;
+current protocol is 1.6, see `system.status`)
 
 Embedded DNS server for linked `.test` domains, built into the
 daemon on hickory-server 0.26.3. Listens on 127.0.0.1:53 (UDP and
 TCP). Answers `.test` from the link table, forwards everything
-else to the system resolver. No TLS (PR-3), no proxy changes
-(PR-1 already serves HTTP on port 80).
+else to the system resolver. TLS termination is PR-3 (see
+`docs/daemon-tls-pr3.md`); no proxy changes here (PR-1 already
+serves HTTP on port 80).
 
 ## Answer model
 
@@ -37,7 +39,9 @@ becomes SERVFAIL.
 
 ## Methods
 
-Protocol version is `1.4` (`system.status` reports it).
+Protocol version is `1.6` (`system.status` reports it). The
+`1.4` in the title is the protocol version that introduced
+these DNS methods.
 
 ### `dns.start`
 
@@ -78,9 +82,13 @@ resolvers query port 53, so production use is port 53.
 
 ### `dns.stop`
 
-Params: none. Cancels the server shutdown token and waits for
-`block_until_done` to finish, so in-flight queries are not cut
-off by dropping the task. Returns `{"running": false, "port":
+Params: none. Cancels the server shutdown token (no new
+accepts), waits up to 2s for queries already accepted to
+finish (the drain deadline), then waits for
+`block_until_done` to finish. A forwarded query still waiting
+on a slow upstream when the deadline expires can still lose
+its answer, because hickory drops its per-socket task set
+when the accept loop exits. Returns `{"running": false, "port":
 53}`. `-32602` when the DNS server is not running.
 
 ### `dns.status`
@@ -107,8 +115,11 @@ settings on the loopback interface: `resolvectl dns lo ...`
 fails with "Link lo is loopback device", and no privilege
 bypasses it. The `ip` command must exist (`iproute2`); without
 it install fails -32010 with a clear message. macOS: writes
-`/etc/resolver/test` (`nameserver 127.0.0.1`) and nudges
-mDNSResponder; the suggested recovery command creates the
+`/etc/resolver/test` (`nameserver 127.0.0.1` plus the ownership
+marker `# managed by Herd`); a file without the marker is
+treated as foreign, so install refuses to overwrite it and
+uninstall never deletes it. The file is nudged to mDNSResponder
+after writing; the suggested recovery command creates the
 directory first (`sudo mkdir -p /etc/resolver`). Windows:
 `Add-DnsClientNrptRule -Namespace ".test" -NameServers
 "127.0.0.1" -DisplayName "Herd"` in an elevated PowerShell.
@@ -156,7 +167,7 @@ cannot be detected is `unknown`, never a guessed yes.
    "system_resolves": "no",
    "system_detail": "api.test does not resolve through the system resolver"
  },
- "proxy": {"running": false, "port": null},
+ "proxy": {"running": false, "port": null, "tls_port": null},
  "ca": {"exists": false, "trusted": "no",
         "detail": "no Herd CA yet; run `herd domains secure <domain>` first"}}
 ```
@@ -171,7 +182,9 @@ cannot be detected is `unknown`, never a guessed yes.
 - DNS, end to end: the first linked domain is resolved through
   the system resolver (`getaddrinfo`). `yes` only when it
   returns 127.0.0.1.
-- Proxy: `proxy.status` (running, port).
+- Proxy: `proxy.status` (running, port, `tls_port`: null when
+  the proxy is stopped, the configured TLS port when it is
+  running).
 - CA: `exists` is whether `certs/ca.crt` exists. `trusted` on
   Linux checks whether the Debian/Ubuntu bundle
   `/etc/ssl/certs/ca-certificates.crt` contains the CA text;
@@ -179,8 +192,10 @@ cannot be detected is `unknown`, never a guessed yes.
   certificate with the current CA (PEM body), so an older Herd
   CA in the keychain does not report the current one as
   trusted; a mismatch reports `no`, and only a CA file that
-  cannot be read reports `unknown`. On Windows it is `unknown`.
-  Trust installation itself is PR-3.
+  cannot be read reports `unknown`. On Windows it checks the
+  Local Machine Root store by subject (a stale Herd CA reports
+  trusted; see `docs/daemon-tls-pr3.md`). Trust installation
+  itself is PR-3 (see `docs/daemon-tls-pr3.md`).
 
 ## CLI
 
@@ -231,8 +246,16 @@ herd doctor
   live step with an injected resolver backend is out of scope
   for this PR; the opt-in gate is the honest fix for now.
 - Smoke test (manual, real daemon + CLI + dig, no resolver
-  registration): `herd dns start --port 15353` then `dig
-  @127.0.0.1 -p 15353 web.test A +tcp` answers 127.0.0.1.
+  registration): link a project to `web.test` first (an
+  unlinked `.test` name answers NXDOMAIN), then start the
+  server and query it:
+
+  ```sh
+  herd projects link ~/web web.test
+  herd dns start --port 15353
+  dig @127.0.0.1 -p 15353 web.test A +tcp   # answers 127.0.0.1
+  ```
+
   In the sandbox, curl to localhost must use `--noproxy`, or
   it talks to the sandbox egress proxy (MITM) instead.
 
@@ -264,8 +287,9 @@ must be spawned async, never with a blocking wait.
 - No setuid/sudo helper: install/uninstall run the OS command
   directly and fail clearly without privilege. The helper is an
   open product decision (plan section 10).
-- CA trust install is PR-3; `system.doctor` only reports
-  whether the CA is trusted, it never installs trust.
+- CA trust install landed in PR-3 (see `docs/daemon-tls-pr3.md`);
+  `system.doctor` only reports whether the CA is trusted, it
+  never installs trust.
 - Windows NRPT detection in the doctor reports `unknown`;
   the install/uninstall commands exist but are untested.
 - The macOS 26 `/etc/resolver/` risk from the spike (a single
@@ -274,11 +298,13 @@ must be spawned async, never with a blocking wait.
   open and needs a live Mac test.
 - Firefox uses its own NSS store and will not trust the Herd
   CA from the system store; that needs the enterprise-roots
-  step documented in the spike (PR-3 scope).
-- The desktop Tauri tests still assert protocol `"1.3"`
-  (`apps/desktop/src-tauri/src/client.rs` mock and
-  `tests/smoke_real_daemon.rs`); they are test-only staleness
-  (the client passes the version through, it does not enforce
-  it) and need a one-line update each to `"1.4"` with the
-  desktop touch. The workspace test suite does not run them
-  (`apps/desktop/src-tauri` is excluded from the workspace).
+  step documented in the spike (PR-3 scope, still open after
+  PR-3).
+- The desktop Tauri test client mock still returns protocol
+  `"1.4"` (`apps/desktop/src-tauri/src/client.rs`); it is
+  arbitrary test data for the passthrough test, not the real
+  version (the client passes the version through, it does not
+  enforce it). `tests/smoke_real_daemon.rs` asserts the real
+  protocol (`"1.6"`). The workspace test suite does not run
+  them (`apps/desktop/src-tauri` is excluded from the
+  workspace).

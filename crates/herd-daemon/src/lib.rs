@@ -1,5 +1,10 @@
 use anyhow::{Context, Result};
-use certs::{CA_ISSUER, certs_dir, create_leaf, leaf_exists, remove_leaf};
+use certs::{
+    CA_ISSUER, StashedLeaf, certs_dir, create_leaf, leaf_crt_file_name, leaf_exists,
+    leaf_key_file_name, remove_leaf, stash_leaf,
+};
+#[cfg(test)]
+use certs::{leaf_crt_path, leaf_key_path};
 use directories::ProjectDirs;
 use dns::DnsHandle;
 use herd_core::{ProjectCandidate, detect_project, scan_projects};
@@ -34,6 +39,8 @@ pub mod proxy;
 pub mod runtimes;
 pub mod state;
 pub mod supervisor;
+pub mod tls;
+pub mod trust;
 
 pub const DEFAULT_PORT: u16 = 47831;
 
@@ -85,6 +92,20 @@ pub struct DaemonState {
     /// Held across the whole blocking certificate call, and by
     /// `domains.unsecure` while it deletes the leaf files.
     certs: Mutex<()>,
+    /// Serializes CA trust install/uninstall: the two handlers
+    /// shell out to the OS trust store (copy/remove the anchor,
+    /// then refresh the bundle), and an uninstall interleaved
+    /// between an install's copy and its refresh would report
+    /// `installed: true` for a bundle that does not contain the
+    /// CA. Held across the whole blocking call, refresh included.
+    /// Trust handlers also take `certs` first (lock order
+    /// certs, then trust, C-10): `domains.secure` writes
+    /// `ca.crt` non-atomically under `certs` while generating
+    /// the CA, and a concurrent trust install reading that
+    /// file under `trust` alone could copy a half-written CA
+    /// into the system store. The two locks never overlap in
+    /// the other direction, so this order cannot deadlock.
+    trust: Mutex<()>,
     /// The running HTTP proxy (PR-1), if `proxy.start` was called.
     /// Only the proxy handlers touch this slot; the HTTP request
     /// handler never locks it, so it cannot deadlock against the
@@ -104,6 +125,7 @@ impl DaemonState {
             supervisor: Mutex::new(supervisor),
             config_dir: dir.to_path_buf(),
             certs: Mutex::new(()),
+            trust: Mutex::new(()),
             proxy: Mutex::new(None),
             dns: Mutex::new(None),
         }))
@@ -195,6 +217,20 @@ fn required_str<'a>(request: &'a Request, field: &str) -> Result<&'a str, Respon
         .ok_or_else(|| invalid_params(request.id.clone(), format!("params.{field} is required")))
 }
 
+/// An optional `version` param: missing and explicit null both
+/// mean "no version pinned", but a present non-string value
+/// (e.g. `"version": 185`) is a type error, not an omission:
+/// silently treating it as omitted would pin no version in
+/// `projects.set_runtime` or install the default toolchain in
+/// `runtimes.install` when the caller asked for something else.
+fn optional_version_param(request: &Request) -> Result<Option<String>, Response> {
+    match request.params.get("version") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(version)) => Ok(Some(version.clone())),
+        Some(_) => Err(invalid_params(request.id.clone(), "params.version must be a string")),
+    }
+}
+
 fn canonical_dir(request: &Request, field: &str) -> Result<PathBuf, Response> {
     let raw = required_str(request, field)?;
     let path = fs::canonicalize(raw).map_err(|_| {
@@ -282,28 +318,51 @@ pub fn stored_dir(raw: &Path) -> PathBuf {
     let mut skip = 0usize;
     let mut prefix = absolute.as_path();
     loop {
-        match fs::canonicalize(prefix) {
-            Ok(canonical) => {
-                let mut out = canonical;
-                for component in suffix.iter().rev() {
-                    out.push(component);
+        // Windows `fs::canonicalize` resolves `..` lexically before
+        // opening the path, so a prefix still containing `..` can
+        // "succeed" by collapsing to an existing ancestor (e.g.
+        // `C:\proj` for `base\gone\..\..\proj`), which skips the
+        // pending-`..` accounting entirely. Only attempt canonicalize
+        // once the prefix has no `..` left; until then keep peeling.
+        // Unix realpath fails on a missing intermediate component, so
+        // this changes nothing there.
+        if !prefix.components().any(|c| matches!(c, Component::ParentDir))
+            && let Ok(canonical) = fs::canonicalize(prefix)
+        {
+            // A `..` that was peeled off the tail cancels a
+            // component of the surviving prefix: pop that
+            // many components off the canonical prefix before
+            // appending the tail, or the result names a
+            // directory under the cancelled component
+            // (`/base/keep/gone/../../proj` must resolve to
+            // `/base/proj`, not `/base/keep/proj`). When the
+            // prefix has too few components to pop, the path
+            // cannot be resolved at all, so fall back to the
+            // absolute spelling as before.
+            let mut out = canonical;
+            for _ in 0..skip {
+                if !out.pop() {
+                    return absolute;
                 }
-                return out;
             }
-            Err(_) => match prefix.parent() {
-                Some(parent) if !parent.as_os_str().is_empty() => {
-                    match prefix.components().next_back() {
-                        Some(Component::ParentDir) => skip += 1,
-                        Some(Component::Normal(name)) if skip == 0 => {
-                            suffix.push(name.to_os_string());
-                        }
-                        Some(Component::Normal(_)) => skip -= 1,
-                        _ => {}
+            for component in suffix.iter().rev() {
+                out.push(component);
+            }
+            return out;
+        }
+        match prefix.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                match prefix.components().next_back() {
+                    Some(Component::ParentDir) => skip += 1,
+                    Some(Component::Normal(name)) if skip == 0 => {
+                        suffix.push(name.to_os_string());
                     }
-                    prefix = parent;
+                    Some(Component::Normal(_)) => skip -= 1,
+                    _ => {}
                 }
-                _ => return absolute,
-            },
+                prefix = parent;
+            }
+            _ => return absolute,
         }
     }
 }
@@ -313,29 +372,110 @@ pub fn stored_dir(raw: &Path) -> PathBuf {
 /// (like `projects.link`, so a spelling such as `/srv/web/.` matches
 /// the linked project in route computation). The spelling as given is
 /// accepted when the OS resolves it; otherwise it is retried with
-/// `.`/`..` segments resolved lexically first. On Windows a canonical
-/// path carries the `\\?\` verbatim prefix, under which a trailing
-/// `/.` is not resolved by the OS, so the raw spelling fails `is_dir`
-/// even though the directory exists (the proxy_pr1 dotsvc case).
+/// `.` segments dropped only. `..` is never resolved lexically: after
+/// a symlink it pops the symlink's target, so a lexical collapse can
+/// name a different directory than the OS would (see
+/// `absolute_no_dot`). On Windows a canonical path carries the `\\?\`
+/// verbatim prefix, under which a trailing `/.` is not resolved by
+/// the OS, so the raw spelling fails `is_dir` even though the
+/// directory exists (the proxy_pr1 dotsvc case); dropping the `.`
+/// fixes that spelling without ever touching `..`.
 /// Checking the raw spelling first keeps previously accepted inputs
 /// byte-identical: same stored value on success, same message on
 /// rejection.
 fn resolve_service_workdir(dir: &str) -> Result<String, String> {
     let raw = PathBuf::from(dir);
-    let path = if raw.is_dir() {
-        raw
+    // C-9: check the raw spelling first. A `..` the OS resolves
+    // (the directory exists) is accepted as given: the doc above
+    // promises the spelling as given is accepted when the OS
+    // resolves it, and the stored value stays canonical anyway
+    // because `stored_dir` canonicalizes an existing directory.
+    if raw.is_dir() {
+        return Ok(path_string(&stored_dir(&raw)));
+    }
+    // Only the lexical fallback rejects `..`: `drop_dot_segments`
+    // rebuilds the path with `PathBuf::push`, and under a Windows
+    // verbatim (`\\?\`) prefix pushing `..` pops the last Normal
+    // component, so a spelling the OS cannot resolve would be
+    // silently rewritten to an unrelated directory.
+    if raw.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!(
+            "params.workdir is not a directory: {dir} (.. must resolve through the OS, not lexically)"
+        ));
+    }
+    let normalized = drop_dot_segments(&raw);
+    if !normalized.is_dir() {
+        return Err(format!("params.workdir is not a directory: {dir}"));
+    }
+    Ok(path_string(&stored_dir(&normalized)))
+}
+
+/// Absolutize a path without touching the filesystem, dropping `.`
+/// segments only; `..` segments are left exactly as spelled, for the
+/// OS to resolve (or for the caller to reject). One exception is a
+/// Windows verbatim (`\\?\`) prefix, under which `PathBuf::push`
+/// resolves `..` lexically by popping the previous component; see
+/// `drop_dot_segments_keeps_verbatim_prefix`.
+fn drop_dot_segments(raw: &Path) -> PathBuf {
+    let absolute = if raw.is_absolute() {
+        raw.to_path_buf()
     } else {
-        let normalized = lexical_normalize(&raw);
-        if !normalized.is_dir() {
-            return Err(format!("params.workdir is not a directory: {dir}"));
-        }
-        normalized
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")).join(raw)
     };
-    Ok(path_string(&stored_dir(&path)))
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        if !matches!(component, Component::CurDir) {
+            out.push(component.as_os_str());
+        }
+    }
+    out
 }
 
 fn path_string(path: &Path) -> String {
     path.to_string_lossy().to_string()
+}
+
+/// Stage the previous leaf pair on a blocking thread: staging
+/// copies the key and restricts it with `icacls` on Windows,
+/// which runs several synchronous processes and must not block
+/// the async dispatch worker. The cert guard stays held across
+/// the await, so no other secure/unsecure can interleave with
+/// the staging, the creation, or the restore.
+async fn stash_leaf_blocking(certs: PathBuf, domain: String) -> io::Result<StashedLeaf> {
+    tokio::task::spawn_blocking(move || stash_leaf(&certs, &domain))
+        .await
+        .map_err(|error| io::Error::other(format!("certificate staging task failed: {error}")))?
+}
+
+/// Restore a staged pair on a blocking thread, for the same
+/// reason: restoring re-restricts the key with `icacls`. A
+/// successful restore consumes the staged copies; a failed one
+/// keeps them, and the paths are returned alongside the error
+/// so the caller can name them in its message.
+async fn restore_stashed_leaf(
+    stashed: StashedLeaf,
+    certs: PathBuf,
+    domain: String,
+) -> (io::Result<()>, Vec<PathBuf>) {
+    let staged_paths: Vec<PathBuf> =
+        stashed.staged_paths().iter().map(|path| path.to_path_buf()).collect();
+    let result = tokio::task::spawn_blocking(move || {
+        let result = stashed.restore(&certs, &domain);
+        if result.is_ok() {
+            stashed.discard();
+        }
+        result
+    })
+    .await
+    .map_err(|error| io::Error::other(format!("certificate restore task failed: {error}")));
+    match result {
+        Ok(result) => (result, staged_paths),
+        Err(error) => (Err(error), staged_paths),
+    }
+}
+
+fn staged_paths_text(paths: &[PathBuf]) -> String {
+    paths.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", ")
 }
 
 fn unix_secs(time: SystemTime) -> u64 {
@@ -359,12 +499,18 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             // The desktop calls this on exit when it started the
             // daemon, so an installer can replace herd.exe (a running
             // executable is locked on Windows). The response is
-            // written first: exit on a thread after a short delay, so
+            // written first: exit on a task after a short delay, so
             // the caller sees the success instead of a dropped
             // connection. State is already persisted atomically on
-            // every mutation, so no save is needed here.
-            std::thread::spawn(|| {
-                std::thread::sleep(std::time::Duration::from_millis(200));
+            // every mutation, so no save is needed here. Supervised
+            // services are stopped before the exit: they run in their
+            // own process groups with no parent-death signal, so an
+            // exit without stopping them would orphan them.
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                let mut supervisor = state.supervisor.lock().await;
+                supervisor.stop_all().await;
                 std::process::exit(0);
             });
             Response::success(request.id, json!({"shutdown": true}))
@@ -450,7 +596,17 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     })
                 })
                 .collect();
-            Response::success(request.id, json!({"projects": projects}))
+            Response::success(
+                request.id,
+                json!({
+                    "projects": projects,
+                    // The configured park roots exactly as stored,
+                    // including roots with no project yet: the
+                    // desktop renders these directly instead of
+                    // deriving them from project paths.
+                    "parked_paths": store.state.parked_paths,
+                }),
+            )
         }
         "runtimes.list" => {
             let runtimes = tokio::task::spawn_blocking(detect_runtimes).await.unwrap_or_default();
@@ -461,8 +617,10 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(runtime) => runtime.to_string(),
                 Err(response) => return response,
             };
-            let version =
-                request.params.get("version").and_then(|v| v.as_str()).map(str::to_string);
+            let version = match optional_version_param(&request) {
+                Ok(version) => version,
+                Err(response) => return response,
+            };
             let rustup_present = find_program("rustup", &path_dirs()).is_some();
             let action = match install_plan(&runtime, version.as_deref(), rustup_present) {
                 Ok(action) => action,
@@ -533,8 +691,10 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     ),
                 );
             }
-            let version =
-                request.params.get("version").and_then(|v| v.as_str()).map(str::to_string);
+            let version = match optional_version_param(&request) {
+                Ok(version) => version,
+                Err(response) => return response,
+            };
             {
                 let store = state.store.read().await;
                 let depth = 3;
@@ -633,21 +793,41 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             // two concurrent secures could overwrite each other's
             // key/CSR. The guard is held across the blocking call.
             let _cert_guard = state.certs.lock().await;
+            // Stash a copy of the previous pair first: create_leaf
+            // installs the new pair before the record is saved, so
+            // without this a failed save would destroy the pair that
+            // was working before the call. Staging runs on a
+            // blocking thread (it restricts the staged key with
+            // `icacls` on Windows); the guard above stays held
+            // across the await.
+            let stashed = match stash_leaf_blocking(certs.clone(), domain.clone()).await {
+                Ok(stashed) => stashed,
+                Err(error) => {
+                    return internal_error(
+                        request.id,
+                        format!("cannot stage the previous certificate: {error}"),
+                    );
+                }
+            };
             let created = tokio::task::spawn_blocking(move || {
                 create_leaf(&certs, &domain_for_task, &openssl)
             })
             .await;
             let expires_at = match created {
                 Ok(Ok(expires_at)) => expires_at,
-                Ok(Err(message)) => return internal_error(request.id, message),
+                Ok(Err(message)) => {
+                    stashed.discard();
+                    return internal_error(request.id, message);
+                }
                 Err(error) => {
+                    stashed.discard();
                     return internal_error(request.id, format!("certificate task failed: {error}"));
                 }
             };
             let record = DomainCert {
                 domain: domain.clone(),
-                cert_file: format!("{domain}.crt"),
-                key_file: format!("{domain}.key"),
+                cert_file: leaf_crt_file_name(&domain),
+                key_file: leaf_key_file_name(&domain),
                 created_at: unix_secs(SystemTime::now()),
                 expires_at,
                 issuer: CA_ISSUER.to_string(),
@@ -657,17 +837,33 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 s.upsert_domain(record);
                 Ok(())
             }) {
-                Ok(()) => Response::success(
-                    request.id,
-                    json!({"domain": domain, "secured": true, "expires_at": expires_at, "issuer": CA_ISSUER}),
-                ),
+                Ok(()) => {
+                    stashed.discard();
+                    Response::success(
+                        request.id,
+                        json!({"domain": domain, "secured": true, "expires_at": expires_at, "issuer": CA_ISSUER}),
+                    )
+                }
                 Err(error) => {
-                    // The certificate files were just created but the
-                    // record did not persist: remove them so a retry
-                    // starts clean instead of seeing a stale pair.
+                    // The new pair is installed but the record did
+                    // not persist: remove the new pair and put the
+                    // previous pair back, so the domain keeps
+                    // serving the old certificate instead of losing
+                    // TLS entirely. The restore runs on a blocking
+                    // thread (it re-restricts the key with `icacls`
+                    // on Windows).
                     let certs = certs_dir(state.config_dir());
                     let _ = remove_leaf(&certs, &domain);
-                    state_error(request.id, error)
+                    match restore_stashed_leaf(stashed, certs, domain.clone()).await {
+                        (Ok(()), _) => state_error(request.id, error),
+                        (Err(restore_error), staged_paths) => internal_error(
+                            request.id,
+                            format!(
+                                "certificate record did not persist and the previous certificate could not be restored: {restore_error}; staged copy kept at {}",
+                                staged_paths_text(&staged_paths)
+                            ),
+                        ),
+                    }
                 }
             }
         }
@@ -679,25 +875,71 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Err(response) => return response,
             };
             let certs = certs_dir(state.config_dir());
-            // Delete the files first and propagate failures: removing
-            // the record first would report success while the files
-            // remain, with no retry path left.
+            // Stage a copy of the pair first, then delete the live
+            // files, then remove the record: when the record save
+            // fails, the staged copy is put back, so a failed
+            // unsecure never leaves the record pointing at files
+            // that are already gone.
             let _cert_guard = state.certs.lock().await;
+            let stashed = match stash_leaf_blocking(certs.clone(), domain.clone()).await {
+                Ok(stashed) => stashed,
+                Err(error) => {
+                    return internal_error(
+                        request.id,
+                        format!("cannot stage the certificate files: {error}"),
+                    );
+                }
+            };
             if let Err(error) = remove_leaf(&certs, &domain) {
-                return internal_error(
-                    request.id,
-                    format!("cannot delete certificate files: {error}"),
-                );
+                // `remove_leaf` deletes the key first: a failure on
+                // the crt leaves the key already gone, so restore
+                // the pair from the stash instead of discarding the
+                // only backup while the record still points at it.
+                // When the restore itself fails, keep the staged
+                // copy and name its path, like the save-failure
+                // branch in `domains.secure`. The restore runs on
+                // a blocking thread (it re-restricts the key with
+                // `icacls` on Windows).
+                return match restore_stashed_leaf(stashed, certs, domain.clone()).await {
+                    (Ok(()), _) => internal_error(
+                        request.id,
+                        format!("cannot delete certificate files: {error}"),
+                    ),
+                    (Err(restore_error), staged_paths) => internal_error(
+                        request.id,
+                        format!(
+                            "cannot delete certificate files: {error}; the previous certificate could not be restored: {restore_error}; staged copy kept at {}",
+                            staged_paths_text(&staged_paths)
+                        ),
+                    ),
+                };
             }
             let mut store = state.store.write().await;
             match store.apply(|s| s.remove_domain(&domain)) {
                 Ok(()) => {
+                    stashed.discard();
                     Response::success(request.id, json!({"domain": domain, "secured": false}))
                 }
-                Err(error) => state_error(request.id, error),
+                Err(error) => match restore_stashed_leaf(stashed, certs, domain.clone()).await {
+                    (Ok(()), _) => state_error(request.id, error),
+                    (Err(restore_error), staged_paths) => internal_error(
+                        request.id,
+                        format!(
+                            "certificate record did not persist and the certificate files could not be restored: {restore_error}; staged copy kept at {}",
+                            staged_paths_text(&staged_paths)
+                        ),
+                    ),
+                },
             }
         }
         "domains.list" => {
+            // Read under the certs lock, in the same order as the
+            // mutation paths (`domains.secure`/`unsecure` lock
+            // certs, then the store): otherwise a re-secure that
+            // already installed a new pair but has not saved its
+            // record yet makes list report the old expiry as the
+            // current one.
+            let _cert_guard = state.certs.lock().await;
             let store = state.store.read().await;
             let certs = certs_dir(state.config_dir());
             let known = known_projects(&store, 3);
@@ -896,14 +1138,43 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     _ => return invalid_params(request.id, "params.port must be 1-65535"),
                 },
             };
+            // TLS is on by default (443); an explicit null disables
+            // it, so an unprivileged `proxy.start` on a custom HTTP
+            // port keeps working without a TLS listener.
+            let tls_port = match request.params.get("tls_port") {
+                Some(Value::Null) => None,
+                None => Some(tls::DEFAULT_TLS_PORT),
+                Some(value) => match value.as_u64() {
+                    Some(port) if (1..=65535).contains(&port) => Some(port as u16),
+                    _ => {
+                        return invalid_params(
+                            request.id,
+                            "params.tls_port must be 1-65535 or null",
+                        );
+                    }
+                },
+            };
             let mut slot = state.proxy.lock().await;
             if let Some(handle) = slot.as_ref() {
                 if handle.is_terminated() {
                     // The listener gave up after repeated accept
                     // errors: reap the dead handle so a fresh proxy
-                    // can start instead of refusing forever.
+                    // can start instead of refusing forever. Drop
+                    // the slot lock while the old handle drains:
+                    // holding it would block `proxy.status` (and a
+                    // concurrent `proxy.stop`) for the whole drain.
+                    // Re-check the slot after re-locking: another
+                    // start may have won it while we were draining.
                     let old = slot.take().unwrap();
+                    drop(slot);
                     old.stop().await;
+                    slot = state.proxy.lock().await;
+                    if slot.is_some() {
+                        return internal_error(
+                            request.id,
+                            "proxy is already running; stop it first with proxy.stop",
+                        );
+                    }
                 } else {
                     return internal_error(
                         request.id,
@@ -911,26 +1182,39 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     );
                 }
             }
-            match proxy::start_proxy(Arc::clone(&state), port).await {
+            match proxy::start_proxy(Arc::clone(&state), port, tls_port).await {
                 Ok(handle) => {
                     let started_at = unix_secs(handle.started_at);
+                    let tls_port = handle.tls_port;
                     *slot = Some(handle);
                     Response::success(
                         request.id,
-                        json!({"running": true, "port": port, "started_at": started_at}),
+                        json!({"running": true, "port": port, "tls_port": tls_port, "started_at": started_at}),
                     )
                 }
                 Err(message) => internal_error(request.id, message),
             }
         }
         "proxy.stop" => {
-            let mut slot = state.proxy.lock().await;
-            let Some(handle) = slot.take() else {
-                return invalid_params(request.id, "proxy is not running");
+            // Take the handle out and drop the slot lock before
+            // draining: `stop` waits for the connections to finish
+            // (up to the grace period), and holding the lock that
+            // whole time would block `proxy.status` and a
+            // concurrent `proxy.start`.
+            let handle = {
+                let mut slot = state.proxy.lock().await;
+                let Some(handle) = slot.take() else {
+                    return invalid_params(request.id, "proxy is not running");
+                };
+                handle
             };
             let port = handle.port;
+            let tls_port = handle.tls_port;
             handle.stop().await;
-            Response::success(request.id, json!({"running": false, "port": port}))
+            Response::success(
+                request.id,
+                json!({"running": false, "port": port, "tls_port": tls_port}),
+            )
         }
         "proxy.status" => {
             let slot = state.proxy.lock().await;
@@ -940,11 +1224,11 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 // accept loop had died.
                 Some(handle) if !handle.is_terminated() => Response::success(
                     request.id,
-                    json!({"running": true, "port": handle.port, "started_at": unix_secs(handle.started_at)}),
+                    json!({"running": true, "port": handle.port, "tls_port": handle.tls_port, "started_at": unix_secs(handle.started_at)}),
                 ),
                 _ => Response::success(
                     request.id,
-                    json!({"running": false, "port": null, "started_at": null}),
+                    json!({"running": false, "port": null, "tls_port": null, "started_at": null}),
                 ),
             }
         }
@@ -1091,6 +1375,49 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             Ok(Err(message)) => internal_error(request.id, message),
             Err(error) => internal_error(request.id, format!("uninstall task failed: {error}")),
         },
+        // Trust install/uninstall run on a blocking thread: they
+        // shell out to the OS trust store (update-ca-certificates,
+        // security, PowerShell) and must not block the RPC loop.
+        // The CLI asks for explicit confirmation before calling
+        // these; the daemon itself does not prompt.
+        "trust.install" => {
+            let config_dir = state.config_dir().to_path_buf();
+            // Serialize against `trust.uninstall`: the whole
+            // operation, refresh included, runs under one lock.
+            // Take `certs` first (C-10, lock order certs, then
+            // trust): `install_ca_trust` reads `ca.crt`, which
+            // `domains.secure` writes non-atomically under
+            // `certs` while generating the CA.
+            let _cert_guard = state.certs.lock().await;
+            let _trust_guard = state.trust.lock().await;
+            match tokio::task::spawn_blocking(move || trust::install_ca_trust(&config_dir)).await {
+                Ok(Ok((method, detail))) => Response::success(
+                    request.id,
+                    json!({"installed": true, "method": method.as_str(), "detail": detail}),
+                ),
+                Ok(Err(message)) => internal_error(request.id, message),
+                Err(error) => internal_error(request.id, format!("install task failed: {error}")),
+            }
+        }
+        "trust.uninstall" => {
+            let config_dir = state.config_dir().to_path_buf();
+            // Serialize against `trust.install`: the whole
+            // operation, refresh included, runs under one lock.
+            // Take `certs` first, same order as `trust.install`
+            // (C-10): uninstall reads `ca.crt` to decide whether
+            // the anchor is its own.
+            let _cert_guard = state.certs.lock().await;
+            let _trust_guard = state.trust.lock().await;
+            match tokio::task::spawn_blocking(move || trust::uninstall_ca_trust(&config_dir)).await
+            {
+                Ok(Ok((method, detail))) => Response::success(
+                    request.id,
+                    json!({"installed": false, "method": method.as_str(), "detail": detail}),
+                ),
+                Ok(Err(message)) => internal_error(request.id, message),
+                Err(error) => internal_error(request.id, format!("uninstall task failed: {error}")),
+            }
+        }
         "system.doctor" => {
             let report = dns::doctor_report(&state).await;
             Response::success(request.id, report)
@@ -1183,11 +1510,51 @@ pub fn read_token() -> io::Result<String> {
 mod tests {
     use super::*;
 
+    /// An exclusive temp dir that is removed when the guard
+    /// drops, so a panic mid-test never leaves the fixture
+    /// behind. The name is exclusive (pid + timestamp + a
+    /// counter), so a stale dir from an earlier run can never
+    /// be mistaken for this run's dir. Same pattern as the
+    /// integration-test guard in `tests/tls_pr3.rs`, duplicated
+    /// here because each test module is its own crate scope.
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    static TEMP_DIR_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            for _ in 0..100 {
+                let n = TEMP_DIR_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let nanos =
+                    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+                let path = std::env::temp_dir()
+                    .join(format!("{prefix}-{}-{nanos}-{n}", std::process::id()));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self { path },
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("cannot create temp dir {}: {error}", path.display()),
+                }
+            }
+            panic!("cannot create an exclusive temp dir for {prefix}");
+        }
+
+        fn path(&self) -> &PathBuf {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
     #[test]
     fn stored_dir_canonicalizes_when_present_and_deleted() {
-        let base =
-            std::env::temp_dir().join(format!("herd-stored-dir-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
+        let base_guard = TempDirGuard::new("herd-stored-dir-test");
+        let base = base_guard.path();
         let target = base.join("sub").join("proj");
         fs::create_dir_all(&target).unwrap();
         // Existing directory: canonicalized (resolves `.` segments and
@@ -1199,9 +1566,9 @@ mod tests {
         // the deleted path matches what was stored when it existed.
         // The expectation is the canonical base (identical to `base`
         // unless the temp dir itself is reached through a symlink).
-        let base_canonical = fs::canonicalize(&base).unwrap();
+        let base_canonical = fs::canonicalize(base).unwrap();
         let deleted_target = base_canonical.join("sub").join("proj");
-        fs::remove_dir_all(&base).unwrap();
+        fs::remove_dir_all(base).unwrap();
         assert_eq!(stored_dir(&target), deleted_target);
         assert_eq!(
             stored_dir(&base.join("sub").join("..").join("sub").join("proj")),
@@ -1217,9 +1584,8 @@ mod tests {
         // the surviving prefix still resolves, so the deleted path
         // matches what was stored when it existed (the macOS TMPDIR
         // case: /var is a symlink to /private/var).
-        let link_base =
-            std::env::temp_dir().join(format!("herd-stored-dir-link-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&link_base);
+        let link_guard = TempDirGuard::new("herd-stored-dir-link");
+        let link_base = link_guard.path();
         let real = link_base.join("real");
         let target = real.join("proj");
         fs::create_dir_all(&target).unwrap();
@@ -1233,7 +1599,40 @@ mod tests {
             fs::remove_dir_all(&target).unwrap();
             assert_eq!(stored_dir(&via_link), target_canonical);
         }
-        let _ = fs::remove_dir_all(&link_base);
+    }
+
+    /// A pending `..` peeled off a deleted tail cancels a
+    /// component of the surviving prefix: `/base/keep/gone/../../proj`
+    /// with `gone` and `proj` deleted names `/base/proj`, not
+    /// `/base/keep/proj` (the `..` after `gone` cancels `gone`,
+    /// the second `..` cancels `keep`).
+    #[test]
+    fn stored_dir_applies_pending_dotdot_to_the_surviving_prefix() {
+        let guard = TempDirGuard::new("herd-stored-dir-skip");
+        let base = guard.path();
+        let keep = base.join("keep");
+        fs::create_dir_all(&keep).unwrap();
+        let base_canonical = fs::canonicalize(base).unwrap();
+        assert_eq!(
+            stored_dir(&base.join("keep").join("gone").join("..").join("..").join("proj")),
+            base_canonical.join("proj")
+        );
+        // Too many `..` for the surviving prefix: the path cannot
+        // be resolved, so the absolute spelling is returned. The
+        // missing `gone` keeps every prefix unresolvable until
+        // `base` itself, which has too few components left to
+        // absorb the pending `..`. Twelve `..` (eleven pending
+        // after `gone` cancels one) exceeds any plausible temp-dir
+        // depth: four was enough on Linux (`/tmp/<name>`) but
+        // macOS temp dirs are eight components deep
+        // (`/private/var/folders/xx/<hash>/T/<name>`), so four
+        // `..` resolved there instead of falling back.
+        let mut raw = base.join("gone");
+        for _ in 0..12 {
+            raw = raw.join("..");
+        }
+        raw = raw.join("proj");
+        assert_eq!(stored_dir(&raw), raw);
     }
 
     /// A `..` after a symlink pops the symlink's target, even when
@@ -1243,9 +1642,8 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn stored_dir_resolves_dotdot_after_symlink_when_deleted() {
-        let base =
-            std::env::temp_dir().join(format!("herd-stored-dir-dotdot-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
+        let guard = TempDirGuard::new("herd-stored-dir-dotdot");
+        let base = guard.path();
         let other = base.join("other");
         let child = other.join("child");
         let target = other.join("proj");
@@ -1257,13 +1655,12 @@ mod tests {
         let stored = fs::canonicalize(&target).unwrap();
         fs::remove_dir_all(&target).unwrap();
         assert_eq!(stored_dir(&base.join("link").join("..").join("proj")), stored);
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn service_workdir_accepts_trailing_dot_spelling() {
-        let base = std::env::temp_dir().join(format!("herd-workdir-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
+        let guard = TempDirGuard::new("herd-workdir-test");
+        let base = guard.path();
         let target = base.join("proj");
         fs::create_dir_all(&target).unwrap();
         // A workdir spelled with a trailing `/.` stores the canonical
@@ -1279,14 +1676,38 @@ mod tests {
             resolve_service_workdir(&target.to_string_lossy()).unwrap(),
             canonical.to_string_lossy()
         );
-        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn service_workdir_accepts_dotdot_spelling_resolved_by_os() {
+        // C-9: a `..` spelling the OS resolves is accepted, and
+        // the stored value is still the canonical path (via
+        // `stored_dir`), so route matching against `projects.link`
+        // is unaffected.
+        let guard = TempDirGuard::new("herd-workdir-dotdot");
+        let base = guard.path();
+        let target = base.join("proj");
+        let sibling = base.join("sub");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        let canonical = fs::canonicalize(&target).unwrap();
+        assert_eq!(
+            resolve_service_workdir(&format!("{}/../proj", sibling.to_string_lossy())).unwrap(),
+            canonical.to_string_lossy()
+        );
+        // A `..` spelling the OS cannot resolve is still
+        // rejected, never rewritten lexically.
+        let error =
+            resolve_service_workdir(&format!("{}/../nope", sibling.to_string_lossy())).unwrap_err();
+        assert!(error.contains("is not a directory"), "{error}");
     }
 
     #[test]
     fn service_workdir_rejects_missing_directory() {
-        let missing = std::env::temp_dir()
-            .join(format!("herd-workdir-missing-{}", std::process::id()))
-            .join("nope");
+        // The missing path lives inside the fixture dir, which
+        // exists, but is never created itself.
+        let guard = TempDirGuard::new("herd-workdir-missing");
+        let missing = guard.path().join("nope");
         let missing_str = missing.to_string_lossy();
         let error = resolve_service_workdir(&missing_str).unwrap_err();
         assert!(error.contains("is not a directory"), "{error}");
@@ -1294,16 +1715,54 @@ mod tests {
     }
 
     #[test]
+    fn drop_dot_segments_only_drops_curdir() {
+        // Absolute per platform: on Windows a drive-less `/a/...`
+        // is not absolute, so `drop_dot_segments` would join it
+        // onto the current directory and the expectation would
+        // never match.
+        let root = if cfg!(windows) { PathBuf::from("C:\\a") } else { PathBuf::from("/a") };
+        assert_eq!(
+            drop_dot_segments(&root.join(".").join("b").join(".").join("c")),
+            root.join("b").join("c")
+        );
+        // `..` is left exactly as spelled, for the OS to resolve.
+        assert_eq!(drop_dot_segments(&root.join("..").join("b")), root.join("..").join("b"));
+    }
+
+    /// A verbatim (`\\?\`) spelling keeps its prefix while `.`
+    /// segments are dropped. `..` is NOT left as spelled here:
+    /// `PathBuf::push` resolves `..` lexically under a verbatim
+    /// prefix (it pops the previous Normal component), so
+    /// `a\..\b` rebuilds as just `b`. Production code never
+    /// relies on the literal spelling: `resolve_service_workdir`
+    /// only reaches `drop_dot_segments` when the OS could not
+    /// resolve the raw spelling, and rejects `..` there.
+    #[test]
+    #[cfg(windows)]
+    fn drop_dot_segments_keeps_verbatim_prefix() {
+        assert_eq!(
+            drop_dot_segments(Path::new("\\\\?\\C:\\a\\.\\b")),
+            PathBuf::from("\\\\?\\C:\\a\\b")
+        );
+        assert_eq!(
+            drop_dot_segments(Path::new("\\\\?\\C:\\a\\..\\b")),
+            PathBuf::from("\\\\?\\C:\\b")
+        );
+    }
+
+    #[test]
     #[cfg(unix)]
-    fn service_workdir_accepts_lexical_spelling_when_os_resolution_fails() {
+    fn service_workdir_rejects_dotdot_spelling_when_os_resolution_fails() {
         // Linux analogue of the Windows verbatim-prefix case: the raw
         // spelling is unresolvable by the OS, but the lexically
         // normalized spelling names an existing directory. `link`
         // points at `other/real`, so the OS resolves `link/../x` to
         // `other/x` (missing), while the lexical reading is `base/x`
-        // (present).
-        let base = std::env::temp_dir().join(format!("herd-workdir-link-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
+        // (present). The old code accepted the lexical reading and
+        // stored an unrelated directory; the fallback must reject
+        // `..` instead of guessing what the OS would resolve.
+        let guard = TempDirGuard::new("herd-workdir-link");
+        let base = guard.path();
         let real = base.join("other").join("real");
         fs::create_dir_all(&real).unwrap();
         let target = base.join("x");
@@ -1311,11 +1770,144 @@ mod tests {
         std::os::unix::fs::symlink(&real, base.join("link")).unwrap();
         let spelled = base.join("link").join("..").join("x");
         assert!(!spelled.is_dir(), "test setup: OS must not resolve the spelling");
-        let canonical = fs::canonicalize(&target).unwrap();
-        assert_eq!(
-            resolve_service_workdir(&spelled.to_string_lossy()).unwrap(),
-            canonical.to_string_lossy()
+        let error = resolve_service_workdir(&spelled.to_string_lossy()).unwrap_err();
+        assert!(error.contains("is not a directory"), "{error}");
+    }
+
+    fn rpc_request(method: &str, params: Value) -> Request {
+        Request { jsonrpc: "2.0".into(), id: json!(1), method: method.into(), params, token: None }
+    }
+
+    /// A partial `remove_leaf` in `domains.unsecure` must not
+    /// destroy the staged key: when deleting the crt fails after
+    /// the key is already gone, the handler restores the key from
+    /// the stash instead of discarding it. (CodeRabbit PR #13
+    /// ronde 2, R2A-5.) The crt delete is forced to fail by
+    /// replacing the crt file with a directory, so `remove_file`
+    /// errors on it after the key was removed.
+    #[tokio::test]
+    async fn unsecure_restores_key_when_crt_delete_fails() {
+        if find_program("openssl", &path_dirs()).is_none() {
+            eprintln!("skipping: openssl is not installed");
+            return;
+        }
+        let guard = TempDirGuard::new("herd-unsecure-restore");
+        let base = guard.path();
+        let config_dir = base.join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let web = base.join("web");
+        fs::create_dir_all(&web).unwrap();
+        fs::write(web.join("package.json"), "{}").unwrap();
+        let state = DaemonState::load(&config_dir).unwrap();
+        let response = dispatch(
+            rpc_request("projects.link", json!({"path": web, "domain": "myapp"})),
+            Arc::clone(&state),
+        )
+        .await;
+        assert!(response.error.is_none(), "{response:?}");
+        let response = dispatch(
+            rpc_request("domains.secure", json!({"domain": "myapp.test"})),
+            Arc::clone(&state),
+        )
+        .await;
+        assert!(response.error.is_none(), "{response:?}");
+        let certs = certs_dir(&config_dir);
+        let key_path = leaf_key_path(&certs, "myapp.test");
+        let crt_path = leaf_crt_path(&certs, "myapp.test");
+        let key_before = fs::read(&key_path).unwrap();
+        fs::remove_file(&crt_path).unwrap();
+        fs::create_dir(&crt_path).unwrap();
+        let response = dispatch(
+            rpc_request("domains.unsecure", json!({"domain": "myapp.test"})),
+            Arc::clone(&state),
+        )
+        .await;
+        let error = response.error.expect("unsecure must fail when the crt cannot be deleted");
+        assert!(error.message.contains("cannot delete certificate files"), "{}", error.message);
+        // The key is back from the stash: the record still points
+        // at the pair, so discarding the only backup would have
+        // left the domain without TLS.
+        assert_eq!(fs::read(&key_path).unwrap(), key_before);
+        // A successful restore consumes the staged copies.
+        assert!(
+            !certs.read_dir().unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".keep-")),
+            "staged copies must be discarded after a successful restore"
         );
-        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A present but non-string `version` is a -32602 type error,
+    /// not an omission: `"version": 185` must not silently pin
+    /// no version (`projects.set_runtime`) or install the
+    /// default toolchain (`runtimes.install`).
+    #[tokio::test]
+    async fn non_string_version_is_rejected_with_invalid_params() {
+        let guard = TempDirGuard::new("herd-version-type");
+        let config_dir = guard.path().join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let state = DaemonState::load(&config_dir).unwrap();
+        let response = dispatch(
+            rpc_request("runtimes.install", json!({"runtime": "rust", "version": 185})),
+            Arc::clone(&state),
+        )
+        .await;
+        let error = response.error.expect("a non-string version must be rejected");
+        assert_eq!(error.code, -32602, "{}", error.message);
+        assert!(error.message.contains("params.version must be a string"), "{}", error.message);
+        // The same check in `projects.set_runtime`, reached after
+        // the path and runtime checks pass.
+        let web = guard.path().join("web");
+        fs::create_dir_all(&web).unwrap();
+        let response = dispatch(
+            rpc_request(
+                "projects.set_runtime",
+                json!({"path": web, "runtime": "node", "version": 185}),
+            ),
+            Arc::clone(&state),
+        )
+        .await;
+        let error = response.error.expect("a non-string version must be rejected");
+        assert_eq!(error.code, -32602, "{}", error.message);
+        assert!(error.message.contains("params.version must be a string"), "{}", error.message);
+        // Missing and null versions still mean "no version".
+        assert!(optional_version_param(&rpc_request("x", json!({}))).unwrap().is_none());
+        assert!(
+            optional_version_param(&rpc_request("x", json!({"version": null}))).unwrap().is_none()
+        );
+        assert_eq!(
+            optional_version_param(&rpc_request("x", json!({"version": "1.85.0"})))
+                .unwrap()
+                .as_deref(),
+            Some("1.85.0")
+        );
+    }
+
+    /// `projects.list` exposes the configured park roots as
+    /// stored, including a root with no project yet.
+    #[tokio::test]
+    async fn projects_list_exposes_parked_paths() {
+        let guard = TempDirGuard::new("herd-parked-paths");
+        let config_dir = guard.path().join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let state = DaemonState::load(&config_dir).unwrap();
+        let empty = dispatch(rpc_request("projects.list", json!({})), Arc::clone(&state)).await;
+        assert!(empty.error.is_none(), "{empty:?}");
+        assert_eq!(empty.result.unwrap()["parked_paths"], json!([]));
+        let parked_dir = guard.path().join("projects");
+        fs::create_dir_all(&parked_dir).unwrap();
+        let parked_canonical = fs::canonicalize(&parked_dir).unwrap();
+        let parked =
+            dispatch(rpc_request("projects.park", json!({"path": parked_dir})), Arc::clone(&state))
+                .await;
+        assert!(parked.error.is_none(), "{parked:?}");
+        let listed = dispatch(rpc_request("projects.list", json!({})), Arc::clone(&state)).await;
+        assert!(listed.error.is_none(), "{listed:?}");
+        assert_eq!(
+            listed.result.unwrap()["parked_paths"],
+            json!([parked_canonical.to_string_lossy()])
+        );
     }
 }

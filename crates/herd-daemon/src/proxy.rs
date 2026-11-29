@@ -1,5 +1,5 @@
-//! HTTP proxy + static file server for linked `.test` domains (PR-1,
-//! protocol 1.3). Routes are computed from `state.json` (links,
+//! HTTP + HTTPS proxy + static file server for linked `.test` domains (PR-1,
+//! protocol 1.3; TLS termination PR-3, protocol 1.6). Routes are computed from `state.json` (links,
 //! services) every time they are needed; no route table is stored.
 //!
 //! Route order for one domain (plan section 3):
@@ -14,16 +14,19 @@
 //!    connection error. Subdomains `<sub>.name.test` go to the same
 //!    site as `name.test`.
 //!
-//! The HTTP server listens on 127.0.0.1 only. HTTP first; TLS is PR-3,
-//! DNS is PR-2. The route computation here is a port of the proven
+//! Both listeners bind 127.0.0.1 only. TLS (PR-3) terminates on 443
+//! with the leaf for the SNI name (`tls.rs`); DNS is PR-2. The route
+//! computation here is a port of the proven
 //! spike code (`spike-pr0/src/route.rs`, 8 tests) adapted to the
 //! daemon's `State` and `ServiceDef` types; the HTTP plumbing is a
-//! port of `spike-pr0/src/http_server.rs` (HTTP part only, no TLS).
+//! port of `spike-pr0/src/http_server.rs` (HTTP part, plus the TLS
+//! acceptor pattern from `spike-pr0/src/tls.rs`).
 //! API usage was verified against hyper 1.13.0 / hyper-util 0.1.21 /
 //! http-body-util 0.1.5 docs.rs and crate sources (see the spike
 //! report, section 0); the versions are pinned exactly in the
 //! workspace `Cargo.toml`.
 
+use crate::tls::build_tls_config;
 use crate::{DaemonState, lexical_normalize, state::State};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
@@ -46,10 +49,12 @@ use std::{
     time::{Duration, SystemTime},
 };
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     net::TcpListener,
     sync::{Mutex, watch},
     task::{JoinHandle, JoinSet},
 };
+use tokio_rustls::TlsAcceptor;
 
 /// Default HTTP listen port. `proxy.start` accepts an explicit port
 /// for tests and for machines where 80 is taken; production use is
@@ -85,7 +90,7 @@ pub struct RouteInfo {
 #[derive(Debug, PartialEq, Eq)]
 pub enum ResolvedRoute {
     Proxy { port: u16 },
-    Static { file: PathBuf },
+    Static { file: PathBuf, content_type: &'static str },
     Placeholder { domain: String },
     Unknown,
 }
@@ -197,8 +202,13 @@ fn hex_val(byte: u8) -> Option<u8> {
 /// Resolve a static file under `docroot` for `path`. Returns `None`
 /// when the file does not exist, the path tries to escape the
 /// docroot, or the path is not decodable to valid UTF-8. A directory
-/// request serves that directory's `index.html`.
-fn resolve_static(docroot: &Path, path: &str) -> Option<PathBuf> {
+/// request serves that directory's `index.html`. On success returns
+/// the canonical path to read from, plus the MIME type of the
+/// *logical* name that was requested: the canonical path may point
+/// at a file without an extension (a symlink like `theme.css` to an
+/// extensionless file), and taking the MIME from it would serve the
+/// stylesheet as `application/octet-stream`.
+fn resolve_static(docroot: &Path, path: &str) -> Option<(PathBuf, &'static str)> {
     // Decode first: an encoded `%2e%2e` segment must be caught by the
     // `..` check below, and `/hello%20world.html` must find the real
     // file. Decoding after the check would let encoded traversal
@@ -210,12 +220,17 @@ fn resolve_static(docroot: &Path, path: &str) -> Option<PathBuf> {
     let rel = decoded.trim_start_matches('/');
     let rel = if rel.is_empty() { "index.html" } else { rel };
     let candidate = docroot.join(rel);
-    let file = if candidate.is_file() {
-        candidate
+    let (file, logical_name) = if candidate.is_file() {
+        (candidate, rel.to_string())
     } else if candidate.is_dir() {
         let index = candidate.join("index.html");
         if index.is_file() {
-            index
+            let logical = if rel.ends_with('/') {
+                format!("{rel}index.html")
+            } else {
+                format!("{rel}/index.html")
+            };
+            (index, logical)
         } else {
             return None;
         }
@@ -228,7 +243,16 @@ fn resolve_static(docroot: &Path, path: &str) -> Option<PathBuf> {
     // files from outside the project.
     let docroot = std::fs::canonicalize(docroot).ok()?;
     let resolved = std::fs::canonicalize(&file).ok()?;
-    if resolved.starts_with(&docroot) { Some(file) } else { None }
+    // Return the canonical path that was checked, not the
+    // pre-check path: a directory symlink swapped between the
+    // check above and the later read would otherwise serve a
+    // file the check never saw. The MIME comes from the logical
+    // name, not from that canonical path.
+    if resolved.starts_with(&docroot) {
+        Some((resolved, content_type(Path::new(&logical_name))))
+    } else {
+        None
+    }
 }
 
 /// Resolve one request against the computed routes. When several
@@ -248,7 +272,7 @@ pub fn resolve_route(host: &str, path: &str, routes: &[RouteInfo]) -> ResolvedRo
     match &route.target {
         RouteTarget::Proxy { port, .. } => ResolvedRoute::Proxy { port: *port },
         RouteTarget::Static { docroot } => match resolve_static(docroot, path) {
-            Some(file) => ResolvedRoute::Static { file },
+            Some((file, content_type)) => ResolvedRoute::Static { file, content_type },
             None => ResolvedRoute::Placeholder { domain: route.domain.clone() },
         },
         RouteTarget::Placeholder => ResolvedRoute::Placeholder { domain: route.domain.clone() },
@@ -279,6 +303,18 @@ pub async fn current_routes(state: &DaemonState) -> Vec<RouteInfo> {
     compute_routes(&snapshot, &running)
 }
 
+/// How long `ProxyHandle::stop` waits for accepted connections
+/// to finish their graceful shutdown before cancelling whatever
+/// is left. A silent TLS peer or a hung upstream must not wedge
+/// `proxy.stop` forever; 5s is enough for a local dev proxy's
+/// in-flight requests to finish.
+pub const PROXY_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// How long one TLS handshake may take before it is abandoned.
+/// Without this a peer that connects and says nothing holds its
+/// handshake task (and therefore `proxy.stop`) forever.
+pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// How many consecutive accept errors the listener tolerates before
 /// it is declared terminated. Accept errors on a bound listener are
 /// usually transient (fd exhaustion), so they are retried with
@@ -297,36 +333,69 @@ fn accept_retry_delay(consecutive_errors: u32) -> Option<Duration> {
     Some((Duration::from_millis(100) * (1u32 << shift)).min(Duration::from_secs(1)))
 }
 
-/// A running proxy server: its port, start time, the shutdown signal,
-/// the accept-loop task, the accepted connections it owns, and
-/// whether its listener gave up after repeated accept errors.
+/// A running proxy server: its HTTP port and TLS port (when TLS
+/// is enabled), start time, the shutdown signal, the accept-loop
+/// tasks, the accepted connections it owns, and whether a
+/// listener gave up after repeated accept errors.
 pub struct ProxyHandle {
     pub port: u16,
+    pub tls_port: Option<u16>,
     pub started_at: SystemTime,
     shutdown: watch::Sender<bool>,
+    // One receiver kept alive for the handle's lifetime: the
+    // accept loops each hold a clone, but if both loops have
+    // exited the channel must still have a receiver, so `stop`
+    // can always signal (and the loops' receivers, created in
+    // `start_proxy` before either task spawns, can never miss a
+    // signal sent before they started waiting).
+    shutdown_rx: watch::Receiver<bool>,
     task: JoinHandle<()>,
+    tls_task: Option<JoinHandle<()>>,
     connections: Arc<Mutex<JoinSet<()>>>,
     terminated: Arc<AtomicBool>,
 }
 
 impl ProxyHandle {
-    /// True when the accept loop gave up after repeated accept errors.
+    /// True when an accept loop gave up after repeated accept errors.
     /// The slot still holds the handle, but `proxy.status` reports
     /// not running and `proxy.start` may replace it.
     pub fn is_terminated(&self) -> bool {
         self.terminated.load(Ordering::SeqCst)
     }
 
-    /// Signal the accept loop to stop, wait for it to finish, then
-    /// wait for every accepted connection to finish its graceful
-    /// shutdown. `stop` does not return while a connection is still
-    /// serving: a client with an open keep-alive connection cannot
-    /// send another request after `stop` returns.
+    /// Signal the accept loops to stop, wait for them to finish,
+    /// then wait for every accepted connection to finish its
+    /// graceful shutdown, but only up to `PROXY_SHUTDOWN_GRACE`:
+    /// after that the remaining tasks are cancelled instead of
+    /// holding `stop` (and the `proxy.stop` RPC) forever. A client
+    /// with an open keep-alive connection cannot send another
+    /// request after `stop` returns.
     pub async fn stop(self) {
+        // The kept-alive receiver is read here so the field is
+        // not just storage: a stop requested twice (or after a
+        // listener already terminated the proxy) still sends.
+        let _already_shutting_down = *self.shutdown_rx.borrow();
         let _ = self.shutdown.send(true);
         let _ = self.task.await;
+        if let Some(tls_task) = self.tls_task {
+            let _ = tls_task.await;
+        }
         let mut connections = self.connections.lock().await;
-        while connections.join_next().await.is_some() {}
+        let drained = tokio::time::timeout(PROXY_SHUTDOWN_GRACE, async {
+            while connections.join_next().await.is_some() {}
+        })
+        .await;
+        if drained.is_err() {
+            // Grace period over: cancel whatever is left (a silent
+            // TLS peer, a hung upstream) instead of waiting forever,
+            // and wait for the cancellation itself to finish before
+            // reporting stop: `abort_all` alone only marks the
+            // tasks, the sockets close when they are next polled,
+            // so returning right after it could report success
+            // while connections were still open. `shutdown`
+            // aborts and then awaits every task in the set.
+            connections.shutdown().await;
+        }
     }
 }
 
@@ -353,100 +422,309 @@ fn bind_error_message(port: u16, error: &io::Error) -> String {
     format!("cannot bind 127.0.0.1:{port}: {}", bind_error_text(error))
 }
 
-/// Start the HTTP proxy on 127.0.0.1:`port`. Fails -32010-style with a
-/// clear message when the port is already taken, naming the owning
-/// process when it can be detected.
-pub async fn start_proxy(state: Arc<DaemonState>, port: u16) -> Result<ProxyHandle, String> {
-    let listener = TcpListener::bind(("127.0.0.1", port)).await.map_err(|error| {
+/// Start the HTTP proxy on 127.0.0.1:`port`, plus the TLS proxy on
+/// 127.0.0.1:`tls_port` when it is `Some`. Fails -32010-style with a
+/// clear message when a port is already taken, naming the owning
+/// process when it can be detected. Both listeners are bound before
+/// either task starts: if the TLS bind fails, the HTTP listener is
+/// dropped, never left running on its own. Pass `tls_port: None`
+/// to serve HTTP only.
+pub async fn start_proxy(
+    state: Arc<DaemonState>,
+    port: u16,
+    tls_port: Option<u16>,
+) -> Result<ProxyHandle, String> {
+    // Build the TLS config first: it cannot fail in practice (the
+    // ring provider is always available), but a failure here must
+    // not leave a bound HTTP listener behind.
+    let tls_acceptor = match tls_port {
+        Some(_) => Some(
+            build_tls_config(state.config_dir())
+                .map_err(|error| format!("cannot build the TLS acceptor: {error}"))?,
+        ),
+        None => None,
+    };
+    let http_listener = TcpListener::bind(("127.0.0.1", port)).await.map_err(|error| {
         let owner = port_owner(port).map(|name| format!(" (owned by {name})")).unwrap_or_default();
         format!("{}{owner}", bind_error_message(port, &error))
     })?;
+    let tls_listener = match tls_port {
+        Some(tls_port) => {
+            Some(TcpListener::bind(("127.0.0.1", tls_port)).await.map_err(|error| {
+                let owner = port_owner(tls_port)
+                    .map(|name| format!(" (owned by {name})"))
+                    .unwrap_or_default();
+                format!("{}{owner}", bind_error_message(tls_port, &error))
+            })?)
+        }
+        None => None,
+    };
     let client: Client<HttpConnector, Full<Bytes>> =
         Client::builder(TokioExecutor::new()).build_http();
-    let http = Arc::new(HttpState { client, daemon: state });
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    // One HttpState per listener: the only difference is the
+    // scheme reported to upstreams as `X-Forwarded-Proto`.
+    let http =
+        Arc::new(HttpState { client: client.clone(), daemon: Arc::clone(&state), proto: "http" });
+    let https = Arc::new(HttpState { client, daemon: state, proto: "https" });
+    // Both shutdown receivers are created here, before either
+    // accept loop spawns: a receiver created inside the spawned
+    // task can subscribe after `stop` already sent, and its
+    // `changed()` would then never fire, hanging `stop` on the
+    // awaited accept task. A clone of the same receiver goes to
+    // each loop; the original stays in the handle.
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let connections: Arc<Mutex<JoinSet<()>>> = Arc::new(Mutex::new(JoinSet::new()));
     let terminated = Arc::new(AtomicBool::new(false));
-    let task = tokio::spawn({
-        let connections = Arc::clone(&connections);
-        let terminated = Arc::clone(&terminated);
-        let shutdown_tx = shutdown_tx.clone();
-        async move {
-            let mut consecutive_errors = 0u32;
-            loop {
-                tokio::select! {
-                    _ = shutdown_rx.changed() => break,
-                    accepted = listener.accept() => {
-                        match accepted {
-                            Ok((stream, _)) => {
-                                consecutive_errors = 0;
+    let task = tokio::spawn(accept_loop(AcceptLoopArgs {
+        listener: http_listener,
+        http,
+        tls: None,
+        shutdown_tx: shutdown_tx.clone(),
+        shutdown_rx: shutdown_rx.clone(),
+        connections: Arc::clone(&connections),
+        terminated: Arc::clone(&terminated),
+        label: "proxy",
+    }));
+    let tls_task = match (tls_listener, tls_acceptor) {
+        (Some(listener), Some(acceptor)) => Some(tokio::spawn(accept_loop(AcceptLoopArgs {
+            listener,
+            http: https,
+            tls: Some(acceptor),
+            shutdown_tx: shutdown_tx.clone(),
+            shutdown_rx: shutdown_rx.clone(),
+            connections: Arc::clone(&connections),
+            terminated: Arc::clone(&terminated),
+            label: "tls proxy",
+        }))),
+        _ => None,
+    };
+    Ok(ProxyHandle {
+        port,
+        tls_port,
+        started_at: SystemTime::now(),
+        shutdown: shutdown_tx,
+        shutdown_rx,
+        task,
+        tls_task,
+        connections,
+        terminated,
+    })
+}
+
+/// Arguments for one accept loop, bundled so the loop takes a
+/// single parameter instead of eight (clippy::too_many_arguments).
+struct AcceptLoopArgs {
+    listener: TcpListener,
+    http: Arc<HttpState>,
+    tls: Option<TlsAcceptor>,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+    connections: Arc<Mutex<JoinSet<()>>>,
+    terminated: Arc<AtomicBool>,
+    label: &'static str,
+}
+
+/// Accept loop for one listener (plain HTTP, or TLS when `tls` is
+/// `Some`). One loop per listener; both share the shutdown signal,
+/// the connection set, and the terminated flag, so a dead listener
+/// stops the whole proxy instead of leaving the other half serving.
+async fn accept_loop(args: AcceptLoopArgs) {
+    let AcceptLoopArgs {
+        listener,
+        http,
+        tls,
+        shutdown_tx,
+        mut shutdown_rx,
+        connections,
+        terminated,
+        label,
+    } = args;
+    let mut consecutive_errors = 0u32;
+    loop {
+        // The receiver was created in `start_proxy`, before this
+        // task spawned, so its value is never a missed signal:
+        // check it before waiting, or `stop` sent between two
+        // iterations would leave this loop blocked in `select!`
+        // on a `changed()` that never fires again.
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        // Reap finished connection tasks while serving, so the
+        // set does not grow for the lifetime of the proxy: `stop`
+        // used to be the only place `join_next` ran.
+        {
+            let mut conns = connections.lock().await;
+            while conns.try_join_next().is_some() {}
+        }
+        tokio::select! {
+            _ = shutdown_rx.changed() => break,
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _)) => {
+                        consecutive_errors = 0;
+                        match &tls {
+                            None => {
+                                serve_connection(
+                                    stream,
+                                    Arc::clone(&http),
+                                    shutdown_tx.subscribe(),
+                                    Arc::clone(&connections),
+                                )
+                                .await;
+                            }
+                            Some(acceptor) => {
+                                // The handshake is async: track it
+                                // in the connection set so `stop`
+                                // waits for it, and abort it when
+                                // the proxy stops mid-handshake. A
+                                // handshake that finishes after
+                                // stop is dropped, never served.
+                                let acceptor = acceptor.clone();
                                 let http = Arc::clone(&http);
                                 let mut conn_shutdown = shutdown_tx.subscribe();
                                 let conns = Arc::clone(&connections);
                                 conns.lock().await.spawn(async move {
-                                    let mut conn = Box::pin(http1::Builder::new()
-                                        .serve_connection(
-                                            TokioIo::new(stream),
-                                            service_fn(move |req| {
-                                                handle_request(Arc::clone(&http), req)
-                                            }),
-                                        ));
-                                    tokio::select! {
-                                        _ = conn_shutdown.changed() => {
-                                            // Keep polling until the
-                                            // connection finishes its
-                                            // graceful shutdown below.
-                                            conn.as_mut().graceful_shutdown();
-                                        }
-                                        result = conn.as_mut() => {
-                                            if let Err(error) = result {
-                                                tracing::warn!(%error, "proxy connection error");
+                                    // The shutdown signal may have
+                                    // arrived between accept and
+                                    // subscribe: `subscribe()` marks
+                                    // the current value seen, so a
+                                    // `changed()` wait would never
+                                    // fire for it. Check the value
+                                    // first, before waiting on it.
+                                    if *conn_shutdown.borrow() {
+                                        return;
+                                    }
+                                    let tls_stream = tokio::select! {
+                                        _ = conn_shutdown.changed() => return,
+                                        accepted = tokio::time::timeout(
+                                            TLS_HANDSHAKE_TIMEOUT,
+                                            acceptor.accept(stream),
+                                        ) => match accepted {
+                                            Ok(Ok(stream)) => stream,
+                                            Ok(Err(error)) => {
+                                                // A failed handshake is
+                                                // a client error (wrong
+                                                // SNI, plain HTTP on the
+                                                // TLS port, ...), not a
+                                                // listener failure: drop
+                                                // the connection and keep
+                                                // listening. Counting
+                                                // these toward termination
+                                                // would let a port scan
+                                                // kill the proxy.
+                                                tracing::debug!(%error, "tls handshake failed");
+                                                return;
                                             }
-                                            return;
-                                        }
+                                            Err(_) => {
+                                                // A peer that connects
+                                                // and says nothing must
+                                                // not hold this task
+                                                // (and `proxy.stop`)
+                                                // forever.
+                                                tracing::debug!("tls handshake timed out");
+                                                return;
+                                            }
+                                        },
+                                    };
+                                    if *conn_shutdown.borrow() {
+                                        return;
                                     }
-                                    if let Err(error) = conn.as_mut().await {
-                                        tracing::warn!(%error, "proxy connection error");
-                                    }
+                                    // Run the body directly: this
+                                    // task is already tracked in the
+                                    // connection set, so routing it
+                                    // through `serve_connection`
+                                    // would lock `connections` a
+                                    // second time to spawn a second
+                                    // task for the same connection.
+                                    serve_connection_body(tls_stream, http, conn_shutdown).await;
                                 });
                             }
-                            Err(error) => {
-                                tracing::warn!(%error, "proxy accept error");
-                                consecutive_errors += 1;
-                                match accept_retry_delay(consecutive_errors) {
-                                    Some(delay) => tokio::time::sleep(delay).await,
-                                    None => {
-                                        tracing::error!(
-                                            "proxy listener failed repeatedly; proxy terminated"
-                                        );
-                                        // Wake the connections too: a
-                                        // dead listener must not leave
-                                        // keep-alive connections serving.
-                                        let _ = shutdown_tx.send(true);
-                                        terminated.store(true, Ordering::SeqCst);
-                                        break;
-                                    }
-                                }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "{label} accept error");
+                        consecutive_errors += 1;
+                        match accept_retry_delay(consecutive_errors) {
+                            Some(delay) => tokio::time::sleep(delay).await,
+                            None => {
+                                tracing::error!(
+                                    "{label} listener failed repeatedly; proxy terminated"
+                                );
+                                // Wake the connections too: a
+                                // dead listener must not leave
+                                // keep-alive connections serving.
+                                let _ = shutdown_tx.send(true);
+                                terminated.store(true, Ordering::SeqCst);
+                                break;
                             }
                         }
                     }
                 }
             }
         }
-    });
-    Ok(ProxyHandle {
-        port,
-        started_at: SystemTime::now(),
-        shutdown: shutdown_tx,
-        task,
-        connections,
-        terminated,
-    })
+    }
+}
+
+/// Serve one accepted connection (plain HTTP, or a TLS stream
+/// whose handshake already succeeded) as HTTP/1.1, until it
+/// closes or the proxy shuts down. Tracked in the connection set
+/// so `proxy.stop` waits for its graceful shutdown.
+async fn serve_connection(
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    http: Arc<HttpState>,
+    conn_shutdown: watch::Receiver<bool>,
+    connections: Arc<Mutex<JoinSet<()>>>,
+) {
+    connections.lock().await.spawn(serve_connection_body(stream, http, conn_shutdown));
+}
+
+/// The body of `serve_connection`: the HTTP/1.1 serving itself,
+/// without registering a task. The TLS path calls this directly
+/// from its handshake task, which is already in the connection
+/// set; the plain-HTTP path goes through `serve_connection`,
+/// which registers it.
+async fn serve_connection_body(
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    http: Arc<HttpState>,
+    mut conn_shutdown: watch::Receiver<bool>,
+) {
+    // Same missed-signal trap as the TLS handshake below:
+    // this receiver may have subscribed after the shutdown
+    // signal was sent, in which case `changed()` below would
+    // never fire and the connection would wait forever for
+    // request bytes that never come. Check the value first.
+    if *conn_shutdown.borrow() {
+        return;
+    }
+    let mut conn = Box::pin(http1::Builder::new().serve_connection(
+        TokioIo::new(stream),
+        service_fn(move |req| handle_request(Arc::clone(&http), req)),
+    ));
+    tokio::select! {
+        _ = conn_shutdown.changed() => {
+            // Keep polling until the connection finishes its
+            // graceful shutdown below.
+            conn.as_mut().graceful_shutdown();
+        }
+        result = conn.as_mut() => {
+            if let Err(error) = result {
+                tracing::warn!(%error, "proxy connection error");
+            }
+            return;
+        }
+    }
+    if let Err(error) = conn.as_mut().await {
+        tracing::warn!(%error, "proxy connection error");
+    }
 }
 
 struct HttpState {
     client: Client<HttpConnector, Full<Bytes>>,
     daemon: Arc<DaemonState>,
+    /// Scheme of the listener that accepted this connection
+    /// ("http" or "https"), reported to upstreams as
+    /// `X-Forwarded-Proto`.
+    proto: &'static str,
 }
 
 /// Hop-by-hop headers that must not be copied through the proxy.
@@ -502,6 +780,26 @@ pub fn unknown_page(host: &str) -> String {
     )
 }
 
+/// Header names listed by a `Connection` header value: hop-by-hop
+/// fields that must not be forwarded, in either direction. Parses
+/// every `Connection` value (there can be several), comma-separated,
+/// case-insensitive; names are returned lowercased, so they compare
+/// directly against `HeaderName::as_str()`.
+fn connection_tokens(headers: &hyper::HeaderMap) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for value in headers.get_all("connection") {
+        if let Ok(text) = value.to_str() {
+            for token in text.split(',') {
+                let token = token.trim().to_ascii_lowercase();
+                if !token.is_empty() {
+                    out.insert(token);
+                }
+            }
+        }
+    }
+    out
+}
+
 async fn handle_request(
     http: Arc<HttpState>,
     req: Request<Incoming>,
@@ -519,10 +817,10 @@ async fn handle_request(
                 format!("<h1>502 Bad Gateway</h1><p>upstream 127.0.0.1:{port} failed: {error}</p>"),
             )),
         },
-        ResolvedRoute::Static { file } => match tokio::fs::read(&file).await {
+        ResolvedRoute::Static { file, content_type } => match tokio::fs::read(&file).await {
             Ok(bytes) => Ok(Response::builder()
                 .status(StatusCode::OK)
-                .header("content-type", content_type(&file))
+                .header("content-type", content_type)
                 .body(Full::new(Bytes::from(bytes)))
                 .unwrap()),
             Err(_) => Ok(text_response(StatusCode::NOT_FOUND, "<h1>404</h1>".into())),
@@ -548,24 +846,43 @@ async fn proxy_forward(
     let path_and_query = req.uri().path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
     let uri = format!("http://127.0.0.1:{port}{path_and_query}");
     let method = req.method().clone();
+    // Fields the `Connection` header names are hop-by-hop: a client
+    // can name any custom field there, and the fixed `HOP_HEADERS`
+    // list alone would forward it.
+    let request_hop_by_connection = connection_tokens(req.headers());
     let mut builder = Request::builder().method(method).uri(uri);
     for (name, value) in req.headers() {
-        if HOP_HEADERS.contains(&name.as_str()) || name.as_str() == "host" {
+        // `x-forwarded-proto` is set below from the listener's
+        // scheme: copying the client's value and then setting ours
+        // would append, and the upstream's `get` would return the
+        // client's (spoofed) value first instead of the real one.
+        // `x-forwarded-for` is the same: the proxy sets its own
+        // value below, so the client's value must not be copied
+        // or the upstream reads the spoofed address first.
+        if HOP_HEADERS.contains(&name.as_str())
+            || request_hop_by_connection.contains(name.as_str())
+            || name.as_str() == "host"
+            || name.as_str() == "x-forwarded-proto"
+            || name.as_str() == "x-forwarded-for"
+        {
             continue;
         }
         builder = builder.header(name, value);
     }
     builder = builder.header("host", format!("127.0.0.1:{port}"));
     builder = builder.header("x-forwarded-for", "127.0.0.1");
-    builder = builder.header("x-forwarded-proto", "http");
+    builder = builder.header("x-forwarded-proto", http.proto);
     let body_bytes = req.into_body().collect().await?.to_bytes();
     let out_req = builder.body(Full::new(body_bytes))?;
     let response = http.client.request(out_req).await?;
     let (parts, body) = response.into_parts();
     let bytes = body.collect().await?.to_bytes();
     let mut out = Response::builder().status(parts.status);
+    let response_hop_by_connection = connection_tokens(&parts.headers);
     for (name, value) in parts.headers.iter() {
-        if HOP_HEADERS.contains(&name.as_str()) {
+        if HOP_HEADERS.contains(&name.as_str())
+            || response_hop_by_connection.contains(name.as_str())
+        {
             continue;
         }
         out = out.header(name, value);
@@ -647,12 +964,58 @@ mod tests {
     use crate::state::{Link, ServiceDef};
     use std::fs;
 
-    fn tmp_dir(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("herd-proxy-test-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    /// Exclusive temp dir: created with `create_dir` (never reused),
+    /// removed on drop, so a failing test cannot leave its fixture
+    /// behind (R3N-8). Same pattern as the `TempDirGuard` in the
+    /// integration tests. Derefs to `PathBuf`, so existing
+    /// `dir.join(...)` / `dir.to_str()` uses keep working.
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    static TEMP_DIR_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            for _ in 0..100 {
+                let n = TEMP_DIR_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let path = std::env::temp_dir()
+                    .join(format!("herd-proxy-test-{tag}-{}-{nanos}-{n}", std::process::id()));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self { path },
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("cannot create temp dir {}: {error}", path.display()),
+                }
+            }
+            panic!("cannot create an exclusive temp dir for {tag}");
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    impl std::ops::Deref for TempDirGuard {
+        type Target = PathBuf;
+        fn deref(&self) -> &PathBuf {
+            &self.path
+        }
+    }
+
+    impl AsRef<Path> for TempDirGuard {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    fn tmp_dir(tag: &str) -> TempDirGuard {
+        TempDirGuard::new(tag)
     }
 
     fn state_with(links: Vec<(&str, &str)>, services: Vec<ServiceDef>) -> State {
@@ -817,11 +1180,17 @@ mod tests {
         }];
         assert_eq!(
             resolve_route("static.test", "/", &routes),
-            ResolvedRoute::Static { file: docroot.join("index.html") }
+            ResolvedRoute::Static {
+                file: fs::canonicalize(docroot.join("index.html")).unwrap(),
+                content_type: "text/html; charset=utf-8",
+            }
         );
         assert_eq!(
             resolve_route("static.test", "/docs/", &routes),
-            ResolvedRoute::Static { file: docroot.join("docs").join("index.html") }
+            ResolvedRoute::Static {
+                file: fs::canonicalize(docroot.join("docs").join("index.html")).unwrap(),
+                content_type: "text/html; charset=utf-8",
+            }
         );
         // Traversal escapes the docroot: placeholder, never the file.
         assert_eq!(
@@ -883,7 +1252,10 @@ mod tests {
         }];
         assert_eq!(
             resolve_route("static.test", "/hello%20world.html", &routes),
-            ResolvedRoute::Static { file: docroot.join("hello world.html") }
+            ResolvedRoute::Static {
+                file: fs::canonicalize(docroot.join("hello world.html")).unwrap(),
+                content_type: "text/html; charset=utf-8",
+            }
         );
         // Encoded traversal must be caught after decoding.
         assert_eq!(
@@ -932,7 +1304,38 @@ mod tests {
         // A real file inside the docroot still serves.
         assert_eq!(
             resolve_route("static.test", "/real.txt", &routes),
-            ResolvedRoute::Static { file: docroot.join("real.txt") }
+            ResolvedRoute::Static {
+                file: fs::canonicalize(docroot.join("real.txt")).unwrap(),
+                content_type: "text/plain; charset=utf-8",
+            }
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn symlink_to_extensionless_file_keeps_logical_mime() {
+        // R2A-18: `theme.css` symlinked to an extensionless file
+        // must still be served as text/css. The MIME comes from
+        // the requested name, the bytes from the canonical path.
+        use std::os::unix::fs::symlink;
+        let dir = tmp_dir("symlink-mime");
+        let docroot = dir.join("public");
+        fs::create_dir_all(&docroot).unwrap();
+        fs::write(docroot.join("index.html"), "home").unwrap();
+        fs::write(docroot.join("theme"), "body { color: red; }").unwrap();
+        symlink(docroot.join("theme"), docroot.join("theme.css")).unwrap();
+        let routes = vec![RouteInfo {
+            domain: "static.test".into(),
+            project: dir.to_str().unwrap().into(),
+            target: RouteTarget::Static { docroot: docroot.clone() },
+        }];
+        assert_eq!(
+            resolve_route("static.test", "/theme.css", &routes),
+            ResolvedRoute::Static {
+                file: fs::canonicalize(docroot.join("theme")).unwrap(),
+                content_type: "text/css; charset=utf-8",
+            }
         );
         fs::remove_dir_all(dir).unwrap();
     }
@@ -964,6 +1367,26 @@ mod tests {
             resolve_route("other.app.test", "/", &routes),
             ResolvedRoute::Placeholder { domain: "app.test".into() }
         );
+    }
+
+    #[test]
+    fn connection_header_names_hop_by_hop_fields() {
+        // M-34: every `Connection` value is parsed, comma-split,
+        // and lowercased, so a custom field named there is
+        // stripped in both copy loops.
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("connection", "X-Custom-Hop, keep-alive".parse().unwrap());
+        headers.append("connection", "X-Other".parse().unwrap());
+        let tokens = connection_tokens(&headers);
+        assert!(tokens.contains("x-custom-hop"), "{tokens:?}");
+        assert!(tokens.contains("x-other"), "{tokens:?}");
+        assert!(tokens.contains("keep-alive"), "{tokens:?}");
+        assert!(!tokens.contains("content-type"), "{tokens:?}");
+        assert!(connection_tokens(&hyper::HeaderMap::new()).is_empty());
+        // A value that is only whitespace/commas names nothing.
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("connection", " , ".parse().unwrap());
+        assert!(connection_tokens(&headers).is_empty());
     }
 
     #[test]

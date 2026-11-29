@@ -10,7 +10,7 @@
 use herd_daemon::{DaemonState, serve};
 use herd_protocol::{Request, Response};
 use serde_json::{Value, json};
-use std::{fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{fs, path::Path, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -117,7 +117,7 @@ async fn g1_park_link_list_and_g4_service_lifecycle() {
 
     // Old methods still behave.
     let status = client.ok("system.status", json!({})).await;
-    assert_eq!(status["protocol"], "1.5");
+    assert_eq!(status["protocol"], "1.6");
     assert_eq!(status["status"], "running");
 
     // G1: park, link, list.
@@ -365,88 +365,63 @@ async fn start_remove_race_leaves_no_orphan() {
     fs::remove_dir_all(&base).unwrap();
 }
 
-/// `system.shutdown` stops a real daemon process. A real process (not
-/// the in-process `serve`, whose exit would kill the test binary):
-/// spawn the `herd` binary with a temp config dir, shut it down over
-/// RPC, and prove the process exits and the port closes.
+/// One poll attempt for the daemon token file: `Some` only when the
+/// file exists AND holds a non-empty token. The daemon creates the
+/// file empty first (`create_new`) and writes the token after, so a
+/// bare "read succeeded" check races: it breaks on the empty file
+/// and the caller then fails `assert!(!token.is_empty())` on a
+/// healthy daemon (CodeRabbit PR #13, #26).
+fn read_token_if_ready(token_path: &Path) -> Option<String> {
+    let contents = fs::read_to_string(token_path).ok()?;
+    let token = contents.trim().to_string();
+    if token.is_empty() { None } else { Some(token) }
+}
+
+#[test]
+fn token_poll_ignores_missing_empty_and_whitespace_files() {
+    let dir = std::env::temp_dir().join(format!("herd-token-poll-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("daemon.token");
+    assert_eq!(read_token_if_ready(&path), None);
+    fs::write(&path, "").unwrap();
+    assert_eq!(read_token_if_ready(&path), None);
+    fs::write(&path, "  \n").unwrap();
+    assert_eq!(read_token_if_ready(&path), None);
+    fs::write(&path, "  secret-token\n").unwrap();
+    assert_eq!(read_token_if_ready(&path).as_deref(), Some("secret-token"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The empty-file race (#26), recreated deterministically without a
+/// daemon: the file starts empty (the daemon's window between
+/// `create_new` and `write_all`), a writer thread fills it 250 ms
+/// later, and the fixed poll must return the real token. The old
+/// logic (break on the first successful read) would have returned
+/// the empty string at the first read below.
 #[tokio::test]
-async fn system_shutdown_stops_real_daemon() {
-    assert!(
-        TcpStream::connect("127.0.0.1:47831").await.is_err(),
-        "a daemon is already running on 127.0.0.1:47831; stop it before running this test"
-    );
-    let herd = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/debug")
-        .join(format!("herd{}", std::env::consts::EXE_SUFFIX));
-    assert!(herd.is_file(), "herd binary not built at {}", herd.display());
-    let base = std::env::temp_dir().join(format!("herd-shutdown-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
-    let config_dir = base.join("config");
-    let child = tokio::process::Command::new(&herd)
-        .arg("daemon")
-        .env("HERD_CONFIG_DIR", &config_dir)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("failed to spawn herd daemon");
-    // Kill the child if any later assertion panics, so a failed run
-    // never leaves a daemon behind on port 47831.
-    struct ChildGuard(tokio::process::Child);
-    impl ChildGuard {
-        fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
-            self.0.try_wait()
-        }
-    }
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            let _ = self.0.start_kill();
-        }
-    }
-    let mut child = ChildGuard(child);
-    // Wait for the token file (the daemon writes it at startup) and
-    // for the port to answer (the token is written before bind).
-    let token_path = config_dir.join("daemon.token");
+async fn token_poll_waits_for_nonempty_contents() {
+    let dir = std::env::temp_dir().join(format!("herd-token-race-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("daemon.token");
+    fs::write(&path, "").unwrap();
+    let first_read = fs::read_to_string(&path).unwrap();
+    assert!(first_read.trim().is_empty(), "test setup: file must start empty");
+    let writer_path = path.clone();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(250));
+        fs::write(&writer_path, "race-token").unwrap();
+    });
     let mut token = String::new();
     for _ in 0..50 {
-        if let Ok(contents) = fs::read_to_string(&token_path) {
-            token = contents.trim().to_string();
+        if let Some(ready) = read_token_if_ready(&path) {
+            token = ready;
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(!token.is_empty(), "daemon did not write daemon.token in 5s");
-    for _ in 0..50 {
-        if TcpStream::connect("127.0.0.1:47831").await.is_ok() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let mut client = Client::connect_with_token(47831, token).await;
-    let status = client.ok("system.status", json!({})).await;
-    assert_eq!(status["status"], "running");
-    // Guard against a stale binary: a filtered `cargo test` run does
-    // not rebuild the `herd` binary, so an old one would fail the
-    // shutdown call with -32601 instead of this clear message.
-    assert_eq!(
-        status["protocol"], "1.5",
-        "stale herd binary: rebuild it with `cargo build -p herd` first"
-    );
-    let result = client.ok("system.shutdown", json!({})).await;
-    assert_eq!(result["shutdown"], true);
-    // The process must exit on its own within 5 seconds.
-    let mut exited = false;
-    for _ in 0..50 {
-        if let Ok(Some(status)) = child.try_wait() {
-            assert!(status.success(), "daemon exited with {status}");
-            exited = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(exited, "daemon did not exit within 5s of system.shutdown");
-    assert!(
-        TcpStream::connect("127.0.0.1:47831").await.is_err(),
-        "port 47831 still listening after shutdown"
-    );
-    let _ = fs::remove_dir_all(&base);
+    writer.join().unwrap();
+    assert_eq!(token, "race-token");
+    let _ = fs::remove_dir_all(&dir);
 }

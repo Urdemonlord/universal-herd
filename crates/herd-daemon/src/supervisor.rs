@@ -29,6 +29,22 @@ use tokio::{
 #[cfg(unix)]
 const STOP_GRACE: Duration = Duration::from_secs(3);
 
+/// A command that sleeps for a while without doing anything:
+/// `sleep` on Unix, `ping.exe` on Windows (there is no `sleep`
+/// binary there, and `ping.exe` is the direct child, so `stop`
+/// kills it without leaving a grandchild behind). Shared by the
+/// supervisor tests and the desktop smoke test, so no caller
+/// hard-codes a Unix-only service binary.
+#[cfg(unix)]
+pub fn sleeper_command() -> (&'static str, Vec<&'static str>) {
+    ("sleep", vec!["300"])
+}
+
+#[cfg(windows)]
+pub fn sleeper_command() -> (&'static str, Vec<&'static str>) {
+    ("ping.exe", vec!["-n", "30", "127.0.0.1"])
+}
+
 struct RunningEntry {
     child: Child,
     pid: u32,
@@ -81,11 +97,32 @@ impl Supervisor {
     /// Move freshly exited children out of `running` into `exited`.
     /// Call before reading any status so a crashed service shows up as
     /// `failed` instead of `running` forever.
+    ///
+    /// "Exited" means the leader is gone *and* the process group is
+    /// empty: a leader that dies on its own (its foreground work is
+    /// done) while a backgrounded grandchild keeps the group alive
+    /// must stay in `running`, or `running_names()` / `stop_all()`
+    /// can no longer reach the group and the grandchild is orphaned
+    /// at shutdown. On non-Unix there is no group to wait for, so a
+    /// dead leader is done at once.
     pub fn reap(&mut self) {
         let mut done = Vec::new();
         for (name, entry) in self.running.iter_mut() {
             match entry.child.try_wait() {
-                Ok(Some(status)) => done.push((name.clone(), status.code())),
+                Ok(Some(status)) => {
+                    #[cfg(unix)]
+                    {
+                        if group_gone(entry.pid) {
+                            done.push((name.clone(), status.code()));
+                        }
+                        // Otherwise the group is still alive: keep
+                        // the entry so `stop()` can still signal it.
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        done.push((name.clone(), status.code()));
+                    }
+                }
                 Ok(None) => {}
                 Err(_) => done.push((name.clone(), None)),
             }
@@ -125,6 +162,25 @@ impl Supervisor {
 
     pub fn last_exit_code(&self, name: &str) -> Option<i32> {
         self.exited.get(name).and_then(|info| info.code)
+    }
+
+    /// Names of the currently running services, sorted, so a caller
+    /// can stop them all (e.g. `system.shutdown`) without reaching
+    /// into the supervisor's map.
+    pub fn running_names(&mut self) -> Vec<String> {
+        self.reap();
+        let mut names: Vec<String> = self.running.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// Stop every running service, best-effort: one service failing
+    /// to stop must not leave the others running (this is the
+    /// `system.shutdown` path, where the daemon exits right after).
+    pub async fn stop_all(&mut self) {
+        for name in self.running_names() {
+            let _ = self.stop(&name).await;
+        }
     }
 
     /// Spawn a service. Fails clearly when the binary is not in PATH,
@@ -349,12 +405,22 @@ fn signal_group(pgid: u32, signal: i32) {
 }
 
 /// True when no member of the process group remains: `kill(pgid, 0)`
-/// fails once the last member (or zombie) is gone.
+/// fails with ESRCH once the last member is gone. Only ESRCH counts:
+/// EPERM means a member exists but belongs to another UID (a setuid
+/// helper or `sudo` inside the service), so the group is still alive
+/// and must not be dropped from `running` or skipped by `stop()`.
+/// Any other failure is treated as alive too: dropping the entry on
+/// an unproven absence orphans the group, while keeping it only
+/// costs one more probe. Same rule as `wait_process_gone` below.
 #[cfg(unix)]
 fn group_gone(pgid: u32) -> bool {
     // SAFETY: signal 0 performs only an existence check; both
     // arguments are plain integers, no pointers are involved.
-    unsafe { libc::kill(-(pgid as libc::pid_t), 0) != 0 }
+    let result = unsafe { libc::kill(-(pgid as libc::pid_t), 0) };
+    if result == 0 {
+        return false;
+    }
+    io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -394,20 +460,6 @@ mod tests {
         }
     }
 
-    /// A command that sleeps for a while without doing anything:
-    /// `sleep` on Unix, `ping.exe` on Windows (there is no `sleep`
-    /// binary there, and `ping.exe` is the direct child, so `stop`
-    /// kills it without leaving a grandchild behind).
-    #[cfg(unix)]
-    fn sleeper_command() -> (&'static str, Vec<&'static str>) {
-        ("sleep", vec!["300"])
-    }
-
-    #[cfg(windows)]
-    fn sleeper_command() -> (&'static str, Vec<&'static str>) {
-        ("ping.exe", vec!["-n", "30", "127.0.0.1"])
-    }
-
     /// Wait until `pid` no longer exists (kill(pid, 0) fails with
     /// ESRCH), up to ~2s. A grandchild killed by `stop` becomes a
     /// zombie until its new parent (init) reaps it; a single-shot
@@ -426,6 +478,21 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         false
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn group_gone_distinguishes_live_group_from_absent_one() {
+        // C-19: the caller's own group is alive, so a probe
+        // must not report it gone; a pgid far above any real
+        // PID (Linux PID_MAX defaults to ~4M) reports ESRCH.
+        // The EPERM branch (a member owned by another UID)
+        // cannot be exercised without a setuid helper, so it
+        // is covered by code inspection, not by this test.
+        let own = unsafe { libc::getpgrp() };
+        assert!(own > 0);
+        assert!(!group_gone(own as u32), "own process group reported gone");
+        assert!(group_gone(2_000_000_000), "absent process group reported alive");
     }
 
     #[test]
@@ -546,6 +613,70 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// `reap()` must not drop a service whose leader exited while
+    /// its process group is still alive: `stop_all()` (the
+    /// `system.shutdown` path) lists running services through
+    /// `running_names()`, so a reaped entry leaves the grandchild
+    /// orphaned. (CodeRabbit PR #13 ronde 2, R2A-9.)
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn stop_all_kills_group_after_leader_exits() {
+        let dir = tmp_logs("group-after-leader-stopall");
+        let mut sup = Supervisor::new(dir.clone()).unwrap();
+        // The leader exits on its own after 1s (`sleep 1` in the
+        // foreground); the background `sleep 300` keeps the group
+        // alive. Nothing here signals the group: the leader dies
+        // by itself, which is exactly the case `reap()` mishandled.
+        let pid_file = dir.join("grandchild.pid");
+        let marker_file = dir.join("leader-exited");
+        // The marker is written after the foreground `sleep 1`,
+        // so its appearance proves the leader has reached its
+        // exit point (C-20): a fixed sleep cannot prove that,
+        // a slow scheduler could let the assertion pass
+        // vacuously before the leader ever exited.
+        let script = format!(
+            "sleep 300 & echo $! > {}; sleep 1; touch {}",
+            pid_file.display(),
+            marker_file.display()
+        );
+        let service = def("orphan", "sh", vec!["-c", &script], None);
+        let pid = sup.start(&service).await.unwrap();
+        assert!(pid > 0);
+        let mut grandchild = None;
+        for _ in 0..20 {
+            if let Ok(text) = fs::read_to_string(&pid_file) {
+                grandchild = text.trim().parse::<i32>().ok();
+                if grandchild.is_some() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let grandchild = grandchild.expect("grandchild pid file never appeared");
+        // Wait for the leader to exit on its own: poll the marker
+        // the script writes after `sleep 1`, same poll pattern
+        // as the pid file above. (`wait_process_gone` is not an
+        // alternative here: the leader is a daemon child, so its
+        // zombie lingers until `reap()` calls `try_wait`.)
+        let mut leader_exited = false;
+        for _ in 0..100 {
+            if marker_file.exists() {
+                leader_exited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(leader_exited, "leader exit marker never appeared");
+        // The group is still alive, so the service must still be
+        // listed as running: `stop_all()` has to reach it.
+        assert_eq!(sup.running_names(), vec!["orphan".to_string()]);
+        assert_eq!(sup.status("orphan"), "running");
+        sup.stop_all().await;
+        assert_eq!(sup.status("orphan"), "stopped");
+        assert!(wait_process_gone(grandchild).await, "grandchild {grandchild} survived stop_all");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// On Windows there is no process group to signal: `stop` kills
     /// the direct child only. A grandchild (a shell background job,
     /// for example) can survive; that limitation is documented in
@@ -555,7 +686,7 @@ mod tests {
     async fn stop_kills_direct_child_on_windows() {
         let dir = tmp_logs("win-stop");
         let mut sup = Supervisor::new(dir.clone()).unwrap();
-        let (cmd, args) = sleeper_command();
+        let (cmd, args) = super::sleeper_command();
         let service = def("pinger", cmd, args, None);
         let pid = sup.start(&service).await.unwrap();
         assert!(pid > 0);
@@ -610,13 +741,31 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
+    async fn stop_all_stops_every_running_service() {
+        let dir = tmp_logs("stop-all");
+        let mut sup = Supervisor::new(dir.clone()).unwrap();
+        let (cmd, args) = super::sleeper_command();
+        sup.start(&def("one", cmd, args.clone(), None)).await.unwrap();
+        sup.start(&def("two", cmd, args, None)).await.unwrap();
+        assert_eq!(sup.running_names(), vec!["one".to_string(), "two".to_string()]);
+        sup.stop_all().await;
+        assert!(sup.running_names().is_empty());
+        assert_eq!(sup.status("one"), "stopped");
+        assert_eq!(sup.status("two"), "stopped");
+        // Stopping an already-empty supervisor is a no-op.
+        sup.stop_all().await;
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn health_checks_port_when_declared() {
         let dir = tmp_logs("health");
         let mut sup = Supervisor::new(dir.clone()).unwrap();
         // A listener on a free port, then a service bound to nothing.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let (sleeper_cmd, sleeper_args) = sleeper_command();
+        let (sleeper_cmd, sleeper_args) = super::sleeper_command();
         let with_port = def("web", sleeper_cmd, sleeper_args, Some(port));
         sup.start(&with_port).await.unwrap();
         assert_eq!(sup.healthy(&with_port).await, Some(true));

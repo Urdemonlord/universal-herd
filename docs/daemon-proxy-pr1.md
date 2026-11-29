@@ -4,6 +4,13 @@ HTTP proxy + static file server for linked `.test` domains, built
 into the daemon. HTTP on port 80 only. No TLS (PR-3), no DNS (PR-2),
 no PHP-FPM.
 
+> The `1.3` in this document is the protocol version that
+> introduced these proxy methods; it is historical. The current
+> protocol is 1.6, TLS termination lives on 443 by default (see
+> `docs/daemon-tls-pr3.md`), and the RPC examples below predate
+> TLS: `proxy.start` now also binds a TLS listener unless
+> `tls_port` is null (CLI `--no-tls`).
+
 ## Route model
 
 Routes are computed from `state.json` every time they are needed
@@ -47,7 +54,9 @@ stored as `/srv/web/.` still matches the linked `/srv/web`.
 
 ## Methods
 
-Protocol version is `1.3` (`system.status` reports it).
+Protocol version is `1.3` (`system.status` reports it). This is
+the historical version from PR-1; the current protocol is 1.6
+(see the note at the top of this document).
 
 ### `proxy.routes`
 
@@ -67,7 +76,12 @@ Params: none. Returns the computed routes, sorted by domain:
 
 Params: `{"port": 8080}` optional, default 80. Listens on
 127.0.0.1 only. Returns `{"running": true, "port": 80,
-"started_at": <unix>}`. Errors:
+"started_at": <unix>}`. Since PR-3 the proxy also binds a TLS
+listener on 443 by default (`params.tls_port`, null to disable);
+the HTTP listener is bound first, so a TLS bind failure
+releases the HTTP listener too and the whole start fails. For
+an HTTP-only start, pass `"tls_port": null` (CLI `--no-tls`).
+Errors:
 
 - `-32010` when the proxy is already running.
 - `-32010` when the port is already taken, naming the owning
@@ -101,20 +115,25 @@ accept loop retries with backoff (100ms, doubling to a 1s cap).
 After 10 consecutive failures the listener is declared
 terminated: the accept loop ends, open connections are shut down
 gracefully, `proxy.status` reports not running, and `proxy.start`
-starts a fresh proxy. `proxy.start` still refuses while a healthy
-proxy is running, so starts stay serialized.
+starts a fresh proxy. In other words the proxy retries 10 times
+and terminates on the 11th consecutive failure. `proxy.start`
+still refuses while a healthy proxy is running, so starts stay
+serialized.
 
 ## CLI
 
 ```sh
-herd proxy start [--port 8080]   # default port 80
+herd proxy start [--port 8080] [--no-tls]   # default port 80, TLS on 443 unless --no-tls
 herd proxy stop
 herd proxy status
 herd proxy routes
 ```
 
 `--port` is a test/dev escape hatch; browsers reach `.test`
-domains on port 80, so production use is port 80.
+domains on port 80, so production use is port 80. Use
+`--no-tls` for an HTTP-only start: without it the proxy also
+binds 443, and the start fails outright when 443 is already
+taken (the HTTP listener is released with it).
 
 ## Testing
 

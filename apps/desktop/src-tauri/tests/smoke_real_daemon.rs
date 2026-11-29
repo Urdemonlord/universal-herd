@@ -5,7 +5,7 @@
 //!
 //! The test is self-contained and cleans up after itself: it parks and
 //! links one throwaway project under `target/test-workspace/demo-app`,
-//! creates one `sleep` service, then unlinks, unparks, removes the
+//! creates one sleeper service, then unlinks, unparks, removes the
 //! service, and kills the daemon it started. The daemon must NOT be
 //! running before this test starts; the test fails loudly if it is.
 
@@ -33,7 +33,15 @@ struct DaemonGuard {
 
 impl Drop for DaemonGuard {
     fn drop(&mut self) {
+        // `kill` does not exist on Windows; `taskkill` is the
+        // equivalent there. The guard is the panic-path safety
+        // net, so either way a failure is ignored.
+        #[cfg(unix)]
         let _ = std::process::Command::new("kill").arg(self.pid.to_string()).status();
+        #[cfg(windows)]
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/PID", &self.pid.to_string()])
+            .status();
     }
 }
 
@@ -65,11 +73,6 @@ async fn desktop_commands_against_real_daemon() {
     std::fs::write(demo.join("Cargo.toml"), "[package]\nname = \"demo-app\"\n").unwrap();
     let demo_str = demo.to_string_lossy().to_string();
 
-    // Best-effort cleanup of leftovers from an earlier aborted run.
-    let _ = client::call("projects.unlink", json!({"path": demo_str})).await;
-    let _ = client::call("projects.unpark", json!({"path": demo_str})).await;
-    let _ = client::call("services.remove", json!({"name": "smoke-sleep"})).await;
-
     // Start the daemon through the Tauri command under test.
     // The guard kills the daemon if any later assertion panics,
     // so a failed run never leaves a daemon behind on port 47831.
@@ -78,8 +81,21 @@ async fn desktop_commands_against_real_daemon() {
     let pid = started["pid"].as_u64().expect("start_daemon returned no pid");
     let _daemon_guard = DaemonGuard { pid };
     let status = daemon_status().await.expect("daemon did not answer after start");
-    assert_eq!(status["protocol"], "1.5");
+    assert_eq!(status["protocol"], "1.6");
     assert_eq!(status["status"], "running");
+
+    // Best-effort cleanup of leftovers from an earlier aborted run.
+    // This must run AFTER start_daemon: before it, no daemon is
+    // listening (the assert at the top of the test proves it), so
+    // these calls could never reach one and their errors were
+    // discarded while the leftovers stayed behind; a parked
+    // demo-app then made the next run fail at park_project with
+    // "already parked". Stop the sleeper first: services.remove
+    // refuses a running service.
+    let _ = client::call("services.stop", json!({"name": "smoke-sleep"})).await;
+    let _ = client::call("services.remove", json!({"name": "smoke-sleep"})).await;
+    let _ = client::call("projects.unlink", json!({"path": demo_str})).await;
+    let _ = client::call("projects.unpark", json!({"path": demo_str})).await;
 
     // Scan finds the throwaway project. A bare scan does not put the
     // project in projects.list: the daemon only lists projects under
@@ -124,9 +140,12 @@ async fn desktop_commands_against_real_daemon() {
 
     // Service lifecycle through the Tauri commands (create/remove go
     // through the client directly; the desktop has no create UI yet).
+    // The sleeper is per-platform (`sleep` on Unix, `ping.exe` on
+    // Windows): neither `sleep` nor `kill` exists on Windows.
+    let (sleeper_cmd, sleeper_args) = herd_daemon::supervisor::sleeper_command();
     client::call(
         "services.create",
-        json!({"name": "smoke-sleep", "command": "sleep", "args": ["120"]}),
+        json!({"name": "smoke-sleep", "command": sleeper_cmd, "args": sleeper_args}),
     )
     .await
     .expect("services.create failed");

@@ -26,7 +26,7 @@ use hickory_proto::{
 };
 use hickory_resolver::{
     TokioResolver,
-    config::{ConnectionConfig, NameServerConfig, ResolverConfig},
+    config::{ConnectionConfig, NameServerConfig, ResolveHosts, ResolverConfig},
     net::{DnsError, NetError, runtime::TokioRuntimeProvider},
 };
 use hickory_server::{
@@ -101,6 +101,9 @@ async fn free_port() -> u16 {
 
 /// A DNS client pointed at 127.0.0.1:`port`, TCP only: the sandbox
 /// blocks UDP sendto, so a UDP client would always time out here.
+/// The hosts file is never consulted: a hosts entry for a test
+/// name would make a positive assertion pass without ever
+/// querying the daemon's listener.
 fn dns_client(port: u16) -> TokioResolver {
     let mut connection = ConnectionConfig::tcp();
     connection.port = port;
@@ -109,7 +112,9 @@ fn dns_client(port: u16) -> TokioResolver {
         true,
         vec![connection],
     )]);
-    TokioResolver::builder_with_config(config, TokioRuntimeProvider::default()).build().unwrap()
+    let mut builder = TokioResolver::builder_with_config(config, TokioRuntimeProvider::default());
+    builder.options_mut().use_hosts_file = ResolveHosts::Never;
+    builder.build().unwrap()
 }
 
 /// The fake upstream: answers `example.com` A with a fixed IP,
@@ -241,7 +246,7 @@ async fn dns_answers_forward_and_doctor() {
     let mut client = Client::connect(port).await;
 
     let status = client.ok("system.status", json!({})).await;
-    assert_eq!(status["protocol"], "1.5");
+    assert_eq!(status["protocol"], "1.6");
 
     // DNS starts stopped; stopping a stopped DNS server is -32602.
     let dns_status = client.ok("dns.status", json!({})).await;
@@ -481,24 +486,92 @@ async fn dns_answers_forward_and_doctor() {
 /// there is no resolvectl, so install fails -32010 with a clear
 /// message. On a machine with systemd-resolved it may succeed
 /// instead; either way the result is a shaped answer, never a
-/// crash.
+/// crash. The install outcome is recorded: when install succeeded,
+/// the resolver IS registered, so an uninstall error must fail the
+/// test (with the error shown) instead of passing on -32010, which
+/// would leave the registration behind (CodeRabbit PR #13, #27).
 async fn live_install_uninstall(client: &mut Client) {
     let install = client.call("dns.install", json!({})).await;
-    match install.error {
+    let (installed, install_error) = match install.error {
         Some(error) => {
             assert_eq!(error.code, -32010, "{}", error.message);
             assert!(install_error_matches(&error.message), "{}", error.message);
+            (false, Some(error.message))
         }
         None => {
             assert_eq!(install.result.unwrap()["installed"], true);
+            (true, None)
         }
-    }
+    };
+    // A failed install can still have mutated the host resolver:
+    // on Linux the registration commands run before the
+    // verification step, so a verification failure leaves the
+    // registration behind even though install reported an error.
+    let mutated = live_install_mutated(installed, install_error.as_deref());
     let uninstall = client.call("dns.uninstall", json!({})).await;
     match uninstall.error {
-        Some(error) => assert_eq!(error.code, -32010, "{}", error.message),
+        Some(error) => {
+            if let Err(report) = check_live_uninstall(mutated, Some(&error.message)) {
+                panic!("{report}");
+            }
+            assert_eq!(error.code, -32010, "{}", error.message);
+        }
         None => {
             assert_eq!(uninstall.result.unwrap()["installed"], false);
         }
+    }
+}
+
+/// Whether a failed `dns.install` still mutated the host resolver.
+/// On Linux the registration (`resolvectl dns` + `resolvectl
+/// domain`) runs before `verify_resolver_registration`, so a
+/// verification failure proves a mutation happened after the
+/// install reported an error, and so does a failure at the
+/// `resolvectl domain` step: the `resolvectl dns` step already
+/// ran and changed the link settings. Every earlier failure
+/// (missing resolvectl/`ip`, no privilege, unwritable
+/// /etc/resolver, or a failure at the `resolvectl dns` step
+/// itself) happens before any registration. A successful install
+/// always mutated; the caller records that separately.
+fn install_error_after_mutation(message: &str) -> bool {
+    message.contains("cannot verify the resolver registration")
+        || message.contains("did not report the registration back")
+        || domain_step_failed_after_dns_step(message)
+}
+
+/// True when a failed install got past `resolvectl dns` and
+/// failed at `resolvectl domain`: the dns step already mutated
+/// the link settings, so the resolver may be registered. The
+/// domain-step error names only the domain command; the
+/// dns-step error names the dns command too (in its own
+/// failure text and in the combined recovery command), so a
+/// message naming the dns command is a pre-mutation failure.
+fn domain_step_failed_after_dns_step(message: &str) -> bool {
+    message.contains("resolvectl domain herd-dns ~test")
+        && !message.contains("resolvectl dns herd-dns 127.0.0.1")
+}
+
+/// Whether a live install outcome means the resolver may be
+/// registered afterwards: a success, or a failure that happened
+/// after the registration commands ran.
+fn live_install_mutated(installed: bool, install_error: Option<&str>) -> bool {
+    installed || install_error.is_some_and(install_error_after_mutation)
+}
+
+/// Whether a live `dns.uninstall` outcome may be accepted, given
+/// whether the install may have registered the resolver. When
+/// install failed before any mutation nothing was registered, so
+/// an uninstall error is expected too. When install succeeded, or
+/// failed after mutating (a verification failure on Linux), an
+/// uninstall error means the resolver registration is left behind:
+/// that must fail the test loudly, with the error shown, instead
+/// of passing on the -32010 code alone.
+fn check_live_uninstall(mutated: bool, uninstall_error: Option<&str>) -> Result<(), String> {
+    match (mutated, uninstall_error) {
+        (true, Some(message)) => Err(format!(
+            "dns.uninstall failed after dns.install may have registered the resolver; registration may be left behind: {message}"
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -525,4 +598,107 @@ fn install_error_message_matches_every_platform() {
     ));
     assert!(install_error_matches("`ip` (iproute2) was not found on this machine"));
     assert!(!install_error_matches("something else went wrong"));
+}
+
+/// Outcome table for the live install/uninstall sequence (#27,
+/// R2A-24): the uninstall error is only acceptable when the
+/// install itself failed before any mutation and nothing was
+/// registered.
+#[test]
+fn live_uninstall_outcome_table() {
+    // Install failed, uninstall failed: nothing was ever registered.
+    assert!(check_live_uninstall(false, Some("resolvectl was not found")).is_ok());
+    // Install succeeded, uninstall failed: the registration is left
+    // behind, so the test must fail and show the error.
+    let err = check_live_uninstall(true, Some("resolvectl revert failed")).unwrap_err();
+    assert!(err.contains("resolvectl revert failed"), "{err}");
+    assert!(err.contains("left behind"), "{err}");
+    // A successful uninstall is fine whatever the install did.
+    assert!(check_live_uninstall(true, None).is_ok());
+    assert!(check_live_uninstall(false, None).is_ok());
+}
+
+#[test]
+fn install_error_after_mutation_only_matches_verification_failures() {
+    // Both verification-failure wordings from
+    // `verify_resolver_registration` (dns.rs): the registration
+    // commands already ran, so the resolver may be registered.
+    assert!(install_error_after_mutation(
+        "cannot verify the resolver registration: resolvectl: exit status 1"
+    ));
+    assert!(install_error_after_mutation(
+        "resolvectl did not report the registration back (dns: \"Link 2 (herd-dns):\", domain: \"\"); inspect it with `resolvectl dns herd-dns`"
+    ));
+    // A failure at the `resolvectl domain` step also means the
+    // `resolvectl dns` step already ran and mutated the link.
+    assert!(install_error_after_mutation(
+        "resolvectl domain herd-dns ~test failed: exit status 1. Registration needs privilege: run as root, or run `sudo resolvectl domain herd-dns ~test` yourself"
+    ));
+    // A failure at the `resolvectl dns` step itself is still
+    // pre-mutation: nothing was registered yet. The dns-step
+    // error names the dns command (in its failure text and in
+    // the combined recovery command), which is what keeps it
+    // out of the domain-step match.
+    assert!(!install_error_after_mutation(
+        "resolvectl dns herd-dns 127.0.0.1 failed: exit status 1. Registration needs privilege: run as root, or run `sudo resolvectl dns herd-dns 127.0.0.1 && sudo resolvectl domain herd-dns ~test` yourself"
+    ));
+    // Every earlier failure happens before any registration.
+    assert!(!install_error_after_mutation("systemd-resolved (resolvectl) was not found"));
+    assert!(!install_error_after_mutation("`ip` (iproute2) was not found on this machine"));
+    assert!(!install_error_after_mutation(
+        "cannot create /etc/resolver: Permission denied. Registration needs privilege"
+    ));
+    assert!(!install_error_after_mutation(
+        "Registration needs an elevated PowerShell: run PowerShell as Administrator"
+    ));
+    assert!(!install_error_after_mutation("something else went wrong"));
+}
+
+#[test]
+fn install_failed_at_domain_step_still_requires_uninstall() {
+    // A failure at the domain step means the dns step already
+    // mutated the host resolver, so an uninstall error after it
+    // must fail the test instead of being accepted as "nothing
+    // was ever registered".
+    let mutated = live_install_mutated(
+        false,
+        Some(
+            "resolvectl domain herd-dns ~test failed: exit status 1. Registration needs privilege: run as root, or run `sudo resolvectl domain herd-dns ~test` yourself",
+        ),
+    );
+    assert!(mutated, "a domain-step failure means the dns step already ran");
+    let err = check_live_uninstall(mutated, Some("resolvectl revert failed")).unwrap_err();
+    assert!(err.contains("left behind"), "{err}");
+    // The same uninstall error after a dns-step failure is
+    // still fine: nothing was registered yet.
+    let mutated = live_install_mutated(
+        false,
+        Some(
+            "resolvectl dns herd-dns 127.0.0.1 failed: exit status 1. Registration needs privilege: run as root, or run `sudo resolvectl dns herd-dns 127.0.0.1 && sudo resolvectl domain herd-dns ~test` yourself",
+        ),
+    );
+    assert!(!mutated);
+    assert!(check_live_uninstall(mutated, Some("resolvectl was not found")).is_ok());
+}
+
+#[test]
+fn install_failed_after_mutation_still_requires_uninstall() {
+    // R2A-24: an install that failed at verification still
+    // mutated the host resolver, so an uninstall error after it
+    // must fail the test instead of being accepted as "nothing
+    // was ever registered".
+    let mutated = live_install_mutated(
+        false,
+        Some("resolvectl did not report the registration back (dns: \"\", domain: \"\")"),
+    );
+    assert!(mutated, "a verification failure means the registration commands already ran");
+    let err = check_live_uninstall(mutated, Some("resolvectl revert failed")).unwrap_err();
+    assert!(err.contains("left behind"), "{err}");
+    // The same uninstall error after a pre-mutation install
+    // failure is still fine.
+    let mutated = live_install_mutated(false, Some("systemd-resolved (resolvectl) was not found"));
+    assert!(!mutated);
+    assert!(check_live_uninstall(mutated, Some("resolvectl was not found")).is_ok());
+    // A successful install always counts as mutated.
+    assert!(live_install_mutated(true, None));
 }
