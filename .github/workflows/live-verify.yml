@@ -67,25 +67,36 @@ on:
 
 jobs:
   live-verify:
-    if: ${{ inputs.os == 'all' || inputs.os == matrix.os }}
     # One live run per OS at a time: two runs would fight over
     # ports 53/80/443 and the same resolver registration.
-    # (Inside the job so `matrix` is available.)
     concurrency:
       group: live-verify-${{ matrix.os }}
       cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # The `os` dispatch input picks one OS or the full matrix.
+        # `matrix` is not available in a job `if`, so the filter
+        # lives here, in the matrix itself.
+        os: ${{ fromJSON(inputs.os == 'all' && '["ubuntu-latest", "windows-latest", "macos-latest"]' || format('["{0}"]', inputs.os)) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
-    env:
-      HERD_CONFIG_DIR: ${{ runner.temp }}/herd-config
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+
+      # `runner` is not available in job-level `env`, so the shared
+      # config dir is exported to GITHUB_ENV here instead. The
+      # daemon (root, via sudo -E) and the CLI both read it.
+      - name: Set HERD_CONFIG_DIR (unix)
+        if: runner.os != 'Windows'
+        run: echo "HERD_CONFIG_DIR=$RUNNER_TEMP/herd-config" >> "$GITHUB_ENV"
+
+      - name: Set HERD_CONFIG_DIR (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"HERD_CONFIG_DIR=$env:RUNNER_TEMP\herd-config" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append'
 
       - name: Build herd
         run: cargo build --workspace
