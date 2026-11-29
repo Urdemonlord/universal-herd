@@ -186,14 +186,14 @@ pub fn install_ca_trust(config_dir: &Path) -> Result<(TrustMethod, String), Stri
                 "-NoProfile",
                 "-Command",
                 &format!(
-                    "Import-Certificate -FilePath '{ca_str}' -CertStoreLocation Cert:\\LocalMachine\\Root"
+                    "$cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2('{ca_str}'); $store = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root','LocalMachine'); $store.Open('ReadWrite'); $store.Add($cert)"
                 ),
             ],
         )
         .map_err(|error| {
             format!(
                 "{error}. Trust install needs an elevated PowerShell: run PowerShell as \
-                Administrator and run `Import-Certificate -FilePath '{ca_str}' -CertStoreLocation Cert:\\LocalMachine\\Root` yourself"
+                Administrator and run `$cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2('{ca_str}'); $store = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root','LocalMachine'); $store.Open('ReadWrite'); $store.Add($cert)` yourself"
             )
         })?;
         Ok((
@@ -304,22 +304,15 @@ pub fn uninstall_ca_trust(config_dir: &Path) -> Result<(TrustMethod, String), St
                 "Herd CA is not in the Local Machine Root store; nothing to uninstall".into(),
             ));
         }
-        run_command(
-            "powershell",
-            &[
-                "-NoProfile",
-                "-Command",
-                &format!(
-                    "Import-Module PKI; Get-ChildItem Cert:\\LocalMachine\\Root | Where-Object {{ $_.Subject -eq 'CN={CA_ISSUER}' }} | Remove-Item"
-                ),
-            ],
-        )
-        .map_err(|error| {
-            format!(
-                "{error}. Trust uninstall needs an elevated PowerShell: run PowerShell as \
-                Administrator and run `Get-ChildItem Cert:\\LocalMachine\\Root | Where-Object {{ $_.Subject -eq 'CN={CA_ISSUER}' }} | Remove-Item` yourself"
-            )
-        })?;
+        run_command("powershell", &["-NoProfile", "-Command", &windows_remove_command()]).map_err(
+            |error| {
+                format!(
+                    "{error}. Trust uninstall needs an elevated PowerShell: run PowerShell as \
+                    Administrator and run `{}` yourself",
+                    windows_remove_command()
+                )
+            },
+        )?;
         Ok((
             TrustMethod::WindowsRootStore,
             "removed the Herd CA from the Local Machine Root store".into(),
@@ -337,17 +330,29 @@ pub fn uninstall_ca_trust(config_dir: &Path) -> Result<(TrustMethod, String), St
 /// Shared by install, uninstall, and the doctor probe so the
 /// subject match stays in one place.
 ///
-/// The `Cert:` drive comes from the PKI module, which is not
-/// auto-loaded in a non-interactive `-NoProfile -Command`
-/// session: without the explicit import the query fails with
-/// "Cannot find drive. A drive with the name 'Cert' does not
-/// exist" and the probe reports unknown instead of no. Load it
-/// first. `Import-Certificate` (install) needs no prefix because
-/// resolving the cmdlet name auto-loads the module itself.
+/// The store is queried through .NET (`X509Store`), not the
+/// `Cert:` drive: the drive is provided by the PKI module, and
+/// CI proved it stays missing in a non-interactive
+/// `-NoProfile -Command` session even after an explicit
+/// `Import-Module PKI`. The .NET query needs no module and no
+/// drive, and comparing the `Subject` property (not parsing
+/// command output) keeps the match independent of the Windows
+/// UI language.
 #[cfg(any(test, target_os = "windows"))]
 fn windows_list_command() -> String {
     format!(
-        "Import-Module PKI; Get-ChildItem Cert:\\LocalMachine\\Root | Where-Object {{ $_.Subject -eq 'CN={CA_ISSUER}' }} | Select-Object -ExpandProperty Thumbprint"
+        "$store = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root','LocalMachine'); $store.Open('ReadOnly'); $store.Certificates | Where-Object {{ $_.Subject -eq 'CN={CA_ISSUER}' }} | Select-Object -ExpandProperty Thumbprint"
+    )
+}
+
+/// PowerShell that removes every Herd CA from the Local Machine
+/// Root store. The matches are collected into an array first:
+/// removing from the store while enumerating its live
+/// certificate collection would invalidate the enumerator.
+#[cfg(any(test, target_os = "windows"))]
+fn windows_remove_command() -> String {
+    format!(
+        "$store = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root','LocalMachine'); $store.Open('ReadWrite'); @($store.Certificates | Where-Object {{ $_.Subject -eq 'CN={CA_ISSUER}' }}) | ForEach-Object {{ $store.Remove($_) }}"
     )
 }
 
@@ -539,14 +544,27 @@ mod tests {
     }
 
     #[test]
-    fn windows_list_command_loads_pki_before_the_cert_drive() {
+    fn windows_list_command_queries_the_dotnet_store_without_the_cert_drive() {
         let command = windows_list_command();
-        assert!(
-            command.starts_with("Import-Module PKI; "),
-            "the Cert: drive only exists once the PKI module is loaded: {command}"
-        );
+        assert!(command.contains("X509Store"), "{command}");
+        assert!(command.contains("'Root'"), "{command}");
+        assert!(command.contains("'LocalMachine'"), "{command}");
+        assert!(command.contains("Open('ReadOnly')"), "{command}");
         assert!(command.contains("CN=Herd Local CA"), "{command}");
         assert!(command.contains("Select-Object -ExpandProperty Thumbprint"), "{command}");
+        assert!(!command.contains("Cert:"), "{command}");
+        assert!(!command.contains("Import-Module"), "{command}");
+    }
+
+    #[test]
+    fn windows_remove_command_removes_by_subject_without_the_cert_drive() {
+        let command = windows_remove_command();
+        assert!(command.contains("X509Store"), "{command}");
+        assert!(command.contains("Open('ReadWrite')"), "{command}");
+        assert!(command.contains("CN=Herd Local CA"), "{command}");
+        assert!(command.contains("Remove($_)"), "{command}");
+        assert!(!command.contains("Cert:"), "{command}");
+        assert!(!command.contains("Import-Module"), "{command}");
     }
 
     #[test]

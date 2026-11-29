@@ -55,7 +55,7 @@ served one certificate, the daemon serves one leaf per domain.
 | --- | --- | --- |
 | Linux (Debian/Ubuntu) | copy CA to `/usr/local/share/ca-certificates/herd-ca.crt`, `update-ca-certificates` | remove the file, `update-ca-certificates` |
 | macOS | `security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain` | `security remove-trusted-cert -d` (best effort) + `security delete-certificate -c` |
-| Windows | PowerShell `Import-Certificate` to `Cert:\LocalMachine\Root` | PowerShell `Remove-Item` by subject `CN=Herd Local CA` |
+| Windows | PowerShell `.NET X509Store.Add` to LocalMachine Root (no `Cert:` drive: the drive stays missing in non-interactive sessions even after `Import-Module PKI`) | PowerShell `.NET X509Store.Remove` by subject `CN=Herd Local CA` |
 
 - `system.doctor` already reported CA trust (`dns.rs`, moved
   to `trust.rs` with this PR); the Windows probe is new here
