@@ -318,8 +318,16 @@ pub fn stored_dir(raw: &Path) -> PathBuf {
     let mut skip = 0usize;
     let mut prefix = absolute.as_path();
     loop {
-        match fs::canonicalize(prefix) {
-            Ok(canonical) => {
+        // Windows `fs::canonicalize` resolves `..` lexically before
+        // opening the path, so a prefix still containing `..` can
+        // "succeed" by collapsing to an existing ancestor (e.g.
+        // `C:\proj` for `base\gone\..\..\proj`), which skips the
+        // pending-`..` accounting entirely. Only attempt canonicalize
+        // once the prefix has no `..` left; until then keep peeling.
+        // Unix realpath fails on a missing intermediate component, so
+        // this changes nothing there.
+        if !prefix.components().any(|c| matches!(c, Component::ParentDir)) {
+            if let Ok(canonical) = fs::canonicalize(prefix) {
                 // A `..` that was peeled off the tail cancels a
                 // component of the surviving prefix: pop that
                 // many components off the canonical prefix before
@@ -341,20 +349,20 @@ pub fn stored_dir(raw: &Path) -> PathBuf {
                 }
                 return out;
             }
-            Err(_) => match prefix.parent() {
-                Some(parent) if !parent.as_os_str().is_empty() => {
-                    match prefix.components().next_back() {
-                        Some(Component::ParentDir) => skip += 1,
-                        Some(Component::Normal(name)) if skip == 0 => {
-                            suffix.push(name.to_os_string());
-                        }
-                        Some(Component::Normal(_)) => skip -= 1,
-                        _ => {}
+        }
+        match prefix.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                match prefix.components().next_back() {
+                    Some(Component::ParentDir) => skip += 1,
+                    Some(Component::Normal(name)) if skip == 0 => {
+                        suffix.push(name.to_os_string());
                     }
-                    prefix = parent;
+                    Some(Component::Normal(_)) => skip -= 1,
+                    _ => {}
                 }
-                _ => return absolute,
-            },
+                prefix = parent;
+            }
+            _ => return absolute,
         }
     }
 }
