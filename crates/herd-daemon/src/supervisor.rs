@@ -443,10 +443,15 @@ mod tests {
         assert!(Supervisor::resolve_binary("cmd.exe").is_some());
         assert!(Supervisor::resolve_binary("ping.exe").is_some());
         assert!(Supervisor::resolve_binary("herd-definitely-not-a-binary-xyz").is_none());
-        assert!(Supervisor::resolve_binary("C:\\Windows\\System32\\cmd.exe").is_some());
-        assert!(
-            Supervisor::resolve_binary("C:\\Windows\\System32\\no-such-binary-xyz.exe").is_none()
-        );
+        // Absolute paths come from the configured Windows
+        // directory, not a hard-coded drive: a Windows install
+        // on D: still resolves, and the default C: install keeps
+        // working when SystemRoot is unset.
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let cmd = format!("{system_root}\\System32\\cmd.exe");
+        assert!(Supervisor::resolve_binary(&cmd).is_some());
+        let missing = format!("{system_root}\\System32\\no-such-binary-xyz.exe");
+        assert!(Supervisor::resolve_binary(&missing).is_none());
     }
 
     #[tokio::test]

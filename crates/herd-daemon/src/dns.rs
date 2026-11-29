@@ -638,6 +638,17 @@ fn keychain_has_current_ca(ca_pem: &str, keychain_pem: &str) -> bool {
     })
 }
 
+/// Whether an `ip link show` failure confirms the dummy link is
+/// absent. iproute2 reports a missing device as
+/// `Device "herd-dns" does not exist.`; any other failure (a
+/// netlink error, no permission, ...) is not evidence of
+/// absence. Pure over the error text so it is unit-testable
+/// without `ip`.
+#[cfg(any(test, target_os = "linux"))]
+fn link_query_reports_absent(error: &str) -> bool {
+    error.contains("does not exist")
+}
+
 /// Undo `install_resolver`: remove the OS resolver registration.
 /// A missing registration is not an error; uninstall is
 /// idempotent.
@@ -653,18 +664,22 @@ pub fn uninstall_resolver() -> Result<(ResolverMethod, String), String> {
         // A second uninstall must not fail: `resolvectl revert`
         // on a missing link errors before the dummy link can be
         // removed, so a confirmed-absent link reports uninstalled
-        // up front. `ip link show` is read-only, so a failure
-        // means the link is gone; only a missing `ip` binary
-        // leaves the question open, and then revert runs as
-        // before.
+        // up front. Only the iproute2 "does not exist" signal
+        // confirms absence: any other query failure says
+        // nothing about the link, so it is propagated instead
+        // of reported as absent. A missing `ip` binary leaves
+        // the question open, and then revert runs as before.
         match run_command("ip", &["link", "show", DUMMY_LINK]) {
             Ok(_) => {}
             Err(error) if error.contains("cannot run ip") => {}
-            Err(_) => {
+            Err(error) if link_query_reports_absent(&error) => {
                 return Ok((
                     ResolverMethod::Resolvectl,
                     "herd-dns dummy link already absent; nothing to uninstall".into(),
                 ));
+            }
+            Err(error) => {
+                return Err(format!("cannot check whether the {DUMMY_LINK} link exists: {error}"));
             }
         }
         run_command("resolvectl", &["revert", DUMMY_LINK]).map_err(|error| {
@@ -752,6 +767,22 @@ fn resolvectl_lists(output: &str, expected: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// True when an `/etc/resolver/test` file routes `.test` to this
+/// daemon: some active `nameserver` line names exactly
+/// `127.0.0.1`. A substring check is wrong: `127.0.0.10`
+/// contains `127.0.0.1`, and a commented-out line is not an
+/// active entry. Pure over the text so it is unit-testable
+/// without the file.
+#[cfg(any(test, target_os = "macos"))]
+fn resolver_file_routes_to_localhost(text: &str) -> bool {
+    text.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        fields.next() == Some("nameserver")
+            && fields.next().and_then(|value| value.parse::<IpAddr>().ok())
+                == Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)))
+    })
+}
+
 /// Probe whether the OS resolver routes `.test` to this daemon.
 /// Linux reads the live resolvectl link settings; macOS reads
 /// `/etc/resolver/test`; Windows is not probed yet, so it reports
@@ -788,7 +819,7 @@ fn probe_registration() -> (Check, String) {
     #[cfg(target_os = "macos")]
     {
         match std::fs::read_to_string("/etc/resolver/test") {
-            Ok(text) if text.contains("nameserver 127.0.0.1") => {
+            Ok(text) if resolver_file_routes_to_localhost(&text) => {
                 (Check::Yes, "/etc/resolver/test routes .test to 127.0.0.1".into())
             }
             Ok(_) => (
@@ -1143,6 +1174,19 @@ mod tests {
     }
 
     #[test]
+    fn resolver_file_match_is_exact_not_substring() {
+        assert!(resolver_file_routes_to_localhost("nameserver 127.0.0.1\n"));
+        assert!(resolver_file_routes_to_localhost("nameserver 127.0.0.10\nnameserver 127.0.0.1\n"));
+        assert!(resolver_file_routes_to_localhost("  nameserver 127.0.0.1 # local\n"));
+        // Lookalikes must not match: 127.0.0.10 is not 127.0.0.1,
+        // and a commented-out line is not an active entry.
+        assert!(!resolver_file_routes_to_localhost("nameserver 127.0.0.10\n"));
+        assert!(!resolver_file_routes_to_localhost("# nameserver 127.0.0.1\n"));
+        assert!(!resolver_file_routes_to_localhost("nameserver not-an-ip\n"));
+        assert!(!resolver_file_routes_to_localhost(""));
+    }
+
+    #[test]
     fn explicit_child_link_beats_parent() {
         let child_links = vec![
             Link { path: "/srv/app".into(), domain: "app.test".into() },
@@ -1381,6 +1425,17 @@ mod tests {
 
         impl Shims {
             fn new(link_exists: bool) -> Self {
+                Self::new_inner(link_exists, None)
+            }
+
+            /// A shim whose `ip link show` fails with an error
+            /// that is not the missing-device signal (a netlink
+            /// error, no permission, ...).
+            fn new_with_link_error(error: &str) -> Self {
+                Self::new_inner(false, Some(error.to_string()))
+            }
+
+            fn new_inner(link_exists: bool, link_error: Option<String>) -> Self {
                 // A previous shim test may have panicked while
                 // holding the lock; its Shims drop clears the
                 // prepend before the guard is released, so
@@ -1396,12 +1451,17 @@ mod tests {
                 if link_exists {
                     std::fs::write(dir.join("link-exists"), "").unwrap();
                 }
+                if let Some(error) = &link_error {
+                    std::fs::write(dir.join("link-error"), error).unwrap();
+                }
                 std::fs::write(
                     dir.join("ip"),
                     format!(
                         "#!/bin/sh\necho \"ip $*\" >> \"{log}\"\n\
                         if [ \"$1\" = link ] && [ \"$2\" = show ]; then\n  \
-                        if [ -f \"{dir}/link-exists\" ]; then exit 0; else exit 1; fi\nfi\nexit 0\n",
+                        if [ -f \"{dir}/link-error\" ]; then cat \"{dir}/link-error\" >&2; exit 1; fi\n  \
+                        if [ -f \"{dir}/link-exists\" ]; then exit 0; \
+                        else echo 'Device \"herd-dns\" does not exist.' >&2; exit 1; fi\nfi\nexit 0\n",
                         log = log.display(),
                         dir = dir.display()
                     ),
@@ -1500,6 +1560,31 @@ mod tests {
             assert_eq!(method, ResolverMethod::Resolvectl);
             assert_eq!(shims.calls(), ["ip link show herd-dns"]);
             assert!(detail.contains("already absent"), "{detail}");
+        }
+
+        #[test]
+        fn link_query_absence_needs_the_iproute2_signal() {
+            assert!(link_query_reports_absent(
+                "ip link show herd-dns failed: Device \"herd-dns\" does not exist."
+            ));
+            assert!(!link_query_reports_absent(
+                "ip link show herd-dns failed: RTNETLINK answers: Operation not permitted"
+            ));
+            assert!(!link_query_reports_absent("cannot run ip: not found in PATH"));
+            assert!(!link_query_reports_absent(
+                "ip link show herd-dns failed with status exit status: 1"
+            ));
+        }
+
+        #[test]
+        fn uninstall_propagates_a_failed_link_query() {
+            // A failed `ip link show` is not proof the link is
+            // gone: a netlink error must surface instead of a
+            // false "already absent".
+            let shims = Shims::new_with_link_error("RTNETLINK answers: Operation not permitted");
+            let error = uninstall_resolver().expect_err("uninstall with failing link query");
+            assert!(error.contains("Operation not permitted"), "{error}");
+            assert_eq!(shims.calls(), ["ip link show herd-dns"]);
         }
     }
 }
