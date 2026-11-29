@@ -438,11 +438,11 @@ pub fn uninstall_ca_trust(config_dir: &Path) -> Result<(TrustMethod, String), St
                     }
                 }
             }
-            if cleanup.is_none() {
-                if let Some(ca) = &ca_fallback {
-                    let ca_str = ca.to_string_lossy().into_owned();
-                    cleanup = Some(macos_remove_trusted_cert(&ca_str));
-                }
+            if cleanup.is_none()
+                && let Some(ca) = &ca_fallback
+            {
+                let ca_str = ca.to_string_lossy().into_owned();
+                cleanup = Some(macos_remove_trusted_cert(&ca_str));
             }
             let may_delete =
                 cleanup.is_some_and(|(ok, verified)| macos_may_delete_after_cleanup(ok, verified));
@@ -745,7 +745,7 @@ struct KeychainEntry {
 /// per matching certificate. The line is matched tolerantly
 /// (`SHA-1 hash:` may be quoted in the attribute dump);
 /// anything that is not a hash line is ignored.
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(test)]
 fn parse_keychain_hashes(output: &str) -> Vec<String> {
     parse_keychain_entries(output).into_iter().map(|entry| entry.hash).collect()
 }

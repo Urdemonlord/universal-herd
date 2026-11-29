@@ -382,7 +382,7 @@ fn other_principals_with_sids<'a>(
 /// Explicit ACE holders other than the owner. A `Mandatory Label`
 /// entry is not an account grant (it is the integrity label), so
 /// it is not treated as another account.
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn other_principals<'a>(principals: &'a [String], user: &str) -> Vec<&'a str> {
     principals
         .iter()
