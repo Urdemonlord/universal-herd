@@ -24,6 +24,16 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// the app open forever (`lib.rs` blocks on this call at exit).
 pub const RESPONSE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Longer response bound for `projects.scan` only. A scan walks a
+/// whole directory tree (depth 3, no entry cap), so a wide tree can
+/// take longer than the 3 second bound above and the scan results
+/// would be lost to a timeout. 30 seconds is still bounded, and
+/// every other method keeps the 3 second bound, so a silent daemon
+/// still cannot hold the app open. The alternative, capping the
+/// traversal, would silently drop projects; a longer deadline keeps
+/// the scan complete.
+pub const SCAN_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Call a daemon method with the token read from `daemon.token`.
 pub async fn call(method: &str, params: Value) -> Result<Value> {
     let token = herd_daemon::read_token()
@@ -58,10 +68,17 @@ pub async fn call_at(method: &str, params: Value, token: &str, addr: (&str, u16)
     stream.write_all(&bytes).await?;
     let mut line = String::new();
     let mut reader = BufReader::new(stream);
-    timeout(RESPONSE_TIMEOUT, reader.read_line(&mut line))
+    // `projects.scan` walks a whole tree and gets the longer
+    // deadline; every other method keeps the 3 second bound.
+    let response_timeout =
+        if method == "projects.scan" { SCAN_RESPONSE_TIMEOUT } else { RESPONSE_TIMEOUT };
+    timeout(response_timeout, reader.read_line(&mut line))
         .await
         .map_err(|_| {
-            anyhow::anyhow!("timed out waiting for a response from the Herd daemon after 3 seconds")
+            anyhow::anyhow!(
+                "timed out waiting for a response from the Herd daemon after {} seconds",
+                response_timeout.as_secs()
+            )
         })?
         .context("failed to read the daemon response")?;
     let response: Response = serde_json::from_str(&line)?;
@@ -78,10 +95,18 @@ mod tests {
 
     /// Spawn a mock NDJSON daemon on a random loopback port. The handler
     /// receives the decoded request and returns the result value, or an
-    /// (code, message) error. Returns the port to call.
-    async fn mock_daemon(
-        handler: impl Fn(&Request) -> Result<Value, (i32, String)> + Send + Sync + 'static,
-    ) -> (u16, tokio::task::JoinHandle<()>) {
+    /// (code, message) error. Returns the port to call. The handler is
+    /// async: a slow mock must `tokio::time::sleep`, never
+    /// `std::thread::sleep`, which would block a runtime worker and
+    /// keep the caller's timeout from firing.
+    async fn mock_daemon<F, Fut>(handler: F) -> (u16, tokio::task::JoinHandle<()>)
+    where
+        // The handler takes the request by value: an async handler
+        // borrowing it could not satisfy the spawned task's
+        // `'static` bound.
+        F: Fn(Request) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<Value, (i32, String)>> + Send + 'static,
+    {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let handler = std::sync::Arc::new(handler);
@@ -96,9 +121,10 @@ mod tests {
                     if let Ok(Some(line)) = lines.next_line().await
                         && let Ok(request) = serde_json::from_str::<Request>(&line)
                     {
-                        let response = match handler(&request) {
-                            Ok(result) => Response::success(request.id, result),
-                            Err((code, message)) => Response::error(request.id, code, message),
+                        let id = request.id.clone();
+                        let response = match handler(request).await {
+                            Ok(result) => Response::success(id, result),
+                            Err((code, message)) => Response::error(id, code, message),
                         };
                         let mut bytes = serde_json::to_vec(&response).unwrap();
                         bytes.push(b'\n');
@@ -112,7 +138,7 @@ mod tests {
 
     #[tokio::test]
     async fn success_response_returns_result() {
-        let (port, _task) = mock_daemon(|request| {
+        let (port, _task) = mock_daemon(|request| async move {
             assert_eq!(request.method, "system.status");
             assert_eq!(request.token.as_deref(), Some("test-token"));
             Ok(json!({"status": "running", "protocol": "1.4"}))
@@ -126,7 +152,8 @@ mod tests {
 
     #[tokio::test]
     async fn daemon_error_becomes_readable_error() {
-        let (port, _task) = mock_daemon(|_| Err((-32602, "params.path is required".into()))).await;
+        let (port, _task) =
+            mock_daemon(|_| async move { Err((-32602, "params.path is required".into())) }).await;
         let error = call_at("projects.scan", json!({}), "test-token", ("127.0.0.1", port))
             .await
             .unwrap_err();
@@ -141,6 +168,43 @@ mod tests {
         let error =
             call_at("system.status", json!({}), "test-token", ("127.0.0.1", 1)).await.unwrap_err();
         assert!(error.to_string().contains("is it running?"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn scan_response_gets_longer_deadline() {
+        // A scan that takes 4 seconds (past the 3 second bound for
+        // every other method) must still return its results.
+        let (port, _task) = mock_daemon(|request| async move {
+            if request.method == "projects.scan" {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+            }
+            Ok(json!({"projects": []}))
+        })
+        .await;
+        let start = std::time::Instant::now();
+        let result =
+            call_at("projects.scan", json!({}), "test-token", ("127.0.0.1", port)).await.unwrap();
+        assert_eq!(result["projects"], json!([]));
+        assert!(start.elapsed() < SCAN_RESPONSE_TIMEOUT, "scan hit its own deadline");
+    }
+
+    #[tokio::test]
+    async fn other_methods_keep_short_deadline() {
+        // The longer bound is scan-only: a 4 second reply to any
+        // other method must still time out at 3 seconds, so a
+        // silent daemon cannot hold the app open.
+        let (port, _task) = mock_daemon(|_| async move {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            Ok(json!({}))
+        })
+        .await;
+        let start = std::time::Instant::now();
+        let error = call_at("system.status", json!({}), "test-token", ("127.0.0.1", port))
+            .await
+            .unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(10), "call hung past the timeout");
+        assert!(error.to_string().contains("timed out waiting for a response"), "{error}");
+        assert!(error.to_string().contains("after 3 seconds"), "{error}");
     }
 
     #[tokio::test]

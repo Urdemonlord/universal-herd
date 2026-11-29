@@ -90,7 +90,7 @@ pub struct RouteInfo {
 #[derive(Debug, PartialEq, Eq)]
 pub enum ResolvedRoute {
     Proxy { port: u16 },
-    Static { file: PathBuf },
+    Static { file: PathBuf, content_type: &'static str },
     Placeholder { domain: String },
     Unknown,
 }
@@ -202,8 +202,13 @@ fn hex_val(byte: u8) -> Option<u8> {
 /// Resolve a static file under `docroot` for `path`. Returns `None`
 /// when the file does not exist, the path tries to escape the
 /// docroot, or the path is not decodable to valid UTF-8. A directory
-/// request serves that directory's `index.html`.
-fn resolve_static(docroot: &Path, path: &str) -> Option<PathBuf> {
+/// request serves that directory's `index.html`. On success returns
+/// the canonical path to read from, plus the MIME type of the
+/// *logical* name that was requested: the canonical path may point
+/// at a file without an extension (a symlink like `theme.css` to an
+/// extensionless file), and taking the MIME from it would serve the
+/// stylesheet as `application/octet-stream`.
+fn resolve_static(docroot: &Path, path: &str) -> Option<(PathBuf, &'static str)> {
     // Decode first: an encoded `%2e%2e` segment must be caught by the
     // `..` check below, and `/hello%20world.html` must find the real
     // file. Decoding after the check would let encoded traversal
@@ -215,12 +220,17 @@ fn resolve_static(docroot: &Path, path: &str) -> Option<PathBuf> {
     let rel = decoded.trim_start_matches('/');
     let rel = if rel.is_empty() { "index.html" } else { rel };
     let candidate = docroot.join(rel);
-    let file = if candidate.is_file() {
-        candidate
+    let (file, logical_name) = if candidate.is_file() {
+        (candidate, rel.to_string())
     } else if candidate.is_dir() {
         let index = candidate.join("index.html");
         if index.is_file() {
-            index
+            let logical = if rel.ends_with('/') {
+                format!("{rel}index.html")
+            } else {
+                format!("{rel}/index.html")
+            };
+            (index, logical)
         } else {
             return None;
         }
@@ -236,8 +246,13 @@ fn resolve_static(docroot: &Path, path: &str) -> Option<PathBuf> {
     // Return the canonical path that was checked, not the
     // pre-check path: a directory symlink swapped between the
     // check above and the later read would otherwise serve a
-    // file the check never saw.
-    if resolved.starts_with(&docroot) { Some(resolved) } else { None }
+    // file the check never saw. The MIME comes from the logical
+    // name, not from that canonical path.
+    if resolved.starts_with(&docroot) {
+        Some((resolved, content_type(Path::new(&logical_name))))
+    } else {
+        None
+    }
 }
 
 /// Resolve one request against the computed routes. When several
@@ -257,7 +272,7 @@ pub fn resolve_route(host: &str, path: &str, routes: &[RouteInfo]) -> ResolvedRo
     match &route.target {
         RouteTarget::Proxy { port, .. } => ResolvedRoute::Proxy { port: *port },
         RouteTarget::Static { docroot } => match resolve_static(docroot, path) {
-            Some(file) => ResolvedRoute::Static { file },
+            Some((file, content_type)) => ResolvedRoute::Static { file, content_type },
             None => ResolvedRoute::Placeholder { domain: route.domain.clone() },
         },
         RouteTarget::Placeholder => ResolvedRoute::Placeholder { domain: route.domain.clone() },
@@ -327,6 +342,13 @@ pub struct ProxyHandle {
     pub tls_port: Option<u16>,
     pub started_at: SystemTime,
     shutdown: watch::Sender<bool>,
+    // One receiver kept alive for the handle's lifetime: the
+    // accept loops each hold a clone, but if both loops have
+    // exited the channel must still have a receiver, so `stop`
+    // can always signal (and the loops' receivers, created in
+    // `start_proxy` before either task spawns, can never miss a
+    // signal sent before they started waiting).
+    shutdown_rx: watch::Receiver<bool>,
     task: JoinHandle<()>,
     tls_task: Option<JoinHandle<()>>,
     connections: Arc<Mutex<JoinSet<()>>>,
@@ -349,6 +371,10 @@ impl ProxyHandle {
     /// with an open keep-alive connection cannot send another
     /// request after `stop` returns.
     pub async fn stop(self) {
+        // The kept-alive receiver is read here so the field is
+        // not just storage: a stop requested twice (or after a
+        // listener already terminated the proxy) still sends.
+        let _already_shutting_down = *self.shutdown_rx.borrow();
         let _ = self.shutdown.send(true);
         let _ = self.task.await;
         if let Some(tls_task) = self.tls_task {
@@ -434,28 +460,36 @@ pub async fn start_proxy(
     let http =
         Arc::new(HttpState { client: client.clone(), daemon: Arc::clone(&state), proto: "http" });
     let https = Arc::new(HttpState { client, daemon: state, proto: "https" });
-    let (shutdown_tx, _) = watch::channel(false);
+    // Both shutdown receivers are created here, before either
+    // accept loop spawns: a receiver created inside the spawned
+    // task can subscribe after `stop` already sent, and its
+    // `changed()` would then never fire, hanging `stop` on the
+    // awaited accept task. A clone of the same receiver goes to
+    // each loop; the original stays in the handle.
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let connections: Arc<Mutex<JoinSet<()>>> = Arc::new(Mutex::new(JoinSet::new()));
     let terminated = Arc::new(AtomicBool::new(false));
-    let task = tokio::spawn(accept_loop(
-        http_listener,
+    let task = tokio::spawn(accept_loop(AcceptLoopArgs {
+        listener: http_listener,
         http,
-        None,
-        shutdown_tx.clone(),
-        Arc::clone(&connections),
-        Arc::clone(&terminated),
-        "proxy",
-    ));
+        tls: None,
+        shutdown_tx: shutdown_tx.clone(),
+        shutdown_rx: shutdown_rx.clone(),
+        connections: Arc::clone(&connections),
+        terminated: Arc::clone(&terminated),
+        label: "proxy",
+    }));
     let tls_task = match (tls_listener, tls_acceptor) {
-        (Some(listener), Some(acceptor)) => Some(tokio::spawn(accept_loop(
+        (Some(listener), Some(acceptor)) => Some(tokio::spawn(accept_loop(AcceptLoopArgs {
             listener,
-            https,
-            Some(acceptor),
-            shutdown_tx.clone(),
-            Arc::clone(&connections),
-            Arc::clone(&terminated),
-            "tls proxy",
-        ))),
+            http: https,
+            tls: Some(acceptor),
+            shutdown_tx: shutdown_tx.clone(),
+            shutdown_rx: shutdown_rx.clone(),
+            connections: Arc::clone(&connections),
+            terminated: Arc::clone(&terminated),
+            label: "tls proxy",
+        }))),
         _ => None,
     };
     Ok(ProxyHandle {
@@ -463,6 +497,7 @@ pub async fn start_proxy(
         tls_port,
         started_at: SystemTime::now(),
         shutdown: shutdown_tx,
+        shutdown_rx,
         task,
         tls_task,
         connections,
@@ -470,22 +505,44 @@ pub async fn start_proxy(
     })
 }
 
-/// Accept loop for one listener (plain HTTP, or TLS when `tls` is
-/// `Some`). One loop per listener; both share the shutdown signal,
-/// the connection set, and the terminated flag, so a dead listener
-/// stops the whole proxy instead of leaving the other half serving.
-async fn accept_loop(
+/// Arguments for one accept loop, bundled so the loop takes a
+/// single parameter instead of eight (clippy::too_many_arguments).
+struct AcceptLoopArgs {
     listener: TcpListener,
     http: Arc<HttpState>,
     tls: Option<TlsAcceptor>,
     shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
     connections: Arc<Mutex<JoinSet<()>>>,
     terminated: Arc<AtomicBool>,
     label: &'static str,
-) {
-    let mut shutdown_rx = shutdown_tx.subscribe();
+}
+
+/// Accept loop for one listener (plain HTTP, or TLS when `tls` is
+/// `Some`). One loop per listener; both share the shutdown signal,
+/// the connection set, and the terminated flag, so a dead listener
+/// stops the whole proxy instead of leaving the other half serving.
+async fn accept_loop(args: AcceptLoopArgs) {
+    let AcceptLoopArgs {
+        listener,
+        http,
+        tls,
+        shutdown_tx,
+        mut shutdown_rx,
+        connections,
+        terminated,
+        label,
+    } = args;
     let mut consecutive_errors = 0u32;
     loop {
+        // The receiver was created in `start_proxy`, before this
+        // task spawned, so its value is never a missed signal:
+        // check it before waiting, or `stop` sent between two
+        // iterations would leave this loop blocked in `select!`
+        // on a `changed()` that never fires again.
+        if *shutdown_rx.borrow() {
+            break;
+        }
         // Reap finished connection tasks while serving, so the
         // set does not grow for the lifetime of the proxy: `stop`
         // used to be the only place `join_next` ran.
@@ -520,7 +577,6 @@ async fn accept_loop(
                                 let http = Arc::clone(&http);
                                 let mut conn_shutdown = shutdown_tx.subscribe();
                                 let conns = Arc::clone(&connections);
-                                let conns_inner = Arc::clone(&conns);
                                 conns.lock().await.spawn(async move {
                                     // The shutdown signal may have
                                     // arrived between accept and
@@ -567,8 +623,14 @@ async fn accept_loop(
                                     if *conn_shutdown.borrow() {
                                         return;
                                     }
-                                    serve_connection(tls_stream, http, conn_shutdown, conns_inner)
-                                        .await;
+                                    // Run the body directly: this
+                                    // task is already tracked in the
+                                    // connection set, so routing it
+                                    // through `serve_connection`
+                                    // would lock `connections` a
+                                    // second time to spawn a second
+                                    // task for the same connection.
+                                    serve_connection_body(tls_stream, http, conn_shutdown).await;
                                 });
                             }
                         }
@@ -604,39 +666,50 @@ async fn accept_loop(
 async fn serve_connection(
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     http: Arc<HttpState>,
-    mut conn_shutdown: watch::Receiver<bool>,
+    conn_shutdown: watch::Receiver<bool>,
     connections: Arc<Mutex<JoinSet<()>>>,
 ) {
-    connections.lock().await.spawn(async move {
-        // Same missed-signal trap as the TLS handshake below:
-        // this receiver may have subscribed after the shutdown
-        // signal was sent, in which case `changed()` below would
-        // never fire and the connection would wait forever for
-        // request bytes that never come. Check the value first.
-        if *conn_shutdown.borrow() {
+    connections.lock().await.spawn(serve_connection_body(stream, http, conn_shutdown));
+}
+
+/// The body of `serve_connection`: the HTTP/1.1 serving itself,
+/// without registering a task. The TLS path calls this directly
+/// from its handshake task, which is already in the connection
+/// set; the plain-HTTP path goes through `serve_connection`,
+/// which registers it.
+async fn serve_connection_body(
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    http: Arc<HttpState>,
+    mut conn_shutdown: watch::Receiver<bool>,
+) {
+    // Same missed-signal trap as the TLS handshake below:
+    // this receiver may have subscribed after the shutdown
+    // signal was sent, in which case `changed()` below would
+    // never fire and the connection would wait forever for
+    // request bytes that never come. Check the value first.
+    if *conn_shutdown.borrow() {
+        return;
+    }
+    let mut conn = Box::pin(http1::Builder::new().serve_connection(
+        TokioIo::new(stream),
+        service_fn(move |req| handle_request(Arc::clone(&http), req)),
+    ));
+    tokio::select! {
+        _ = conn_shutdown.changed() => {
+            // Keep polling until the connection finishes its
+            // graceful shutdown below.
+            conn.as_mut().graceful_shutdown();
+        }
+        result = conn.as_mut() => {
+            if let Err(error) = result {
+                tracing::warn!(%error, "proxy connection error");
+            }
             return;
         }
-        let mut conn = Box::pin(http1::Builder::new().serve_connection(
-            TokioIo::new(stream),
-            service_fn(move |req| handle_request(Arc::clone(&http), req)),
-        ));
-        tokio::select! {
-            _ = conn_shutdown.changed() => {
-                // Keep polling until the connection finishes its
-                // graceful shutdown below.
-                conn.as_mut().graceful_shutdown();
-            }
-            result = conn.as_mut() => {
-                if let Err(error) = result {
-                    tracing::warn!(%error, "proxy connection error");
-                }
-                return;
-            }
-        }
-        if let Err(error) = conn.as_mut().await {
-            tracing::warn!(%error, "proxy connection error");
-        }
-    });
+    }
+    if let Err(error) = conn.as_mut().await {
+        tracing::warn!(%error, "proxy connection error");
+    }
 }
 
 struct HttpState {
@@ -718,10 +791,10 @@ async fn handle_request(
                 format!("<h1>502 Bad Gateway</h1><p>upstream 127.0.0.1:{port} failed: {error}</p>"),
             )),
         },
-        ResolvedRoute::Static { file } => match tokio::fs::read(&file).await {
+        ResolvedRoute::Static { file, content_type } => match tokio::fs::read(&file).await {
             Ok(bytes) => Ok(Response::builder()
                 .status(StatusCode::OK)
-                .header("content-type", content_type(&file))
+                .header("content-type", content_type)
                 .body(Full::new(Bytes::from(bytes)))
                 .unwrap()),
             Err(_) => Ok(text_response(StatusCode::NOT_FOUND, "<h1>404</h1>".into())),
@@ -749,7 +822,14 @@ async fn proxy_forward(
     let method = req.method().clone();
     let mut builder = Request::builder().method(method).uri(uri);
     for (name, value) in req.headers() {
-        if HOP_HEADERS.contains(&name.as_str()) || name.as_str() == "host" {
+        // `x-forwarded-proto` is set below from the listener's
+        // scheme: copying the client's value and then setting ours
+        // would append, and the upstream's `get` would return the
+        // client's (spoofed) value first instead of the real one.
+        if HOP_HEADERS.contains(&name.as_str())
+            || name.as_str() == "host"
+            || name.as_str() == "x-forwarded-proto"
+        {
             continue;
         }
         builder = builder.header(name, value);
@@ -1016,12 +1096,16 @@ mod tests {
         }];
         assert_eq!(
             resolve_route("static.test", "/", &routes),
-            ResolvedRoute::Static { file: fs::canonicalize(docroot.join("index.html")).unwrap() }
+            ResolvedRoute::Static {
+                file: fs::canonicalize(docroot.join("index.html")).unwrap(),
+                content_type: "text/html; charset=utf-8",
+            }
         );
         assert_eq!(
             resolve_route("static.test", "/docs/", &routes),
             ResolvedRoute::Static {
-                file: fs::canonicalize(docroot.join("docs").join("index.html")).unwrap()
+                file: fs::canonicalize(docroot.join("docs").join("index.html")).unwrap(),
+                content_type: "text/html; charset=utf-8",
             }
         );
         // Traversal escapes the docroot: placeholder, never the file.
@@ -1085,7 +1169,8 @@ mod tests {
         assert_eq!(
             resolve_route("static.test", "/hello%20world.html", &routes),
             ResolvedRoute::Static {
-                file: fs::canonicalize(docroot.join("hello world.html")).unwrap()
+                file: fs::canonicalize(docroot.join("hello world.html")).unwrap(),
+                content_type: "text/html; charset=utf-8",
             }
         );
         // Encoded traversal must be caught after decoding.
@@ -1135,7 +1220,38 @@ mod tests {
         // A real file inside the docroot still serves.
         assert_eq!(
             resolve_route("static.test", "/real.txt", &routes),
-            ResolvedRoute::Static { file: fs::canonicalize(docroot.join("real.txt")).unwrap() }
+            ResolvedRoute::Static {
+                file: fs::canonicalize(docroot.join("real.txt")).unwrap(),
+                content_type: "text/plain; charset=utf-8",
+            }
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn symlink_to_extensionless_file_keeps_logical_mime() {
+        // R2A-18: `theme.css` symlinked to an extensionless file
+        // must still be served as text/css. The MIME comes from
+        // the requested name, the bytes from the canonical path.
+        use std::os::unix::fs::symlink;
+        let dir = tmp_dir("symlink-mime");
+        let docroot = dir.join("public");
+        fs::create_dir_all(&docroot).unwrap();
+        fs::write(docroot.join("index.html"), "home").unwrap();
+        fs::write(docroot.join("theme"), "body { color: red; }").unwrap();
+        symlink(docroot.join("theme"), docroot.join("theme.css")).unwrap();
+        let routes = vec![RouteInfo {
+            domain: "static.test".into(),
+            project: dir.to_str().unwrap().into(),
+            target: RouteTarget::Static { docroot: docroot.clone() },
+        }];
+        assert_eq!(
+            resolve_route("static.test", "/theme.css", &routes),
+            ResolvedRoute::Static {
+                file: fs::canonicalize(docroot.join("theme")).unwrap(),
+                content_type: "text/css; charset=utf-8",
+            }
         );
         fs::remove_dir_all(dir).unwrap();
     }

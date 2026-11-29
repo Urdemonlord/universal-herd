@@ -87,6 +87,15 @@ pub struct DaemonState {
     /// Held across the whole blocking certificate call, and by
     /// `domains.unsecure` while it deletes the leaf files.
     certs: Mutex<()>,
+    /// Serializes CA trust install/uninstall: the two handlers
+    /// shell out to the OS trust store (copy/remove the anchor,
+    /// then refresh the bundle), and an uninstall interleaved
+    /// between an install's copy and its refresh would report
+    /// `installed: true` for a bundle that does not contain the
+    /// CA. Held across the whole blocking call, refresh included.
+    /// Separate from `certs`: trust and leaf operations never
+    /// overlap, so one lock must not block the other.
+    trust: Mutex<()>,
     /// The running HTTP proxy (PR-1), if `proxy.start` was called.
     /// Only the proxy handlers touch this slot; the HTTP request
     /// handler never locks it, so it cannot deadlock against the
@@ -106,6 +115,7 @@ impl DaemonState {
             supervisor: Mutex::new(supervisor),
             config_dir: dir.to_path_buf(),
             certs: Mutex::new(()),
+            trust: Mutex::new(()),
             proxy: Mutex::new(None),
             dns: Mutex::new(None),
         }))
@@ -328,6 +338,17 @@ pub fn stored_dir(raw: &Path) -> PathBuf {
 /// rejection.
 fn resolve_service_workdir(dir: &str) -> Result<String, String> {
     let raw = PathBuf::from(dir);
+    // Reject `..` before any lexical normalization: `drop_dot_segments`
+    // rebuilds the path with `PathBuf::push`, and under a Windows
+    // verbatim (`\\?\`) prefix pushing `..` pops the last Normal
+    // component, so a spelling the OS cannot resolve would be
+    // silently rewritten to an unrelated directory. Checking the raw
+    // spelling first means no `..` is ever resolved lexically.
+    if raw.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!(
+            "params.workdir is not a directory: {dir} (.. must resolve through the OS, not lexically)"
+        ));
+    }
     let path = if raw.is_dir() {
         raw
     } else {
@@ -768,11 +789,34 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 }
             };
             if let Err(error) = remove_leaf(&certs, &domain) {
-                stashed.discard();
-                return internal_error(
-                    request.id,
-                    format!("cannot delete certificate files: {error}"),
-                );
+                // `remove_leaf` deletes the key first: a failure on
+                // the crt leaves the key already gone, so restore
+                // the pair from the stash instead of discarding the
+                // only backup while the record still points at it.
+                // When the restore itself fails, keep the staged
+                // copy and name its path, like the save-failure
+                // branch in `domains.secure`.
+                return match stashed.restore(&certs, &domain) {
+                    Ok(()) => {
+                        stashed.discard();
+                        internal_error(
+                            request.id,
+                            format!("cannot delete certificate files: {error}"),
+                        )
+                    }
+                    Err(restore_error) => internal_error(
+                        request.id,
+                        format!(
+                            "cannot delete certificate files: {error}; the previous certificate could not be restored: {restore_error}; staged copy kept at {}",
+                            stashed
+                                .staged_paths()
+                                .iter()
+                                .map(|p| p.display().to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    ),
+                };
             }
             let mut store = state.store.write().await;
             match store.apply(|s| s.remove_domain(&domain)) {
@@ -801,6 +845,13 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             }
         }
         "domains.list" => {
+            // Read under the certs lock, in the same order as the
+            // mutation paths (`domains.secure`/`unsecure` lock
+            // certs, then the store): otherwise a re-secure that
+            // already installed a new pair but has not saved its
+            // record yet makes list report the old expiry as the
+            // current one.
+            let _cert_guard = state.certs.lock().await;
             let store = state.store.read().await;
             let certs = certs_dir(state.config_dir());
             let known = known_projects(&store, 3);
@@ -1243,6 +1294,9 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
         // these; the daemon itself does not prompt.
         "trust.install" => {
             let config_dir = state.config_dir().to_path_buf();
+            // Serialize against `trust.uninstall`: the whole
+            // operation, refresh included, runs under one lock.
+            let _trust_guard = state.trust.lock().await;
             match tokio::task::spawn_blocking(move || trust::install_ca_trust(&config_dir)).await {
                 Ok(Ok((method, detail))) => Response::success(
                     request.id,
@@ -1254,6 +1308,9 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
         }
         "trust.uninstall" => {
             let config_dir = state.config_dir().to_path_buf();
+            // Serialize against `trust.install`: the whole
+            // operation, refresh included, runs under one lock.
+            let _trust_guard = state.trust.lock().await;
             match tokio::task::spawn_blocking(move || trust::uninstall_ca_trust(&config_dir)).await
             {
                 Ok(Ok((method, detail))) => Response::success(
@@ -1468,9 +1525,32 @@ mod tests {
 
     #[test]
     fn drop_dot_segments_only_drops_curdir() {
-        assert_eq!(drop_dot_segments(Path::new("/a/./b/./c")), PathBuf::from("/a/b/c"));
+        // Absolute per platform: on Windows a drive-less `/a/...`
+        // is not absolute, so `drop_dot_segments` would join it
+        // onto the current directory and the expectation would
+        // never match.
+        let root = if cfg!(windows) { PathBuf::from("C:\\a") } else { PathBuf::from("/a") };
+        assert_eq!(
+            drop_dot_segments(&root.join(".").join("b").join(".").join("c")),
+            root.join("b").join("c")
+        );
         // `..` is left exactly as spelled, for the OS to resolve.
-        assert_eq!(drop_dot_segments(Path::new("/a/../b")), PathBuf::from("/a/../b"));
+        assert_eq!(drop_dot_segments(&root.join("..").join("b")), root.join("..").join("b"));
+    }
+
+    /// A verbatim (`\\?\`) spelling keeps its prefix while `.`
+    /// segments are dropped; `..` is still left as spelled.
+    #[test]
+    #[cfg(windows)]
+    fn drop_dot_segments_keeps_verbatim_prefix() {
+        assert_eq!(
+            drop_dot_segments(Path::new("\\\\?\\C:\\a\\.\\b")),
+            PathBuf::from("\\\\?\\C:\\a\\b")
+        );
+        assert_eq!(
+            drop_dot_segments(Path::new("\\\\?\\C:\\a\\..\\b")),
+            PathBuf::from("\\\\?\\C:\\a\\..\\b")
+        );
     }
 
     #[test]
@@ -1495,6 +1575,93 @@ mod tests {
         assert!(!spelled.is_dir(), "test setup: OS must not resolve the spelling");
         let error = resolve_service_workdir(&spelled.to_string_lossy()).unwrap_err();
         assert!(error.contains("is not a directory"), "{error}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn service_workdir_rejects_dotdot_spelling_even_when_os_resolves_it() {
+        // R2A-13: `..` is rejected on the raw spelling, before any
+        // lexical normalization. Under a Windows verbatim (`\\?\`)
+        // prefix the OS does not resolve `..`, so a spelling the OS
+        // cannot resolve must never be rewritten lexically into an
+        // unrelated directory; rejecting every `..` spelling closes
+        // that bypass outright.
+        let base = std::env::temp_dir().join(format!("herd-workdir-dotdot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let target = base.join("proj");
+        fs::create_dir_all(&target).unwrap();
+        let spelled = target.join("..").join("proj");
+        assert!(spelled.is_dir(), "test setup: OS must resolve the spelling");
+        let error = resolve_service_workdir(&spelled.to_string_lossy()).unwrap_err();
+        assert!(error.contains("is not a directory"), "{error}");
+        assert!(error.contains(".. must resolve through the OS"), "{error}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn rpc_request(method: &str, params: Value) -> Request {
+        Request { jsonrpc: "2.0".into(), id: json!(1), method: method.into(), params, token: None }
+    }
+
+    /// A partial `remove_leaf` in `domains.unsecure` must not
+    /// destroy the staged key: when deleting the crt fails after
+    /// the key is already gone, the handler restores the key from
+    /// the stash instead of discarding it. (CodeRabbit PR #13
+    /// ronde 2, R2A-5.) The crt delete is forced to fail by
+    /// replacing the crt file with a directory, so `remove_file`
+    /// errors on it after the key was removed.
+    #[tokio::test]
+    async fn unsecure_restores_key_when_crt_delete_fails() {
+        if find_program("openssl", &path_dirs()).is_none() {
+            eprintln!("skipping: openssl is not installed");
+            return;
+        }
+        let base =
+            std::env::temp_dir().join(format!("herd-unsecure-restore-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let config_dir = base.join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let web = base.join("web");
+        fs::create_dir_all(&web).unwrap();
+        fs::write(web.join("package.json"), "{}").unwrap();
+        let state = DaemonState::load(&config_dir).unwrap();
+        let response = dispatch(
+            rpc_request("projects.link", json!({"path": web, "domain": "myapp"})),
+            Arc::clone(&state),
+        )
+        .await;
+        assert!(response.error.is_none(), "{response:?}");
+        let response = dispatch(
+            rpc_request("domains.secure", json!({"domain": "myapp.test"})),
+            Arc::clone(&state),
+        )
+        .await;
+        assert!(response.error.is_none(), "{response:?}");
+        let certs = certs_dir(&config_dir);
+        let key_path = certs.join("myapp.test.key");
+        let crt_path = certs.join("myapp.test.crt");
+        let key_before = fs::read(&key_path).unwrap();
+        fs::remove_file(&crt_path).unwrap();
+        fs::create_dir(&crt_path).unwrap();
+        let response = dispatch(
+            rpc_request("domains.unsecure", json!({"domain": "myapp.test"})),
+            Arc::clone(&state),
+        )
+        .await;
+        let error = response.error.expect("unsecure must fail when the crt cannot be deleted");
+        assert!(error.message.contains("cannot delete certificate files"), "{}", error.message);
+        // The key is back from the stash: the record still points
+        // at the pair, so discarding the only backup would have
+        // left the domain without TLS.
+        assert_eq!(fs::read(&key_path).unwrap(), key_before);
+        // A successful restore consumes the staged copies.
+        assert!(
+            !certs.read_dir().unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".keep-")),
+            "staged copies must be discarded after a successful restore"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }

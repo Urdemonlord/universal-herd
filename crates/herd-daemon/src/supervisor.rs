@@ -97,11 +97,32 @@ impl Supervisor {
     /// Move freshly exited children out of `running` into `exited`.
     /// Call before reading any status so a crashed service shows up as
     /// `failed` instead of `running` forever.
+    ///
+    /// "Exited" means the leader is gone *and* the process group is
+    /// empty: a leader that dies on its own (its foreground work is
+    /// done) while a backgrounded grandchild keeps the group alive
+    /// must stay in `running`, or `running_names()` / `stop_all()`
+    /// can no longer reach the group and the grandchild is orphaned
+    /// at shutdown. On non-Unix there is no group to wait for, so a
+    /// dead leader is done at once.
     pub fn reap(&mut self) {
         let mut done = Vec::new();
         for (name, entry) in self.running.iter_mut() {
             match entry.child.try_wait() {
-                Ok(Some(status)) => done.push((name.clone(), status.code())),
+                Ok(Some(status)) => {
+                    #[cfg(unix)]
+                    {
+                        if group_gone(entry.pid) {
+                            done.push((name.clone(), status.code()));
+                        }
+                        // Otherwise the group is still alive: keep
+                        // the entry so `stop()` can still signal it.
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        done.push((name.clone(), status.code()));
+                    }
+                }
                 Ok(None) => {}
                 Err(_) => done.push((name.clone(), None)),
             }
@@ -564,6 +585,48 @@ mod tests {
         // Killed by SIGKILL, so there is no exit code by design.
         assert!(code.is_none());
         assert!(wait_process_gone(grandchild).await, "grandchild {grandchild} survived stop");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `reap()` must not drop a service whose leader exited while
+    /// its process group is still alive: `stop_all()` (the
+    /// `system.shutdown` path) lists running services through
+    /// `running_names()`, so a reaped entry leaves the grandchild
+    /// orphaned. (CodeRabbit PR #13 ronde 2, R2A-9.)
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn stop_all_kills_group_after_leader_exits() {
+        let dir = tmp_logs("group-after-leader-stopall");
+        let mut sup = Supervisor::new(dir.clone()).unwrap();
+        // The leader exits on its own after 1s (`sleep 1` in the
+        // foreground); the background `sleep 300` keeps the group
+        // alive. Nothing here signals the group: the leader dies
+        // by itself, which is exactly the case `reap()` mishandled.
+        let pid_file = dir.join("grandchild.pid");
+        let script = format!("sleep 300 & echo $! > {}; sleep 1", pid_file.display());
+        let service = def("orphan", "sh", vec!["-c", &script], None);
+        let pid = sup.start(&service).await.unwrap();
+        assert!(pid > 0);
+        let mut grandchild = None;
+        for _ in 0..20 {
+            if let Ok(text) = fs::read_to_string(&pid_file) {
+                grandchild = text.trim().parse::<i32>().ok();
+                if grandchild.is_some() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let grandchild = grandchild.expect("grandchild pid file never appeared");
+        // Wait for the leader to exit on its own.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        // The group is still alive, so the service must still be
+        // listed as running: `stop_all()` has to reach it.
+        assert_eq!(sup.running_names(), vec!["orphan".to_string()]);
+        assert_eq!(sup.status("orphan"), "running");
+        sup.stop_all().await;
+        assert_eq!(sup.status("orphan"), "stopped");
+        assert!(wait_process_gone(grandchild).await, "grandchild {grandchild} survived stop_all");
         fs::remove_dir_all(dir).unwrap();
     }
 

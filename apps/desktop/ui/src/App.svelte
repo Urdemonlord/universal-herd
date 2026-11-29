@@ -308,6 +308,9 @@
   }
 
   async function doScan() {
+    // Same guard as doToggleService/doSecure: disabling a focused
+    // button moves focus to <body> and it never comes back.
+    if (busy) return;
     busy = 'scan';
     error = '';
     notice = '';
@@ -342,6 +345,8 @@
   }
 
   async function doPark() {
+    // Same guard as doScan: one action at a time.
+    if (busy) return;
     busy = 'park';
     error = '';
     notice = '';
@@ -358,6 +363,8 @@
   }
 
   async function doLink() {
+    // Same guard as doScan: one action at a time.
+    if (busy) return;
     busy = 'link';
     error = '';
     notice = '';
@@ -509,7 +516,11 @@
             <div><strong>Some lists failed to load.</strong><span>{Object.entries(listErrors).map(([k, v]) => `${k}: ${v}`).join(' · ')}</span></div>
           </div>
           <div class="banner-actions">
-            <button class="btn-secondary" onclick={refreshLists} disabled={loading}>Retry lists</button>
+            <!-- Retry goes through refresh(), which manages the
+                 loading lifecycle; refreshLists() is the silent
+                 post-action refresh and never sets loading, so a
+                 retry through it would stay clickable mid-flight. -->
+            <button class="btn-secondary" onclick={refresh} disabled={loading}>Retry lists</button>
           </div>
         </div>
       {/if}

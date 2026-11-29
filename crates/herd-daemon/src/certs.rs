@@ -132,10 +132,99 @@ fn icacls_restrict_args(path: &Path, user: &str) -> Vec<String> {
     ]
 }
 
+/// Arguments for `icacls <path> /inheritance:r`: drop inherited
+/// ACEs without touching explicit ones (they are removed
+/// separately, per principal, so the removal is auditable).
+#[cfg(any(windows, test))]
+fn icacls_inheritance_args(path: &Path) -> Vec<String> {
+    vec![path.to_string_lossy().to_string(), "/inheritance:r".to_string()]
+}
+
+/// Arguments for `icacls <path> /remove <principal>`: drop every
+/// ACE (grant and deny) of one principal.
+#[cfg(any(windows, test))]
+fn icacls_remove_args(path: &Path, principal: &str) -> Vec<String> {
+    vec![path.to_string_lossy().to_string(), "/remove".to_string(), principal.to_string()]
+}
+
+/// Arguments for `icacls <path>`: print the file's ACL, for the
+/// read-back verification step. Windows-only: its only callers are
+/// in `restrict_key_windows`, so compiling it for tests on other
+/// platforms would leave it unused.
+#[cfg(windows)]
+fn icacls_list_args(path: &Path) -> Vec<String> {
+    vec![path.to_string_lossy().to_string()]
+}
+
+/// Principals listed in `icacls <path>` output, one per ACE line.
+/// The first ACE may share its line with the printed path, and the
+/// summary line (`Successfully processed ...`) is not an ACE.
+/// Pure so it can be unit-tested on any platform.
+#[cfg(any(windows, test))]
+fn icacls_principals(output: &str, path: &Path) -> Vec<String> {
+    let path_str = path.to_string_lossy();
+    let mut principals = Vec::new();
+    for line in output.lines() {
+        let mut line = line.trim();
+        if line.is_empty() || line.starts_with("Successfully processed") {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(path_str.as_ref()) {
+            line = rest.trim();
+            if line.is_empty() {
+                continue;
+            }
+        }
+        if let Some((principal, _)) = line.split_once(":(")
+            && let principal = principal.trim()
+            && !principal.is_empty()
+        {
+            principals.push(principal.to_string());
+        }
+    }
+    principals
+}
+
+/// True when `principal` (as printed by icacls, usually
+/// `DOMAIN\user`) is the owning `user` (from `USERNAME` or
+/// `whoami`, bare or domain-qualified). The bare name after the
+/// last backslash is compared case-insensitively, so both
+/// spellings of the same account match.
+#[cfg(any(windows, test))]
+fn principal_is_owner(principal: &str, user: &str) -> bool {
+    fn bare(name: &str) -> &str {
+        name.rsplit('\\').next().unwrap_or(name)
+    }
+    bare(principal).eq_ignore_ascii_case(bare(user)) || principal.eq_ignore_ascii_case(user)
+}
+
+/// Explicit ACE holders other than the owner. A `Mandatory Label`
+/// entry is not an account grant (it is the integrity label), so
+/// it is not treated as another account.
+#[cfg(any(windows, test))]
+fn other_principals<'a>(principals: &'a [String], user: &str) -> Vec<&'a str> {
+    principals
+        .iter()
+        .map(String::as_str)
+        .filter(|principal| {
+            !principal_is_owner(principal, user)
+                && !principal.to_ascii_lowercase().starts_with("mandatory label\\")
+        })
+        .collect()
+}
+
 /// Lock a key file down to the owning user on Windows, via icacls
 /// (which ships with Windows, like openssl is expected to be
 /// installed). Fails closed: a key that cannot be restricted is
 /// reported instead of left readable by other local users.
+///
+/// R2A-21: `/inheritance:r` alone only drops inherited ACEs;
+/// an explicit grant to another account survives it, so the old
+/// grant-only call left the key readable by that account while
+/// claiming owner-only. The ACL is therefore rebuilt here:
+/// inheritance off, every other explicit principal removed, the
+/// owner granted, then the ACL is read back and the call fails
+/// if any other account is still listed.
 #[cfg(windows)]
 fn restrict_key_windows(path: &Path) -> io::Result<()> {
     let user = match std::env::var("USERNAME") {
@@ -153,13 +242,34 @@ fn restrict_key_windows(path: &Path) -> io::Result<()> {
             }
         }
     };
-    let args = icacls_restrict_args(path, &user);
-    let output = Command::new("icacls").args(&args).output()?;
+    run_icacls(&icacls_inheritance_args(path), path)?;
+    let listed = run_icacls(&icacls_list_args(path), path)?;
+    for principal in other_principals(&icacls_principals(&listed, path), &user) {
+        run_icacls(&icacls_remove_args(path, principal), path)?;
+    }
+    run_icacls(&icacls_restrict_args(path, &user), path)?;
+    let verified = run_icacls(&icacls_list_args(path), path)?;
+    let others = other_principals(&icacls_principals(&verified, path), &user);
+    if !others.is_empty() {
+        return Err(io::Error::other(format!(
+            "icacls could not restrict {} to the owner only; other accounts remain: {}",
+            path.display(),
+            others.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// Run one icacls invocation, returning stdout on success or an
+/// error carrying the tail of stderr on failure.
+#[cfg(windows)]
+fn run_icacls(args: &[String], path: &Path) -> io::Result<String> {
+    let output = Command::new("icacls").args(args).output()?;
     if output.status.success() {
-        return Ok(());
+        return Ok(String::from_utf8_lossy(&output.stdout).to_string());
     }
     Err(io::Error::other(format!(
-        "icacls failed to restrict {}: {}",
+        "icacls failed for {}: {}",
         path.display(),
         String::from_utf8_lossy(&output.stderr).trim()
     )))
@@ -171,6 +281,11 @@ pub fn ensure_ca(certs: &Path, openssl: &Path) -> Result<(), String> {
     let key = ca_key_path(certs);
     let crt = ca_crt_path(certs);
     if key.is_file() && crt.is_file() {
+        // R2A-2: an existing CA key must be restricted too. Without
+        // this, an upgrade carrying a legacy-permission ca.key (or
+        // a retry after a failed post-generate restrict) leaves a
+        // readable CA key in place while reporting success.
+        restrict_key_file(&key).map_err(|e| format!("cannot restrict {}: {e}", key.display()))?;
         return Ok(());
     }
     fs::create_dir_all(certs).map_err(|e| format!("cannot create {}: {e}", certs.display()))?;
@@ -278,7 +393,8 @@ pub fn create_leaf(certs: &Path, domain: &str, openssl: &Path) -> Result<u64, St
                 "v3_req",
             ],
         )?;
-        chmod_0600(&key_tmp).map_err(|e| format!("cannot restrict {}: {e}", key_tmp.display()))?;
+        restrict_key_file(&key_tmp)
+            .map_err(|e| format!("cannot restrict {}: {e}", key_tmp.display()))?;
         install_pair(&key, &crt, &key_tmp, &crt_tmp, &key_bak, &crt_bak)?;
         Ok::<(), String>(())
     })();
@@ -434,17 +550,43 @@ pub fn stash_leaf(certs: &Path, domain: &str) -> io::Result<StashedLeaf> {
     let key = leaf_key_path(certs, domain);
     if key.is_file() {
         let staged = certs.join(format!("{domain}.key.keep-{suffix}"));
-        fs::copy(&key, &staged)?;
-        restrict_key_file(&staged)?;
+        if let Err(error) = stage_file(&key, &staged, true) {
+            // R2A-19: a failed staging must not leave a partial
+            // staged copy behind; the stash only exists when the
+            // whole staging succeeded.
+            stash.discard();
+            return Err(error);
+        }
         stash.key_stash = Some(staged);
     }
     let crt = leaf_crt_path(certs, domain);
     if crt.is_file() {
         let staged = certs.join(format!("{domain}.crt.keep-{suffix}"));
-        fs::copy(&crt, &staged)?;
+        if let Err(error) = stage_file(&crt, &staged, false) {
+            stash.discard();
+            return Err(error);
+        }
         stash.crt_stash = Some(staged);
     }
     Ok(stash)
+}
+
+/// Copy one file to its staging path (restricting staged keys at
+/// once, so the copy is never more permissive than the live key).
+/// A partial staged copy is removed when any step fails, so a
+/// failed staging leaves nothing behind.
+fn stage_file(src: &Path, staged: &Path, restrict: bool) -> io::Result<()> {
+    let result = (|| {
+        fs::copy(src, staged)?;
+        if restrict {
+            restrict_key_file(staged)?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(staged);
+    }
+    result
 }
 
 /// Delete a domain's leaf key and certificate. Missing files are fine.
@@ -468,12 +610,54 @@ mod tests {
         find_program("openssl", &path_dirs())
     }
 
-    fn tmp_certs(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("herd-certs-test-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn tmp_certs(tag: &str) -> TempCertsDir {
+        TempCertsDir::new(tag)
+    }
+
+    /// Temp dir for cert tests that removes itself on drop,
+    /// including on panic, so a failing test never leaves
+    /// private keys behind (R2A-20). The dir name is unique
+    /// per process and creation time, so parallel tests never
+    /// share one.
+    struct TempCertsDir {
+        path: PathBuf,
+    }
+
+    impl TempCertsDir {
+        fn new(tag: &str) -> Self {
+            for _ in 0..10 {
+                let dir = std::env::temp_dir().join(format!(
+                    "herd-certs-test-{tag}-{}-{}",
+                    std::process::id(),
+                    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+                ));
+                match fs::create_dir(&dir) {
+                    Ok(()) => return Self { path: dir },
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("cannot create temp certs dir {}: {error}", dir.display()),
+                }
+            }
+            panic!("cannot create a unique temp certs dir for {tag}");
+        }
+    }
+
+    impl Drop for TempCertsDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    impl std::ops::Deref for TempCertsDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl AsRef<Path> for TempCertsDir {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
     }
 
     /// Extract the CN value from `openssl x509 -subject` / `-issuer`
@@ -493,8 +677,7 @@ mod tests {
         let Some(openssl) = openssl_or_skip() else {
             // No openssl on this machine: the error path is the test.
             let dir = tmp_certs("missing");
-            assert!(find_program("openssl", std::slice::from_ref(&dir)).is_none());
-            fs::remove_dir_all(dir).unwrap();
+            assert!(find_program("openssl", std::slice::from_ref(&dir.path)).is_none());
             return;
         };
         let dir = tmp_certs("roundtrip");
@@ -559,7 +742,6 @@ mod tests {
         }
         remove_leaf(&dir, "myapp.test").unwrap();
         assert!(!leaf_exists(&dir, "myapp.test"));
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -637,7 +819,6 @@ mod tests {
         .unwrap();
         assert!(verify.contains("OK"), "{verify}");
         no_temp_files_left(&dir);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -663,7 +844,6 @@ mod tests {
         let expected_cn = format!("{}...", "a".repeat(60));
         assert_eq!(cn_of_dn(&subject).as_deref(), Some(expected_cn.as_str()), "{subject}");
         no_temp_files_left(&dir);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -684,7 +864,6 @@ mod tests {
         assert_eq!(fs::read_to_string(&crt).unwrap(), "old-crt");
         assert!(!crt_bak.exists(), "restored backup must be gone");
         assert!(key_bak.is_file(), "failed backup must be kept for manual recovery");
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -701,7 +880,6 @@ mod tests {
         assert_eq!(fs::read_to_string(&crt).unwrap(), "old-crt");
         assert!(!key_bak.exists());
         assert!(!crt_bak.exists());
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -725,7 +903,108 @@ mod tests {
         create_leaf(&dir, "myapp.test", &openssl).unwrap();
         assert!(leaf_exists(&dir, "myapp.test"));
         no_temp_files_left(&dir);
-        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn stage_file_removes_the_partial_copy_when_copying_fails() {
+        // R2A-19: a symlink to /proc/self/mem reads as a regular
+        // file, but its reads fail (EIO without ptrace), so
+        // `fs::copy` creates the staged file and then fails
+        // partway. Without cleanup the empty staged file stays.
+        use std::os::unix::fs::symlink;
+        let dir = tmp_certs("stage-fail");
+        let src = dir.join("unreadable");
+        symlink("/proc/self/mem", &src).unwrap();
+        let staged = dir.join("staged.key");
+        let error = stage_file(&src, &staged, true).unwrap_err();
+        assert!(!staged.exists(), "partial staged copy must be removed (error: {error})");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn stash_leaf_removes_partial_staging_when_the_crt_copy_fails() {
+        // R2A-19: the key is staged first; when the crt staging
+        // fails afterwards, the staged key must not be left
+        // behind either.
+        use std::os::unix::fs::symlink;
+        let dir = tmp_certs("stash-fail");
+        let key = leaf_key_path(&dir, "myapp.test");
+        let crt = leaf_crt_path(&dir, "myapp.test");
+        fs::write(&key, "fake-key").unwrap();
+        symlink("/proc/self/mem", &crt).unwrap();
+        let error = match stash_leaf(&dir, "myapp.test") {
+            Ok(_) => panic!("stash_leaf must fail when the crt cannot be copied"),
+            Err(error) => error,
+        };
+        for entry in fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(!name.contains(".keep-"), "staged copy left behind: {name} (error: {error})");
+        }
+        // The live files are untouched by the failed staging.
+        assert_eq!(fs::read(&key).unwrap(), b"fake-key");
+    }
+
+    #[test]
+    fn stash_leaf_stages_and_discards_the_pair() {
+        let dir = tmp_certs("stash");
+        let key = leaf_key_path(&dir, "myapp.test");
+        let crt = leaf_crt_path(&dir, "myapp.test");
+        fs::write(&key, "fake-key").unwrap();
+        fs::write(&crt, "fake-crt").unwrap();
+        let stash = stash_leaf(&dir, "myapp.test").unwrap();
+        assert_eq!(stash.staged_paths().len(), 2);
+        for path in stash.staged_paths() {
+            assert!(path.is_file(), "staged copy missing: {}", path.display());
+        }
+        stash.discard();
+        assert!(stash.staged_paths().iter().all(|path| !path.exists()));
+        // Staging and discarding never touch the live pair.
+        assert!(key.is_file() && crt.is_file());
+    }
+
+    #[test]
+    fn icacls_principals_parses_acl_output() {
+        // R2A-21: the first ACE shares its line with the path,
+        // the summary line is not an ACE.
+        let path = Path::new("C:\\herd\\certs\\ca.key");
+        let output = "C:\\herd\\certs\\ca.key NT AUTHORITY\\SYSTEM:(F)\n                   CORP\\arya:(F)\n                   BUILTIN\\Users:(RX)\nSuccessfully processed 1 files; Failed processing 0 files\n";
+        assert_eq!(
+            icacls_principals(output, path),
+            vec!["NT AUTHORITY\\SYSTEM", "CORP\\arya", "BUILTIN\\Users"]
+        );
+        assert!(
+            icacls_principals("Successfully processed 1 files; Failed processing 0 files\n", path)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn principal_matching_tolerates_domain_spelling() {
+        assert!(principal_is_owner("CORP\\arya", "arya"));
+        assert!(principal_is_owner("arya", "CORP\\arya"));
+        assert!(principal_is_owner("CORP\\Arya", "corp\\arya"));
+        assert!(!principal_is_owner("CORP\\budi", "arya"));
+        assert!(!principal_is_owner("BUILTIN\\Users", "arya"));
+    }
+
+    #[test]
+    fn other_principals_keeps_only_non_owner_accounts() {
+        let principals = vec![
+            "CORP\\arya".to_string(),
+            "NT AUTHORITY\\SYSTEM".to_string(),
+            "Everyone".to_string(),
+            "Mandatory Label\\High Mandatory Level".to_string(),
+        ];
+        assert_eq!(other_principals(&principals, "arya"), vec!["NT AUTHORITY\\SYSTEM", "Everyone"]);
+    }
+
+    #[test]
+    fn icacls_remove_args_drop_one_principal() {
+        let args = icacls_remove_args(Path::new("C:\\herd\\certs\\ca.key"), "BUILTIN\\Users");
+        assert_eq!(args, vec!["C:\\herd\\certs\\ca.key", "/remove", "BUILTIN\\Users"]);
+        let args = icacls_inheritance_args(Path::new("C:\\herd\\certs\\ca.key"));
+        assert_eq!(args, vec!["C:\\herd\\certs\\ca.key", "/inheritance:r"]);
     }
 
     #[test]
@@ -750,7 +1029,26 @@ mod tests {
         restrict_key_file(&key).unwrap();
         let mode = fs::metadata(&key).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
-        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn ensure_ca_restricts_an_existing_ca_key() {
+        // R2A-2: the early-return path must restrict a pre-existing
+        // CA key, not only a freshly generated one.
+        use std::os::unix::fs::PermissionsExt;
+        let Some(openssl) = openssl_or_skip() else { return };
+        let dir = tmp_certs("ensure-restrict");
+        ensure_ca(&dir, &openssl).unwrap();
+        let key = ca_key_path(&dir);
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o644);
+        // Second call is a no-op for the cert itself, but must
+        // still lock the key down.
+        let before = fs::read(ca_crt_path(&dir)).unwrap();
+        ensure_ca(&dir, &openssl).unwrap();
+        assert_eq!(fs::read(ca_crt_path(&dir)).unwrap(), before);
+        assert_eq!(fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[test]

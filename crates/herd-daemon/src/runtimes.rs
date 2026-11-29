@@ -188,17 +188,34 @@ fn run_version(spec: &RuntimeSpec, binary: &Path) -> Option<String> {
     extract_version(&text)
 }
 
+/// Maximum version-probe output retained per pipe. A version
+/// command prints one line; anything past this is a flooding
+/// helper, not a version. The drain keeps reading past the cap
+/// (and discarding) so the writer never blocks on a full pipe,
+/// but the daemon only ever holds the first 64 KiB per pipe.
+pub const DRAIN_CAP_BYTES: usize = 64 * 1024;
+
 /// Drain one pipe on a worker thread, sending each chunk as it
 /// arrives, so the parent can use output even when a helper that
 /// inherited the pipe is still alive past the child's exit (no EOF
 /// then, and a plain `read_to_end` would block forever).
 fn drain_pipe<R: io::Read + Send + 'static>(mut pipe: R, tx: mpsc::Sender<Vec<u8>>) {
     let mut buf = [0u8; 8192];
+    let mut kept: usize = 0;
     loop {
         match pipe.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if tx.send(buf[..n].to_vec()).is_err() {
+                // Past the cap, keep draining but send nothing:
+                // the pipe must stay drained so the writer is
+                // never blocked, while retained memory stays
+                // bounded at DRAIN_CAP_BYTES.
+                if kept >= DRAIN_CAP_BYTES {
+                    continue;
+                }
+                let take = (DRAIN_CAP_BYTES - kept).min(n);
+                kept += take;
+                if tx.send(buf[..take].to_vec()).is_err() {
                     break;
                 }
             }
@@ -215,6 +232,13 @@ fn collect_drain(rx: mpsc::Receiver<Vec<u8>>, grace: Duration) -> Vec<u8> {
     let mut out = Vec::new();
     let deadline = std::time::Instant::now() + grace;
     loop {
+        // Check the deadline before waiting: `recv_timeout(0)`
+        // still returns a queued chunk, so without this the loop
+        // never reaches `Timeout` while a writer keeps the queue
+        // non-empty and the deadline is silently ignored.
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         match rx.recv_timeout(remaining) {
             Ok(chunk) => out.extend_from_slice(&chunk),
@@ -553,6 +577,107 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
+    fn collect_drain_honours_deadline_with_a_full_queue() {
+        // R2A-26: with grace 0 and a chunk already queued, the old
+        // code called recv_timeout(0), got the chunk, and kept
+        // going; a deadline-respecting collect returns nothing.
+        let (tx, rx) = mpsc::channel();
+        tx.send(vec![b'x'; 8]).unwrap();
+        let out = collect_drain(rx, Duration::from_millis(0));
+        assert!(out.is_empty(), "collect_drain ignored a zero deadline: kept {} bytes", out.len());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn collect_drain_stops_at_deadline_while_writer_floods() {
+        // R2A-26, timing form: a writer that keeps the queue
+        // non-empty must not extend the grace period.
+        let (tx, rx) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let end = std::time::Instant::now() + Duration::from_secs(3);
+            while std::time::Instant::now() < end {
+                for _ in 0..100 {
+                    if tx.send(vec![b'x'; 1024]).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        let start = std::time::Instant::now();
+        let out = collect_drain(rx, Duration::from_millis(200));
+        let elapsed = start.elapsed();
+        // Dropping `out`'s receiver is what stops the writer: its
+        // next send fails and the thread exits.
+        drop(out);
+        writer.join().unwrap();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "collect_drain ran {elapsed:?} past its 200ms deadline while flooded"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn version_probe_caps_retained_flood_output() {
+        // R2A-7: a helper that floods stdout must not grow the
+        // retained output without bound; only the first
+        // DRAIN_CAP_BYTES are kept, the rest is still drained so
+        // the writer never blocks on a full pipe.
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("herd-runtime-test-flood-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("flooder");
+        fs::write(&script, "#!/bin/sh\necho v1.2.3\nyes x | head -c 2000000\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let output = run_version_child(&script, &["--version".to_string()]).unwrap();
+        assert!(
+            output.stdout.len() <= DRAIN_CAP_BYTES,
+            "flooding probe retained {} bytes, cap is {DRAIN_CAP_BYTES}",
+            output.stdout.len()
+        );
+        assert_eq!(
+            run_version(
+                &RuntimeSpec {
+                    name: "flood",
+                    display: "Flood",
+                    binary: "flooder",
+                    version_args: &["--version"],
+                },
+                &script,
+            )
+            .as_deref(),
+            Some("1.2.3")
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// True when `pid` is gone from /proc, or is present only as a
+    /// zombie: a child adopted by PID 1 in a container may never be
+    /// reaped, so its /proc entry lingers in state `Z` after the
+    /// probe already killed it. A zombie is dead for every purpose
+    /// the probe tests care about; running/sleeping states are not
+    /// accepted. The state is read from /proc/{pid}/stat after the
+    /// last `)` (the comm in parens may itself contain spaces or
+    /// parens), so it is the real state field, not a substring.
+    #[cfg(target_os = "linux")]
+    fn proc_gone_or_zombie(pid: u32) -> bool {
+        let stat = format!("/proc/{pid}/stat");
+        match fs::read_to_string(&stat) {
+            Ok(text) => {
+                let Some(close) = text.rfind(')') else { return false };
+                text[close + 1..].split_whitespace().next() == Some("Z")
+            }
+            // Unreadable stat: gone if the /proc entry itself is
+            // gone too (raced exit); otherwise the state is
+            // unknown, so do not claim it is dead.
+            Err(_) => !Path::new(&format!("/proc/{pid}")).exists(),
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn hanging_version_probe_is_killed_and_reaped() {
         use std::os::unix::fs::PermissionsExt;
         let dir =
@@ -580,7 +705,7 @@ mod tests {
         // The child must be gone, not just detached: no /proc entry
         // left, which also rules out an unreaped zombie.
         let pid: u32 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
-        assert!(!Path::new(&format!("/proc/{pid}")).exists(), "hanging child {pid} still alive");
+        assert!(proc_gone_or_zombie(pid), "hanging child {pid} still alive");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -621,7 +746,7 @@ mod tests {
         let pid: u32 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
         let mut gone = false;
         for _ in 0..50 {
-            if !Path::new(&format!("/proc/{pid}")).exists() {
+            if proc_gone_or_zombie(pid) {
                 gone = true;
                 break;
             }

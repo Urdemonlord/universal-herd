@@ -574,14 +574,21 @@ pub fn install_resolver() -> Result<(ResolverMethod, String), String> {
         // `.test` to another DNS server, and clobbering it would
         // break that setup silently.
         let path = dir.join("test");
-        if let Ok(existing) = std::fs::read_to_string(&path)
-            && !resolver_file_is_herd(&existing)
-        {
-            return Err(
-                "/etc/resolver/test already exists and does not belong to Herd; refusing to \
-                overwrite it. Back it up or remove it yourself, then retry `herd dns install`"
-                    .into(),
-            );
+        match classify_resolver_file_read(std::fs::read_to_string(&path)) {
+            Ok(ResolverFileRead::Foreign) => {
+                return Err(
+                    "/etc/resolver/test already exists and does not belong to Herd; refusing to \
+                    overwrite it. Back it up or remove it yourself, then retry `herd dns install`"
+                        .into(),
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                return Err(format!(
+                    "cannot read /etc/resolver/test: {error}. Registration needs privilege: run as root, \
+                    or inspect the file yourself with `sudo cat /etc/resolver/test`"
+                ));
+            }
         }
         if let Err(error) = std::fs::write(&path, "nameserver 127.0.0.1\n") {
             return Err(format!(
@@ -699,14 +706,24 @@ pub fn uninstall_resolver() -> Result<(ResolverMethod, String), String> {
         let path = std::path::Path::new("/etc/resolver/test");
         // Only ever delete a file Herd owns: a foreign resolver
         // file must survive uninstall, and say so, instead of
-        // being removed without a trace.
-        if let Ok(existing) = std::fs::read_to_string(path)
-            && !resolver_file_is_herd(&existing)
-        {
-            return Ok((
-                ResolverMethod::EtcResolver,
-                "/etc/resolver/test belongs to another resolver; left in place".into(),
-            ));
+        // being removed without a trace. A read error other than
+        // "missing" is reported before any mutation: it says
+        // nothing about the file, so deleting on that basis could
+        // remove someone else's resolver file.
+        match classify_resolver_file_read(std::fs::read_to_string(path)) {
+            Ok(ResolverFileRead::Foreign) => {
+                return Ok((
+                    ResolverMethod::EtcResolver,
+                    "/etc/resolver/test belongs to another resolver; left in place".into(),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) => {
+                return Err(format!(
+                    "cannot read /etc/resolver/test: {error}. Uninstall needs privilege: run as root, \
+                    or inspect the file yourself with `sudo cat /etc/resolver/test`"
+                ));
+            }
         }
         match macos_uninstall_outcome(std::fs::remove_file(path)) {
             Ok(removed) => {
@@ -779,6 +796,32 @@ fn resolvectl_lists(output: &str, expected: &str) -> bool {
         .split_once(':')
         .map(|(_, values)| values.split_whitespace().any(|value| value == expected))
         .unwrap_or(false)
+}
+
+/// What a read of `/etc/resolver/test` found. Only a missing file
+/// means "absent": any other read error (non-UTF-8, permission)
+/// says nothing about the file, so it must be reported before any
+/// mutation instead of being treated as absent (which would let
+/// install overwrite, or uninstall delete, a file that belongs to
+/// someone else). Pure over the io result so it is unit-testable
+/// without touching the system file.
+#[cfg(any(test, target_os = "macos"))]
+enum ResolverFileRead {
+    Absent,
+    Herd,
+    Foreign,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn classify_resolver_file_read(
+    result: std::io::Result<String>,
+) -> std::io::Result<ResolverFileRead> {
+    match result {
+        Ok(text) if resolver_file_is_herd(&text) => Ok(ResolverFileRead::Herd),
+        Ok(_) => Ok(ResolverFileRead::Foreign),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(ResolverFileRead::Absent),
+        Err(error) => Err(error),
+    }
 }
 
 /// True when an `/etc/resolver/test` file holds only Herd's own
@@ -1130,6 +1173,41 @@ mod tests {
         assert!(!resolver_file_is_herd("nameserver 127.0.0.1\nport 53\n"));
         assert!(!resolver_file_is_herd(""));
         assert!(!resolver_file_is_herd("# only a comment\n"));
+    }
+
+    #[test]
+    fn resolver_file_read_only_not_found_means_absent() {
+        use std::io::{Error, ErrorKind};
+        assert!(matches!(
+            classify_resolver_file_read(Ok("nameserver 127.0.0.1\n".into())),
+            Ok(ResolverFileRead::Herd)
+        ));
+        assert!(matches!(
+            classify_resolver_file_read(Ok("nameserver 8.8.8.8\n".into())),
+            Ok(ResolverFileRead::Foreign)
+        ));
+        assert!(matches!(
+            classify_resolver_file_read(Err(Error::from(ErrorKind::NotFound))),
+            Ok(ResolverFileRead::Absent)
+        ));
+        // Any other read error is not evidence of absence: a
+        // non-UTF-8 file (InvalidData, what `read_to_string`
+        // reports) or an unreadable one (PermissionDenied) must be
+        // surfaced, never treated as "no file there".
+        assert!(
+            classify_resolver_file_read(Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "permission denied"
+            )))
+            .is_err()
+        );
+        assert!(
+            classify_resolver_file_read(Err(Error::new(
+                ErrorKind::InvalidData,
+                "stream did not contain valid UTF-8"
+            )))
+            .is_err()
+        );
     }
 
     #[test]

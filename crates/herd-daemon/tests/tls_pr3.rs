@@ -80,6 +80,76 @@ async fn free_port() -> u16 {
     port
 }
 
+/// A temp dir that is removed on drop, including when a test
+/// panics: the PID-based dirs this replaces were only removed on
+/// the happy path, so a mid-test panic left CA and leaf private
+/// keys behind in the temp dir. The name is exclusive (pid +
+/// timestamp + a counter), so a stale dir from an earlier run can
+/// never be mistaken for this run's dir.
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+static TEMP_DIR_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        for _ in 0..100 {
+            let n = TEMP_DIR_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path =
+                std::env::temp_dir().join(format!("{prefix}-{}-{nanos}-{n}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self { path },
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("cannot create temp dir {}: {error}", path.display()),
+            }
+        }
+        panic!("cannot create an exclusive temp dir for {prefix}");
+    }
+
+    fn path(&self) -> &PathBuf {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// A loopback port held bound until both ports of a pair are
+/// chosen. `free_port` binds port 0 and releases immediately, so
+/// the allocator can hand the same port back twice and the second
+/// bind in `proxy.start` fails; holding both reservations until
+/// both ports are known keeps them distinct. Release both just
+/// before `proxy.start`.
+struct ReservedPort {
+    listener: Option<TcpListener>,
+    port: u16,
+}
+
+impl ReservedPort {
+    async fn reserve() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        Self { listener: Some(listener), port }
+    }
+
+    fn port(&self) -> u16 {
+        self.port
+    }
+
+    fn release(mut self) -> u16 {
+        drop(self.listener.take());
+        self.port
+    }
+}
+
 /// Wait until something accepts TCP on `port` (an upstream that is
 /// still starting up), up to ~2s.
 async fn wait_for_tcp(port: u16) {
@@ -124,16 +194,32 @@ fn tls_client_config(ca_crt: &PathBuf) -> Arc<ClientConfig> {
 }
 
 /// One TLS handshake to the proxy with the given SNI name.
+/// Returns the typed `rustls::Error` on failure, so the caller
+/// can tell a server alert (no leaf for the name) apart from a
+/// client-side certificate validation failure: both used to
+/// collapse into the same error string.
 async fn tls_handshake(
     config: &Arc<ClientConfig>,
     port: u16,
     sni: &str,
-) -> Result<TlsStream<TcpStream>, String> {
+) -> Result<TlsStream<TcpStream>, rustls::Error> {
     let connector = TlsConnector::from(Arc::clone(config));
-    let stream =
-        TcpStream::connect(("127.0.0.1", port)).await.map_err(|error| error.to_string())?;
-    let name = ServerName::try_from(sni.to_string()).map_err(|error| error.to_string())?;
-    connector.connect(name, stream).await.map_err(|error| error.to_string())
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .map_err(|error| rustls::Error::General(format!("TCP connect failed: {error}")))?;
+    let name = ServerName::try_from(sni.to_string())
+        .map_err(|error| rustls::Error::General(format!("invalid SNI name {sni}: {error}")))?;
+    // tokio-rustls wraps the rustls failure as the inner error of
+    // an io::Error; unwrap it so the caller can match on the typed
+    // error. A genuine transport failure has no rustls error
+    // inside and stays General.
+    connector.connect(name, stream).await.map_err(|error| match error.into_inner() {
+        Some(inner) => match inner.downcast::<rustls::Error>() {
+            Ok(rustls_error) => *rustls_error,
+            Err(inner) => rustls::Error::General(format!("TLS handshake failed: {inner}")),
+        },
+        None => rustls::Error::General("TLS handshake failed".into()),
+    })
 }
 
 /// One raw HTTPS GET through the proxy. Returns (status, body).
@@ -170,8 +256,11 @@ HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 
 #[tokio::test]
 async fn tls_terminates_and_trust_reports() {
-    let base = std::env::temp_dir().join(format!("herd-tls-pr3-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
+    // The guard owns the temp dir: it is removed on drop even if
+    // an assert panics mid-test, so no CA or leaf key is left
+    // behind. Everything below uses `base` borrowed from it.
+    let dir_guard = TempDirGuard::new("herd-tls-pr3-test");
+    let base = dir_guard.path().clone();
     let config_dir = base.join("config");
     fs::create_dir_all(&config_dir).unwrap();
 
@@ -215,7 +304,6 @@ async fn tls_terminates_and_trust_reports() {
     if herd_daemon::runtimes::find_program("openssl", &herd_daemon::runtimes::path_dirs()).is_none()
     {
         eprintln!("skipping TLS flow: openssl not found");
-        let _ = fs::remove_dir_all(&base);
         return;
     }
 
@@ -250,9 +338,19 @@ async fn tls_terminates_and_trust_reports() {
     assert_eq!(started["status"], "running");
     wait_for_tcp(upstream_port).await;
 
-    // Start HTTP + TLS together.
-    let http_port = free_port().await;
-    let tls_port = free_port().await;
+    // Start HTTP + TLS together. Both reservations are held
+    // until both ports are chosen, so the allocator cannot hand
+    // the same port back twice; they are released just before
+    // the start below.
+    let http_reserved = ReservedPort::reserve().await;
+    let tls_reserved = ReservedPort::reserve().await;
+    assert_ne!(
+        http_reserved.port(),
+        tls_reserved.port(),
+        "reserved HTTP and TLS ports must differ"
+    );
+    let http_port = http_reserved.release();
+    let tls_port = tls_reserved.release();
     let started = client.ok("proxy.start", json!({"port": http_port, "tls_port": tls_port})).await;
     assert_eq!(started["running"], true);
     assert_eq!(started["port"], http_port);
@@ -282,11 +380,42 @@ async fn tls_terminates_and_trust_reports() {
 
     // No leaf, no handshake: a linked-but-unsecured domain and an
     // unlinked domain both fail the handshake instead of being
-    // served another domain's certificate.
-    let error = tls_handshake(&tls_config, tls_port, "blog.test").await.unwrap_err();
-    assert!(!error.is_empty(), "blog.test handshake should fail");
-    let error = tls_handshake(&tls_config, tls_port, "stranger.test").await.unwrap_err();
-    assert!(!error.is_empty(), "stranger.test handshake should fail");
+    // served another domain's certificate. The failure must be a
+    // server alert: the server has no leaf for these names, so it
+    // refuses the handshake itself. A client-side certificate
+    // validation error is a different error and must not satisfy
+    // this assert.
+    for name in ["blog.test", "stranger.test"] {
+        let error = tls_handshake(&tls_config, tls_port, name).await.unwrap_err();
+        assert!(
+            matches!(error, rustls::Error::AlertReceived(_)),
+            "{name} handshake should fail with a server alert, got {error:?}"
+        );
+    }
+
+    // Discriminator: a client trusting an unrelated CA fails the
+    // same handshake with a validation error, not a server alert.
+    // This proves the assert above would catch a client-side
+    // failure instead of mistaking it for the server refusing.
+    let other_ca_key = base.join("other-ca.key");
+    let other_ca_crt = base.join("other-ca.crt");
+    let openssl = std::process::Command::new("openssl")
+        .arg("req")
+        .args(["-x509", "-newkey", "rsa:2048"])
+        .arg("-keyout")
+        .arg(&other_ca_key)
+        .arg("-out")
+        .arg(&other_ca_crt)
+        .args(["-days", "1", "-nodes", "-subj", "/CN=Other Test CA"])
+        .output()
+        .unwrap();
+    assert!(openssl.status.success(), "openssl could not create the unrelated CA");
+    let other_config = tls_client_config(&other_ca_crt);
+    let error = tls_handshake(&other_config, tls_port, "web.test").await.unwrap_err();
+    assert!(
+        matches!(error, rustls::Error::InvalidCertificate(_)),
+        "web.test with an unrelated CA should fail client validation, got {error:?}"
+    );
 
     // Plain HTTP on the TLS port gets no HTTP response: the
     // handshake fails and the connection closes.
@@ -366,7 +495,57 @@ async fn tls_terminates_and_trust_reports() {
     }
 
     client.ok("services.stop", json!({"name": "api"})).await;
-    let _ = fs::remove_dir_all(&base);
+    // The temp dir (CA + leaf keys) is removed by `dir_guard` on
+    // drop, including on a mid-test panic.
+}
+
+/// True when the host trust store already holds a Herd CA before
+/// this test runs. Installing would overwrite a developer's own CA
+/// and uninstalling would delete it, so the live test stays out:
+/// it may only install a CA it created itself. The destination is
+/// the one `install_ca_trust` / `uninstall_ca_trust` use per OS.
+fn live_trust_dest_preexists() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::path::Path::new("/usr/local/share/ca-certificates/herd-ca.crt").is_file()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("security")
+            .args(["find-certificate", "-c", "Herd Local CA", "/Library/Keychains/System.keychain"])
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // Any Herd CA in the Local Machine Root store counts: the
+        // test cannot tell whose it is, so it stays out.
+        let list = "$ErrorActionPreference = 'Stop'; $store = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root','LocalMachine'); $store.Open('ReadOnly'); $store.Certificates | Where-Object { $_.Subject -eq 'CN=Herd Local CA' } | Select-Object -ExpandProperty Thumbprint";
+        std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", list])
+            .output()
+            .is_ok_and(|output| output.status.success() && !output.stdout.is_empty())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        false
+    }
+}
+
+/// The doctor checks after a live install, as a `Result` instead
+/// of asserts: the caller runs `trust.uninstall` before
+/// propagating a failure, so a failing doctor response cannot
+/// leave the test CA in the host trust store.
+async fn check_live_trust_after_install(client: &mut Client) -> Result<(), String> {
+    let doctor = client.call("system.doctor", json!({})).await;
+    if let Some(error) = doctor.error {
+        return Err(format!("system.doctor failed after live install: {error:?}"));
+    }
+    let doctor = doctor.result.unwrap();
+    if doctor["ca"]["trusted"] != "yes" {
+        return Err(format!("doctor should report the installed CA trusted: {doctor}"));
+    }
+    Ok(())
 }
 
 /// The live trust install/uninstall shape, only called when
@@ -376,6 +555,13 @@ async fn tls_terminates_and_trust_reports() {
 /// until uninstall removes it again. Uninstall runs before the
 /// doctor assertions, so a probe failure cannot leak an install.
 async fn live_trust_install_uninstall(client: &mut Client) {
+    // Never touch a store that already holds a Herd CA: that CA
+    // belongs to the developer's own daemon, and this test would
+    // overwrite it on install and delete it on uninstall.
+    if live_trust_dest_preexists() {
+        eprintln!("skipping live trust test: a Herd CA is already in the host trust store");
+        return;
+    }
     let install = client.call("trust.install", json!({})).await;
     match install.error {
         Some(error) => {
@@ -384,10 +570,15 @@ async fn live_trust_install_uninstall(client: &mut Client) {
         }
         None => {
             assert_eq!(install.result.unwrap()["installed"], true);
-            let doctor = client.ok("system.doctor", json!({})).await;
-            let uninstall = client.ok("trust.uninstall", json!({})).await;
-            assert_eq!(doctor["ca"]["trusted"], "yes", "{doctor}");
-            assert_eq!(uninstall["installed"], false);
+            // Capture the doctor outcome without asserting, then
+            // uninstall, then report: `client.ok` panics on an RPC
+            // error, and that panic would skip the uninstall and
+            // leave the test CA in the host store.
+            let checks = check_live_trust_after_install(client).await;
+            let uninstall = client.call("trust.uninstall", json!({})).await;
+            assert!(uninstall.error.is_none(), "trust.uninstall failed: {:?}", uninstall.error);
+            assert_eq!(uninstall.result.unwrap()["installed"], false);
+            checks.unwrap();
             let doctor = client.ok("system.doctor", json!({})).await;
             assert_eq!(doctor["ca"]["trusted"], "no", "{doctor}");
         }
@@ -421,8 +612,8 @@ async fn silent_tls_peer_does_not_block_proxy_stop() {
         eprintln!("skipping silent-TLS stop test: openssl not found");
         return;
     }
-    let base = std::env::temp_dir().join(format!("herd-tls-stop-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
+    let dir_guard = TempDirGuard::new("herd-tls-stop-test");
+    let base = dir_guard.path().clone();
     let config_dir = base.join("config");
     fs::create_dir_all(&config_dir).unwrap();
     let web = base.join("web");
@@ -442,8 +633,18 @@ async fn silent_tls_peer_does_not_block_proxy_stop() {
     client.ok("domains.secure", json!({"domain": "web.test"})).await;
 
     for attempt in 0..8 {
-        let http_port = free_port().await;
-        let tls_port = free_port().await;
+        // Both reservations are held until both ports are chosen,
+        // so the allocator cannot hand the same port back twice;
+        // they are released just before the start below.
+        let http_reserved = ReservedPort::reserve().await;
+        let tls_reserved = ReservedPort::reserve().await;
+        assert_ne!(
+            http_reserved.port(),
+            tls_reserved.port(),
+            "reserved HTTP and TLS ports must differ"
+        );
+        let http_port = http_reserved.release();
+        let tls_port = tls_reserved.release();
         let started =
             client.ok("proxy.start", json!({"port": http_port, "tls_port": tls_port})).await;
         assert_eq!(started["running"], true, "attempt {attempt}: {started}");
@@ -479,9 +680,20 @@ async fn silent_tls_peer_does_not_block_proxy_stop() {
         let stopped =
             tokio::time::timeout(Duration::from_secs(8), stop_client.call("proxy.stop", json!({})))
                 .await;
+        // Report a stop timeout at once: awaiting the flood first
+        // would let a still-pending connect hold the report past
+        // the 8 second budget. On success, hold the peers until
+        // the stop response arrived (dropping them earlier would
+        // unblock their handshakes and hide a hang), then let the
+        // flood finish draining.
+        let response = match stopped {
+            Ok(response) => response,
+            Err(_) => {
+                flood.abort();
+                panic!("attempt {attempt}: proxy.stop hung with silent TLS peers");
+            }
+        };
         let held = flood.await.unwrap();
-        let response = stopped
-            .unwrap_or_else(|_| panic!("attempt {attempt}: proxy.stop hung with silent TLS peers"));
         drop(held);
         assert!(response.error.is_none(), "attempt {attempt}: {:?}", response.error);
         assert_eq!(response.result.unwrap()["running"], false, "attempt {attempt}");
@@ -494,7 +706,26 @@ async fn silent_tls_peer_does_not_block_proxy_stop() {
             "attempt {attempt}: HTTP port still open after stop"
         );
     }
-    let _ = fs::remove_dir_all(&base);
+    // The temp dir is removed by `dir_guard` on drop, including
+    // on a mid-test panic.
+}
+
+#[test]
+fn temp_dir_guard_removes_dir_on_panic() {
+    // The guard exists so a mid-test panic cannot leave CA and
+    // leaf keys behind: prove the removal happens on unwind, not
+    // only on the happy path.
+    let path = {
+        let guard = TempDirGuard::new("herd-tls-guard-proof");
+        let path = guard.path().clone();
+        assert!(path.is_dir());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = guard;
+            panic!("intentional panic to prove the guard cleans up");
+        }));
+        path
+    };
+    assert!(!path.exists(), "temp dir must be removed after a panic");
 }
 
 #[test]

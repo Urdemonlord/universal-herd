@@ -10,12 +10,17 @@
 
 use herd_daemon::{DaemonState, serve};
 use herd_protocol::{Request, Response};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{ClientConfig, RootCertStore};
 use serde_json::{Value, json};
-use std::{fs, sync::Arc, time::Duration};
+use std::{fs, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
 };
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 
 /// `python3` on Unix, `python.exe` on Windows: windows-latest ships
 /// Python, but the binary is `python.exe`, not `python3`.
@@ -76,6 +81,15 @@ async fn free_port() -> u16 {
     port
 }
 
+/// A bound loopback listener held open so its port cannot be
+/// handed out again while a second port is chosen. Two sequential
+/// `free_port()` calls can return the same port (R2A-22): hold
+/// both reservations until both ports are known, then release
+/// them immediately before `proxy.start` binds them.
+async fn reserve_port() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").await.unwrap()
+}
+
 /// Wait until something accepts TCP on `port` (an upstream that is
 /// still starting up), up to ~2s.
 async fn wait_for_tcp(port: u16) {
@@ -92,6 +106,99 @@ async fn wait_for_tcp(port: u16) {
 async fn http_get(port: u16, host: &str, path: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let text = String::from_utf8_lossy(&buf).to_string();
+    let status: u16 = text.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+    (status, body)
+}
+
+/// One raw HTTP GET through the proxy with one extra request
+/// header. Returns (status, body).
+async fn http_get_with_header(
+    port: u16,
+    host: &str,
+    path: &str,
+    extra_header: &str,
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\n{extra_header}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let text = String::from_utf8_lossy(&buf).to_string();
+    let status: u16 = text.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+    (status, body)
+}
+
+/// One raw HTTP GET through the proxy. Returns (status,
+/// content-type, body).
+async fn http_get_headers(port: u16, host: &str, path: &str) -> (u16, String, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let text = String::from_utf8_lossy(&buf).to_string();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text.as_str(), ""));
+    let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let content_type = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-type:"))
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
+    (status, content_type, body.to_string())
+}
+
+/// A rustls client that trusts only the daemon's CA.
+fn tls_client_config(ca_crt: &PathBuf) -> Arc<ClientConfig> {
+    let mut roots = RootCertStore::empty();
+    let certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_file_iter(ca_crt).unwrap().collect::<Result<_, _>>().unwrap();
+    assert!(!certs.is_empty(), "CA file has no certificate");
+    for cert in certs {
+        roots.add(cert).unwrap();
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Arc::new(config)
+}
+
+/// One TLS handshake to the proxy with the given SNI name.
+async fn tls_handshake(
+    config: &Arc<ClientConfig>,
+    port: u16,
+    sni: &str,
+) -> Result<TlsStream<TcpStream>, String> {
+    let connector = TlsConnector::from(Arc::clone(config));
+    let stream =
+        TcpStream::connect(("127.0.0.1", port)).await.map_err(|error| error.to_string())?;
+    let name = ServerName::try_from(sni.to_string()).map_err(|error| error.to_string())?;
+    connector.connect(name, stream).await.map_err(|error| error.to_string())
+}
+
+/// One raw HTTPS GET through the proxy with one extra request
+/// header. Returns (status, body).
+async fn https_get_with_header(
+    config: &Arc<ClientConfig>,
+    port: u16,
+    sni: &str,
+    path: &str,
+    extra_header: &str,
+) -> (u16, String) {
+    let mut stream = tls_handshake(config, port, sni).await.unwrap();
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {sni}\r\n{extra_header}\r\nConnection: close\r\n\r\n"
+    );
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).await.unwrap();
@@ -153,6 +260,28 @@ class H(BaseHTTPRequestHandler):
 HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 "#;
 
+/// Same tiny server, but it echoes the `X-Forwarded-Proto` header
+/// it received, so a proxied response proves which scheme the
+/// proxy told the upstream about (R2B-2).
+const ECHO_PROTO_PY: &str = r#"
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = self.headers.get("X-Forwarded-Proto", "missing").encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+"#;
+
 #[tokio::test]
 async fn proxy_http_routes_start_stop_and_serve() {
     let base = std::env::temp_dir().join(format!("herd-proxy-pr1-test-{}", std::process::id()));
@@ -174,6 +303,15 @@ async fn proxy_http_routes_start_stop_and_serve() {
     fs::create_dir_all(web.join("public")).unwrap();
     fs::write(web.join("public").join("index.html"), "static-marker-web").unwrap();
     fs::write(web.join("public").join("hello world.html"), "spaced-marker").unwrap();
+    // R2A-18: `theme.css` is a symlink to an extensionless file;
+    // it must still be served as text/css, not octet-stream.
+    fs::write(web.join("public").join("theme"), "css-marker").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        web.join("public").join("theme"),
+        web.join("public").join("theme.css"),
+    )
+    .unwrap();
     // A directory outside the docroot, reachable only through a
     // symlink planted inside it: static serving must never leak it.
     fs::create_dir_all(base.join("outside")).unwrap();
@@ -250,9 +388,16 @@ async fn proxy_http_routes_start_stop_and_serve() {
 
     // Port 80 is the default, but tests use a free port. Same for
     // TLS: the default is 443, which needs privilege a CI runner
-    // does not have, so tests use a free port for that too.
-    let proxy_port = free_port().await;
-    let tls_port = free_port().await;
+    // does not have, so tests use a free port for that too. Both
+    // reservations are held until both ports are chosen (R2A-22),
+    // then released immediately before `proxy.start` binds them.
+    let proxy_reservation = reserve_port().await;
+    let tls_reservation = reserve_port().await;
+    let proxy_port = proxy_reservation.local_addr().unwrap().port();
+    let tls_port = tls_reservation.local_addr().unwrap().port();
+    assert_ne!(proxy_port, tls_port, "reserved HTTP and TLS ports must differ");
+    drop(proxy_reservation);
+    drop(tls_reservation);
     let started = client.ok("proxy.start", json!({"port": proxy_port, "tls_port": tls_port})).await;
     assert_eq!(started["running"], true);
     assert_eq!(started["port"], proxy_port);
@@ -277,6 +422,18 @@ async fn proxy_http_routes_start_stop_and_serve() {
     let (code, body) = http_get(proxy_port, "web.test", "/hello%20world.html").await;
     assert_eq!(code, 200);
     assert_eq!(body, "spaced-marker");
+    // R2A-18: the symlinked stylesheet keeps its logical MIME.
+    #[cfg(unix)]
+    {
+        let (code, content_type, body) =
+            http_get_headers(proxy_port, "web.test", "/theme.css").await;
+        assert_eq!(code, 200);
+        assert_eq!(body, "css-marker");
+        assert!(
+            content_type.starts_with("text/css"),
+            "theme.css served as {content_type}, expected text/css"
+        );
+    }
     let (code, body) = http_get(proxy_port, "web.test", "/%2e%2e/Cargo.toml").await;
     assert_eq!(code, 200);
     assert!(body.contains("web.test"), "{body}");
@@ -363,6 +520,96 @@ async fn proxy_http_routes_start_stop_and_serve() {
     assert_eq!(created["workdir"], blog.to_str().unwrap());
     client.ok("services.remove", json!({"name": "dotsvc"})).await;
 
+    client.ok("services.stop", json!({"name": "api"})).await;
+    fs::remove_dir_all(base).unwrap();
+}
+
+/// R2B-2: the proxy replaces `X-Forwarded-Proto`, it does not
+/// append to the client's value. A client that sends
+/// `X-Forwarded-Proto: http` to the TLS listener must still see
+/// the upstream report `https`; before the fix the upstream's
+/// `get` returned the client's value first.
+#[tokio::test]
+async fn x_forwarded_proto_is_replaced_not_appended() {
+    let base = std::env::temp_dir().join(format!("herd-proxy-pr1-xfp-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let config_dir = base.join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    let api = fs::canonicalize({
+        fs::create_dir_all(base.join("api")).unwrap();
+        fs::write(base.join("api").join("package.json"), "{}").unwrap();
+        base.join("api")
+    })
+    .unwrap();
+    fs::write(api.join("upstream.py"), ECHO_PROTO_PY).unwrap();
+
+    let state = DaemonState::load(&config_dir).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let serve_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        serve(listener, serve_state, "test-token".to_string()).await.unwrap();
+    });
+    let mut client = Client::connect(port).await;
+    let status = client.ok("system.status", json!({})).await;
+    assert_eq!(status["protocol"], "1.6");
+
+    // Securing a domain needs the OpenSSL CLI; skip like the TLS
+    // tests when it is missing.
+    if herd_daemon::runtimes::find_program("openssl", &herd_daemon::runtimes::path_dirs()).is_none()
+    {
+        eprintln!("skipping x-forwarded-proto test: openssl not found");
+        let _ = fs::remove_dir_all(&base);
+        return;
+    }
+
+    client.ok("projects.link", json!({"path": api, "domain": "api"})).await;
+    let secured = client.ok("domains.secure", json!({"domain": "api.test"})).await;
+    assert_eq!(secured["secured"], true);
+
+    let upstream_port = free_port().await;
+    client
+        .ok(
+            "services.create",
+            json!({
+                "name": "api",
+                "command": PYTHON,
+                "args": ["upstream.py", upstream_port.to_string()],
+                "port": upstream_port,
+                "workdir": api,
+            }),
+        )
+        .await;
+    let started = client.ok("services.start", json!({"name": "api"})).await;
+    assert_eq!(started["status"], "running");
+    wait_for_tcp(upstream_port).await;
+
+    let proxy_reservation = reserve_port().await;
+    let tls_reservation = reserve_port().await;
+    let proxy_port = proxy_reservation.local_addr().unwrap().port();
+    let tls_port = tls_reservation.local_addr().unwrap().port();
+    assert_ne!(proxy_port, tls_port, "reserved HTTP and TLS ports must differ");
+    drop(proxy_reservation);
+    drop(tls_reservation);
+    let started = client.ok("proxy.start", json!({"port": proxy_port, "tls_port": tls_port})).await;
+    assert_eq!(started["running"], true);
+
+    let tls_config = tls_client_config(&config_dir.join("certs").join("ca.crt"));
+
+    // Spoofed `http` on the TLS listener: the upstream must see
+    // the listener's `https`, not the client's value.
+    let (code, body) =
+        https_get_with_header(&tls_config, tls_port, "api.test", "/", "X-Forwarded-Proto: http")
+            .await;
+    assert_eq!(code, 200);
+    assert_eq!(body, "https", "upstream should see x-forwarded-proto: https, got {body}");
+    // And the mirror case on the HTTP listener.
+    let (code, body) =
+        http_get_with_header(proxy_port, "api.test", "/", "X-Forwarded-Proto: https").await;
+    assert_eq!(code, 200);
+    assert_eq!(body, "http", "upstream should see x-forwarded-proto: http, got {body}");
+
+    client.ok("proxy.stop", json!({})).await;
     client.ok("services.stop", json!({"name": "api"})).await;
     fs::remove_dir_all(base).unwrap();
 }

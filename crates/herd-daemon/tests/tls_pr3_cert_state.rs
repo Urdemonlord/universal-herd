@@ -64,17 +64,65 @@ fn openssl_present() -> bool {
     std::process::Command::new("openssl").arg("version").output().is_ok()
 }
 
+/// A temp dir that is removed on drop, including when a test
+/// panics. `Fixture::start` used to create the dir and run
+/// `client.ok` calls that can panic before the `Fixture` (and
+/// its `Drop`) existed, leaving CA keys behind in the temp dir.
+/// The guard is created first and moved into the fixture only
+/// after setup succeeds, so it always cleans up. The name is
+/// exclusive (pid + timestamp + a counter), so a stale dir from
+/// an earlier run can never be mistaken for this run's dir.
+struct TempDirGuard {
+    path: std::path::PathBuf,
+}
+
+static TEMP_DIR_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        for _ in 0..100 {
+            let n = TEMP_DIR_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path =
+                std::env::temp_dir().join(format!("{prefix}-{}-{nanos}-{n}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self { path },
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("cannot create temp dir {}: {error}", path.display()),
+            }
+        }
+        panic!("cannot create an exclusive temp dir for {prefix}");
+    }
+
+    fn path(&self) -> &std::path::PathBuf {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
 struct Fixture {
-    base: std::path::PathBuf,
     config_dir: std::path::PathBuf,
     client: Client,
+    // Declared last so it drops last, after the client: the dir
+    // must outlive every RPC the fixture makes. Only read for its
+    // `Drop`, never for its value.
+    _guard: TempDirGuard,
 }
 
 impl Fixture {
     async fn start(tag: &str) -> Self {
-        let base =
-            std::env::temp_dir().join(format!("herd-cert-state-test-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
+        // The guard exists before any setup that can panic, and
+        // moves into the fixture once setup succeeds.
+        let guard = TempDirGuard::new(&format!("herd-cert-state-test-{tag}"));
+        let base = guard.path().clone();
         let config_dir = base.join("config");
         fs::create_dir_all(&config_dir).unwrap();
         let web = base.join("web");
@@ -91,7 +139,7 @@ impl Fixture {
         let mut client = Client::connect(port).await;
         client.ok("projects.link", json!({"path": web, "domain": "myapp"})).await;
         client.ok("domains.secure", json!({"domain": "myapp.test"})).await;
-        Self { base, config_dir, client }
+        Self { config_dir, client, _guard: guard }
     }
 
     /// Make every state save fail (rename over a directory) and keep
@@ -112,10 +160,25 @@ impl Fixture {
     }
 }
 
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.base);
-    }
+// No manual `Drop` for `Fixture`: the `TempDirGuard` field owns
+// the temp dir and removes it, including on a mid-test panic.
+
+#[test]
+fn temp_dir_guard_removes_dir_on_panic() {
+    // The guard exists so a mid-test panic cannot leave CA keys
+    // behind: prove the removal happens on unwind, not only on
+    // the happy path.
+    let path = {
+        let guard = TempDirGuard::new("herd-cert-state-guard-proof");
+        let path = guard.path().clone();
+        assert!(path.is_dir());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = guard;
+            panic!("intentional panic to prove the guard cleans up");
+        }));
+        path
+    };
+    assert!(!path.exists(), "temp dir must be removed after a panic");
 }
 
 /// #1: unsecure whose record save fails must leave the pair in place,
