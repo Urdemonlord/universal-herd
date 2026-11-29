@@ -19,4 +19,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # The g1_g4 shutdown test spawns target/debug/herd; cargo test
+      # does not build the binary, so build it first (fresh CI runners
+      # have no binary at all, stale sandboxes have the wrong one).
+      - run: cargo build --workspace
       - run: cargo test --workspace
