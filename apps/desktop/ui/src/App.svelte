@@ -364,6 +364,24 @@
     }
   }
 
+  async function doSecure(d: Domain) {
+    // Same guard as doToggleService: disabling a focused button
+    // moves focus to <body> and it never comes back.
+    if (busy) return;
+    busy = `secure-${d.domain}`;
+    error = '';
+    notice = '';
+    try {
+      await invoke('secure_domain', { domain: d.domain });
+      notice = `Domain ${d.domain} secured.`;
+      await refreshLists();
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
   onMount(() => {
     refresh();
   });
@@ -754,7 +772,11 @@
                       {:else}<span class="status-cell"><span class="dot amber"></span>Not secured</span>{/if}
                     </td>
                     <td>{d.expires_at ?? '-'}</td>
-                    <td>{#if d.secured}-{:else}<button class="text-action" disabled title="Secure from the CLI: herd domains secure {d.domain}">Secure</button>{/if}</td>
+                    <td>{#if d.secured}-{:else}<button
+                      class="text-action"
+                      onclick={() => doSecure(d)}
+                      aria-disabled={busy === `secure-${d.domain}`}
+                    >{busy === `secure-${d.domain}` ? 'Securing…' : 'Secure'}</button>{/if}</td>
                   </tr>
                 {/each}
               </tbody>
@@ -764,8 +786,8 @@
         <div class="panel">
           <div class="panel-head"><h3>How local HTTPS works</h3></div>
           <div class="env-row"><span class="env-num">1</span><strong>Link a project</strong><small>Map a folder to a name like app.test.</small></div>
-          <div class="env-row"><span class="env-num">2</span><strong>Secure the domain</strong><small>Run herd domains secure name.test in a terminal to create a local certificate.</small></div>
-          <div class="env-row"><span class="env-num">3</span><strong>Open https://name.test</strong><small>Trust the local CA in your browser once, then no warning.</small></div>
+          <div class="env-row"><span class="env-num">2</span><strong>Secure the domain</strong><small>Click Secure next to the domain, or run herd domains secure name.test in a terminal, to create a local certificate.</small></div>
+          <div class="env-row"><span class="env-num">3</span><strong>Open https://name.test</strong><small>Trust the local CA once with herd trust install, then no warning.</small></div>
         </div>
         <div class="note-panel info" style="margin-top: 16px;">Certificates are created locally with the daemon's own CA (OpenSSL). No data leaves this machine.</div>
       {:else if active === 'Containers'}

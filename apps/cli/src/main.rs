@@ -42,10 +42,18 @@ enum Command {
         #[command(subcommand)]
         command: DomainCommand,
     },
-    /// Serve linked domains over HTTP on port 80 (protocol 1.3).
+    /// Serve linked domains over HTTP on port 80 and HTTPS on port
+    /// 443 (protocol 1.3; TLS termination added in 1.5).
     Proxy {
         #[command(subcommand)]
         command: ProxyCommand,
+    },
+    /// Install or remove the Herd local CA in the system trust
+    /// store, so browsers accept https://name.test without a
+    /// warning (protocol 1.5).
+    Trust {
+        #[command(subcommand)]
+        command: TrustCommand,
     },
     /// Serve linked domains over DNS on port 53 (protocol 1.4).
     Dns {
@@ -114,13 +122,22 @@ enum DomainCommand {
 
 #[derive(Subcommand)]
 enum ProxyCommand {
-    /// Start the HTTP proxy on 127.0.0.1 (default port 80).
+    /// Start the HTTP proxy on 127.0.0.1 (default port 80) and the
+    /// TLS proxy on 127.0.0.1 (default port 443).
     Start {
         /// Listen port. Defaults to 80; a different port is only a
         /// test/dev escape hatch, since browsers reach `.test`
         /// domains on port 80.
         #[arg(long)]
         port: Option<u16>,
+        /// TLS listen port. Defaults to 443; a different port is
+        /// only a test/dev escape hatch, since browsers reach
+        /// `https://name.test` on port 443.
+        #[arg(long, conflicts_with = "no_tls")]
+        tls_port: Option<u16>,
+        /// Do not start the TLS listener; serve HTTP only.
+        #[arg(long)]
+        no_tls: bool,
     },
     /// Stop the running HTTP proxy.
     Stop,
@@ -128,6 +145,26 @@ enum ProxyCommand {
     Status,
     /// List the routes computed from links, services, and docroots.
     Routes,
+}
+
+#[derive(Subcommand)]
+enum TrustCommand {
+    /// Install the Herd local CA into the system trust store, so
+    /// browsers accept https://name.test without a warning. Asks
+    /// for confirmation first; --yes skips the prompt. Needs
+    /// privilege (root/sudo, or an elevated shell on Windows).
+    Install {
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Remove the Herd local CA from the system trust store. Asks
+    /// for confirmation first; --yes skips the prompt.
+    Uninstall {
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -267,10 +304,15 @@ async fn main() -> Result<()> {
         Command::Domains { command: DomainCommand::Unsecure { domain } } => {
             print_call("domains.unsecure", json!({"domain": domain})).await
         }
-        Command::Proxy { command: ProxyCommand::Start { port } } => {
+        Command::Proxy { command: ProxyCommand::Start { port, tls_port, no_tls } } => {
             let mut params = json!({});
             if let Some(port) = port {
                 params["port"] = json!(port);
+            }
+            if no_tls {
+                params["tls_port"] = Value::Null;
+            } else if let Some(tls_port) = tls_port {
+                params["tls_port"] = json!(tls_port);
             }
             print_call("proxy.start", params).await
         }
@@ -299,6 +341,22 @@ async fn main() -> Result<()> {
         Command::Dns { command: DnsCommand::Install } => print_call("dns.install", json!({})).await,
         Command::Dns { command: DnsCommand::Uninstall } => {
             print_call("dns.uninstall", json!({})).await
+        }
+        Command::Trust { command: TrustCommand::Install { yes } } => {
+            if confirm_trust("install", yes)? {
+                print_call("trust.install", json!({})).await
+            } else {
+                println!("Aborted: the trust store was not changed.");
+                Ok(())
+            }
+        }
+        Command::Trust { command: TrustCommand::Uninstall { yes } } => {
+            if confirm_trust("uninstall", yes)? {
+                print_call("trust.uninstall", json!({})).await
+            } else {
+                println!("Aborted: the trust store was not changed.");
+                Ok(())
+            }
         }
         Command::Doctor => print_call("system.doctor", json!({})).await,
         Command::Services { command: ServiceCommand::List } => {
@@ -345,6 +403,39 @@ fn canonical_dir(path: &PathBuf) -> Result<PathBuf> {
         anyhow::bail!("{} is not a directory", absolute.display());
     }
     Ok(absolute)
+}
+
+/// Ask for explicit confirmation before changing the system trust
+/// store, unless `--yes` was passed. The daemon performs the
+/// install/uninstall without prompting (it has no TTY), so the CLI
+/// is the place that asks. Anything other than `y`/`yes` aborts.
+fn confirm_trust(action: &str, yes: bool) -> Result<bool> {
+    if yes {
+        return Ok(true);
+    }
+    let config_dir = herd_daemon::config_dir()?;
+    let ca = herd_daemon::certs::ca_crt_path(&herd_daemon::certs::certs_dir(&config_dir));
+    let store = if cfg!(target_os = "linux") {
+        "/usr/local/share/ca-certificates/herd-ca.crt (Debian/Ubuntu CA store)"
+    } else if cfg!(target_os = "macos") {
+        "the System keychain as a trusted root"
+    } else if cfg!(target_os = "windows") {
+        "the Local Machine Root certificate store"
+    } else {
+        "the system trust store"
+    };
+    let (verb, direction) =
+        if action == "install" { ("Install", "into") } else { ("Remove", "from") };
+    println!("{verb} the Herd local CA ({}) {direction} {store}?", ca.display());
+    println!(
+        "This changes what your system and browsers trust. Type y to continue, anything else aborts."
+    );
+    print!("[y/N] ");
+    use std::io::Write;
+    std::io::stdout().flush()?;
+    let mut input = String::new();
+    std::io::stdin().read_line(&mut input)?;
+    Ok(matches!(input.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
 }
 
 async fn print_call(method: &str, params: Value) -> Result<()> {

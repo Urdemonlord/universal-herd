@@ -24,6 +24,7 @@ pub fn run() {
             commands::list_runtimes,
             commands::list_services,
             commands::list_domains,
+            commands::secure_domain,
             commands::park_project,
             commands::link_project,
             commands::start_service,

@@ -69,6 +69,11 @@ pub async fn list_domains() -> Result<Value, String> {
 }
 
 #[tauri::command]
+pub async fn secure_domain(domain: String) -> Result<Value, String> {
+    client::call("domains.secure", json!({"domain": domain})).await.map_err(err_string)
+}
+
+#[tauri::command]
 pub async fn park_project(path: String) -> Result<Value, String> {
     let absolute = canonical_dir(&path)?;
     client::call("projects.park", json!({"path": absolute})).await.map_err(err_string)
