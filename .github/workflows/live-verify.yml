@@ -25,11 +25,17 @@ name: Live verification
 # Privilege: the daemon itself runs the privileged commands
 # (`ip`, `resolvectl`, `update-ca-certificates`, `security`),
 # so the daemon runs as root on Linux/macOS (sudo) and inherits
-# the already-elevated token on Windows. The CLI stays
-# unprivileged and talks to the daemon over RPC. Both share
-# HERD_CONFIG_DIR (a temp dir), so the daemon token is readable
-# by both. setcap cap_net_bind_service is NOT used here: it only
-# fixes the port 53/80/443 bind, not the `ip`/`resolvectl`/
+# the already-elevated token on Windows. On unix the CLI runs
+# as root too (sudo + absolute path): `sudo -E` is IGNORED on
+# the Ubuntu runner (dry-run 46314146337: the daemon started
+# fine but the CLI never saw its token, because the daemon
+# wrote it to root's default config dir while the CLI looked
+# in HERD_CONFIG_DIR). Sharing a config dir through sudo env
+# is not reliable, so unix uses root's default config dir for
+# both sides and passes no env at all. Windows keeps
+# HERD_CONFIG_DIR (same user, no sudo split). setcap
+# cap_net_bind_service is NOT used here: it only fixes the
+# port 53/80/443 bind, not the `ip`/`resolvectl`/
 # `update-ca-certificates`/`security` calls.
 #
 # Runner images: the matrix uses the same `-latest` labels as
@@ -86,13 +92,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      # `runner` is not available in job-level `env`, so the shared
-      # config dir is exported to GITHUB_ENV here instead. The
-      # daemon (root, via sudo -E) and the CLI both read it.
-      - name: Set HERD_CONFIG_DIR (unix)
-        if: runner.os != 'Windows'
-        run: echo "HERD_CONFIG_DIR=$RUNNER_TEMP/herd-config" >> "$GITHUB_ENV"
-
+      # `runner` is not available in job-level `env`, so the
+      # Windows-only config dir is exported to GITHUB_ENV here.
+      # (Unix uses root's default config dir for both sides,
+      # see the header comment.)
       - name: Set HERD_CONFIG_DIR (windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -100,10 +103,6 @@ jobs:
 
       - name: Build herd
         run: cargo build --workspace
-
-      - name: Add herd to PATH (unix)
-        if: runner.os != 'Windows'
-        run: echo "$PWD/target/debug" >> "$GITHUB_PATH"
 
       - name: Add herd to PATH (windows)
         if: runner.os == 'Windows'
@@ -161,18 +160,20 @@ jobs:
           <p>HERD-LIVE-VERIFY-MYAPP</p>
           "@ | Out-File -FilePath "$env:RUNNER_TEMP\myapp\public\index.html" -Encoding utf8
 
-      # The daemon runs as root (see the header comment). `herd`
-      # is invoked by absolute path because sudo does not inherit
-      # the GITHUB_PATH addition.
+      # The daemon and the CLI both run as root on unix (see the
+      # header comment). `herd` is invoked by absolute path
+      # because sudo does not inherit the GITHUB_PATH addition,
+      # and no env is passed through sudo at all.
       - name: Start the daemon as root (unix)
         if: runner.os != 'Windows'
         run: |
-          sudo -E nohup "$PWD/target/debug/herd" daemon > "$RUNNER_TEMP/herd-daemon.log" 2>&1 &
+          HERD="sudo $PWD/target/debug/herd"
+          sudo nohup "$PWD/target/debug/herd" daemon > "$RUNNER_TEMP/herd-daemon.log" 2>&1 &
           for i in $(seq 1 30); do
-            herd status >/dev/null 2>&1 && break
+            $HERD status >/dev/null 2>&1 && break
             sleep 2
           done
-          herd status
+          $HERD status
 
       - name: Start the daemon (windows)
         if: runner.os == 'Windows'
@@ -198,14 +199,15 @@ jobs:
       - name: Register and link (unix)
         if: runner.os != 'Windows'
         run: |
-          herd dns uninstall
-          herd trust uninstall --yes
-          herd projects link "$RUNNER_TEMP/myapp" myapp.test
-          herd proxy start
-          herd dns start
-          herd dns install
-          herd dns status
-          herd doctor
+          HERD="sudo $PWD/target/debug/herd"
+          $HERD dns uninstall
+          $HERD trust uninstall --yes
+          $HERD projects link "$RUNNER_TEMP/myapp" myapp.test
+          $HERD proxy start
+          $HERD dns start
+          $HERD dns install
+          $HERD dns status
+          $HERD doctor
 
       - name: Register and link (windows)
         if: runner.os == 'Windows'
@@ -268,18 +270,20 @@ jobs:
       - name: System resolver checks (linux)
         if: runner.os == 'Linux'
         run: |
+          HERD="sudo $PWD/target/debug/herd"
           resolvectl query myapp.test | grep -q '127.0.0.1'
           getent hosts myapp.test | grep -q '127.0.0.1'
           resolvectl domain herd-dns | grep -q '~test'
           resolvectl dns herd-dns | grep -q '127.0.0.1'
-          herd doctor | grep -q '"system_resolves": "yes"'
+          $HERD doctor | grep -q '"system_resolves": "yes"'
 
       - name: System resolver checks (macos)
         if: runner.os == 'macOS'
         run: |
+          HERD="sudo $PWD/target/debug/herd"
           dscacheutil -q host -a name myapp.test | grep -q '127.0.0.1'
           sudo cat /etc/resolver/test | grep -q '# managed by Herd'
-          herd doctor | grep -q '"system_resolves": "yes"'
+          $HERD doctor | grep -q '"system_resolves": "yes"'
 
       - name: System resolver checks (windows)
         if: runner.os == 'Windows'
@@ -327,14 +331,15 @@ jobs:
       - name: Secure and trust (unix)
         if: runner.os != 'Windows'
         run: |
+          HERD="sudo $PWD/target/debug/herd"
           if [ "$RUNNER_OS" = "Linux" ]; then
-            timeout 120 herd domains secure myapp.test
-            timeout 120 herd trust install --yes
+            timeout 120 $HERD domains secure myapp.test
+            timeout 120 $HERD trust install --yes
           else
-            herd domains secure myapp.test
-            herd trust install --yes
+            $HERD domains secure myapp.test
+            $HERD trust install --yes
           fi
-          herd doctor | grep -q '"trusted": "yes"'
+          $HERD doctor | grep -q '"trusted": "yes"'
 
       - name: Secure and trust (windows)
         if: runner.os == 'Windows'
@@ -399,11 +404,12 @@ jobs:
       - name: Dead-upstream split (unix)
         if: runner.os != 'Windows'
         run: |
-          herd dns stop
-          herd dns start --upstream 127.0.0.1 --upstream-port 59999
+          HERD="sudo $PWD/target/debug/herd"
+          $HERD dns stop
+          $HERD dns start --upstream 127.0.0.1 --upstream-port 59999
           test "$(dig +short @127.0.0.1 myapp.test A)" = "127.0.0.1"
           dig @127.0.0.1 example.com A | grep -q 'status: SERVFAIL'
-          herd dns stop
+          $HERD dns stop
 
       - name: Dead-upstream split (windows)
         if: runner.os == 'Windows'
@@ -422,17 +428,24 @@ jobs:
 
       # Cleanup always runs, even if a check above failed: the
       # runner's resolver and trust store must be left clean.
-      # Uninstalls are strict (a failed revert is a real
-      # finding); stops are tolerated (the server may already
-      # be stopped by the dead-upstream step).
+      # The uninstalls here are tolerated: when the daemon never
+      # came up there is nothing to uninstall, and the step must
+      # survive to print the resolver state and the daemon log
+      # (dry-run 46314146337 died here first: `herd dns
+      # uninstall` failed on the missing token and `bash -e`
+      # aborted the step before the log was printed). Strict
+      # uninstalls live in "Register and link", where the
+      # daemon is known to be up. Stops are tolerated (the
+      # server may already be stopped by the dead-upstream step).
       - name: Cleanup (unix)
         if: always() && runner.os != 'Windows'
         run: |
-          herd dns uninstall
-          herd trust uninstall --yes
-          herd doctor || true
-          herd dns stop || true
-          herd proxy stop || true
+          HERD="sudo $PWD/target/debug/herd"
+          $HERD dns uninstall || true
+          $HERD trust uninstall --yes || true
+          $HERD doctor || true
+          $HERD dns stop || true
+          $HERD proxy stop || true
           if [ "$RUNNER_OS" = "Linux" ]; then
             resolvectl status || true
           fi
@@ -450,9 +463,12 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          function Run([scriptblock]$b) { & $b; if ($LASTEXITCODE -ne 0) { throw "command failed with exit ${LASTEXITCODE}: $($b.ToString().Trim())" } }
-          Run { herd dns uninstall }
-          Run { herd trust uninstall --yes }
+          # Uninstalls are tolerated here for the same reason as
+          # on unix: when the daemon never came up there is
+          # nothing to uninstall, and the step must survive to
+          # print the resolver state and the daemon log.
+          herd dns uninstall | Out-Null
+          herd trust uninstall --yes | Out-Null
           herd doctor | Out-Null
           herd dns stop | Out-Null
           herd proxy stop | Out-Null
