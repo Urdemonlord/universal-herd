@@ -249,7 +249,8 @@ fn restrict_key_windows(path: &Path) -> io::Result<()> {
     }
     run_icacls(&icacls_restrict_args(path, &user), path)?;
     let verified = run_icacls(&icacls_list_args(path), path)?;
-    let others = other_principals(&icacls_principals(&verified, path), &user);
+    let verified_principals = icacls_principals(&verified, path);
+    let others = other_principals(&verified_principals, &user);
     if !others.is_empty() {
         return Err(io::Error::other(format!(
             "icacls could not restrict {} to the owner only; other accounts remain: {}",
