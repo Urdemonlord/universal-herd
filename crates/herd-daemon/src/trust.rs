@@ -17,6 +17,10 @@
 //! The safe paths (no CA yet, not installed, non-root refusal)
 //! are tested without the flag.
 
+/// `fs` is only used by the Linux and macOS branches (and the
+/// unit tests, which need it on every OS): the Windows branches
+/// shell out to PowerShell and never touch the filesystem.
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -64,7 +68,9 @@ fn ca_path_or_error(config_dir: &Path) -> Result<PathBuf, String> {
 /// certificate. Pure over the text so it is unit-testable without
 /// a trust store. The CA file ends with a newline; `trim` keeps a
 /// bundle that stores the block without a trailing newline from
-/// reporting a false no.
+/// reporting a false no. Linux-only: the other platforms compare
+/// certificates, not bundle text.
+#[cfg(any(test, target_os = "linux"))]
 fn bundle_contains_ca(bundle: &str, ca: &str) -> bool {
     let ca = ca.trim();
     !ca.is_empty() && bundle.contains(ca)
@@ -288,6 +294,7 @@ pub fn uninstall_ca_trust(config_dir: &Path) -> Result<(TrustMethod, String), St
     {
         // No CA file is needed: uninstall removes whatever Herd CA
         // is in the store, identified by subject.
+        let _ = config_dir;
         let found = run_command("powershell", &["-NoProfile", "-Command", &windows_list_command()])
             .map(|output| !output.trim().is_empty())
             .unwrap_or(false);

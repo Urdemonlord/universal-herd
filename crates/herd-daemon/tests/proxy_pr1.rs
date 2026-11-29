@@ -248,11 +248,15 @@ async fn proxy_http_routes_start_stop_and_serve() {
     assert_eq!(api_route["service"], "api");
     assert_eq!(api_route["port"], upstream_port);
 
-    // Port 80 is the default, but tests use a free port.
+    // Port 80 is the default, but tests use a free port. Same for
+    // TLS: the default is 443, which needs privilege a CI runner
+    // does not have, so tests use a free port for that too.
     let proxy_port = free_port().await;
-    let started = client.ok("proxy.start", json!({"port": proxy_port})).await;
+    let tls_port = free_port().await;
+    let started = client.ok("proxy.start", json!({"port": proxy_port, "tls_port": tls_port})).await;
     assert_eq!(started["running"], true);
     assert_eq!(started["port"], proxy_port);
+    assert_eq!(started["tls_port"], tls_port);
     // A second start is -32010.
     let (code, message) = client.err("proxy.start", json!({"port": free_port().await})).await;
     assert_eq!(code, -32010, "{message}");
@@ -307,8 +311,10 @@ async fn proxy_http_routes_start_stop_and_serve() {
 
     // Restart after stop works, and stop closes an open keep-alive
     // connection: no request can be served on it after stop returns.
-    let started = client.ok("proxy.start", json!({"port": proxy_port})).await;
+    // The TLS port is free again after stop, so the same one is reused.
+    let started = client.ok("proxy.start", json!({"port": proxy_port, "tls_port": tls_port})).await;
     assert_eq!(started["running"], true);
+    assert_eq!(started["tls_port"], tls_port);
     let (code, body, mut kept) = http_get_keepalive(proxy_port, "web.test", "/").await;
     assert_eq!(code, 200);
     assert_eq!(body, "static-marker-web");
