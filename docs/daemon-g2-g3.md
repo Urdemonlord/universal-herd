@@ -60,9 +60,12 @@ memblokir loop async daemon.
 - Pin disimpan di `state.json` (`runtime_pins`, satu pin per path;
   pin ulang menimpa pin lama) dan tampil di `projects.list`.
 - `projects.clear_runtime` menghapus pin; path tanpa pin ditolak
-  `-32602`. Clear tetap jalan walau direktorinya sudah dihapus
-  (path diselesaikan secara leksikal, bukan canonicalize);
-  `set_runtime` tetap menolak path yang tidak ada.
+  `-32602`. Clear tetap jalan walau direktorinya sudah dihapus:
+  prefix terdalam yang masih ada di-canonicalize, lalu tail yang
+  sudah terhapus ditempel secara leksikal, jadi symlink di prefix
+  yang masih ada (mis. `/var` -> `/private/var` di macOS) tetap
+  membuat path cocok dengan pin yang tersimpan; `set_runtime`
+  tetap menolak path yang tidak ada.
 - Semua mutasi pin dan domain memakai `StateStore::apply`: bila
   `save()` gagal, state di memori dikembalikan, jadi pin atau record
   yang gagal tersimpan tidak muncul di `projects.list` / `domains.list`.
@@ -117,8 +120,8 @@ leaf per domain yang di-secure. Semua lewat CLI `openssl`:
 - Leaf: `openssl req -newkey rsa:2048 -subj "/CN=<domain>"` lalu
   `openssl x509 -req -CA ca.crt -CAkey ca.key -days 825` dengan
   `subjectAltName=DNS:<domain>` lewat file ekstensi sementara.
-  Catatan: `-addext` pada `x509 -req` tidak ada di OpenSSL 3.0
-  (baru di 3.2), jadi SAN ditulis lewat `-extfile`, bukan `-addext`.
+  Catatan: `-addext` adalah opsi `req`, bukan `x509`, jadi SAN
+  ditulis lewat `-extfile`, bukan `-addext`.
 - Pasangan pengganti saat re-secure dibuat di file temporer unik
   lalu dipasang dengan rename; key hidup tidak pernah ditulis
   langsung, jadi bila signing gagal pasangan lama tetap utuh.

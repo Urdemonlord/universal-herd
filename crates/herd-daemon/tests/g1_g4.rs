@@ -10,7 +10,12 @@
 use herd_daemon::{DaemonState, serve};
 use herd_protocol::{Request, Response};
 use serde_json::{Value, json};
-use std::{fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -405,11 +410,15 @@ async fn system_shutdown_stops_real_daemon() {
     let mut child = ChildGuard(child);
     // Wait for the token file (the daemon writes it at startup) and
     // for the port to answer (the token is written before bind).
+    // Poll until the token is non-empty: the daemon creates the file
+    // empty first (`create_new`) and writes the token after
+    // (`load_or_create_token`), so breaking on the first successful
+    // read races with the empty file and fails a healthy daemon.
     let token_path = config_dir.join("daemon.token");
     let mut token = String::new();
     for _ in 0..50 {
-        if let Ok(contents) = fs::read_to_string(&token_path) {
-            token = contents.trim().to_string();
+        if let Some(ready) = read_token_if_ready(&token_path) {
+            token = ready;
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -449,4 +458,65 @@ async fn system_shutdown_stops_real_daemon() {
         "port 47831 still listening after shutdown"
     );
     let _ = fs::remove_dir_all(&base);
+}
+
+/// One poll attempt for the daemon token file: `Some` only when the
+/// file exists AND holds a non-empty token. The daemon creates the
+/// file empty first (`create_new`) and writes the token after, so a
+/// bare "read succeeded" check races: it breaks on the empty file
+/// and the caller then fails `assert!(!token.is_empty())` on a
+/// healthy daemon (CodeRabbit PR #13, #26).
+fn read_token_if_ready(token_path: &Path) -> Option<String> {
+    let contents = fs::read_to_string(token_path).ok()?;
+    let token = contents.trim().to_string();
+    if token.is_empty() { None } else { Some(token) }
+}
+
+#[test]
+fn token_poll_ignores_missing_empty_and_whitespace_files() {
+    let dir = std::env::temp_dir().join(format!("herd-token-poll-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("daemon.token");
+    assert_eq!(read_token_if_ready(&path), None);
+    fs::write(&path, "").unwrap();
+    assert_eq!(read_token_if_ready(&path), None);
+    fs::write(&path, "  \n").unwrap();
+    assert_eq!(read_token_if_ready(&path), None);
+    fs::write(&path, "  secret-token\n").unwrap();
+    assert_eq!(read_token_if_ready(&path).as_deref(), Some("secret-token"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The empty-file race (#26), recreated deterministically without a
+/// daemon: the file starts empty (the daemon's window between
+/// `create_new` and `write_all`), a writer thread fills it 250 ms
+/// later, and the fixed poll must return the real token. The old
+/// logic (break on the first successful read) would have returned
+/// the empty string at the first read below.
+#[tokio::test]
+async fn token_poll_waits_for_nonempty_contents() {
+    let dir = std::env::temp_dir().join(format!("herd-token-race-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("daemon.token");
+    fs::write(&path, "").unwrap();
+    let first_read = fs::read_to_string(&path).unwrap();
+    assert!(first_read.trim().is_empty(), "test setup: file must start empty");
+    let writer_path = path.clone();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(250));
+        fs::write(&writer_path, "race-token").unwrap();
+    });
+    let mut token = String::new();
+    for _ in 0..50 {
+        if let Some(ready) = read_token_if_ready(&path) {
+            token = ready;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    writer.join().unwrap();
+    assert_eq!(token, "race-token");
+    let _ = fs::remove_dir_all(&dir);
 }

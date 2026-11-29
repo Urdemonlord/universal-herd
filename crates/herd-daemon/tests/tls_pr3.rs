@@ -199,15 +199,16 @@ async fn tls_terminates_and_trust_reports() {
     assert_eq!(status["protocol"], "1.6");
 
     // Trust with no CA yet: install refuses before touching the
-    // system store, and uninstall of a never-installed CA succeeds
-    // without mutating anything. Both are safe without privilege
-    // and without the live flag.
+    // system store. Uninstall is NOT called here: on Linux it
+    // removes /usr/local/share/ca-certificates/herd-ca.crt when
+    // present, so a default test run could delete the real Herd
+    // CA of the user's own daemon. The no-op path (nothing
+    // installed) is pinned by the `linux_uninstall_noop_when_
+    // dest_absent` unit test in trust.rs, and the real uninstall
+    // runs only behind HERD_TEST_LIVE_TRUST=1 below.
     let (code, message) = client.err("trust.install", json!({})).await;
     assert_eq!(code, -32010, "{message}");
     assert!(message.contains("no Herd CA yet"), "{message}");
-    let removed = client.ok("trust.uninstall", json!({})).await;
-    assert_eq!(removed["installed"], false);
-    assert!(removed["detail"].as_str().unwrap().contains("nothing to uninstall"), "{removed}");
 
     // The rest needs a real CA: skip when openssl is missing, the
     // same pattern as the certs unit tests.
@@ -406,6 +407,94 @@ fn trust_install_error_matches(message: &str) -> bool {
         || message.contains("privilege")
         || message.contains("elevated")
         || message.contains("not implemented")
+}
+
+/// A silent TLS peer must not wedge `proxy.stop`: a handshake
+/// task spawned after the shutdown signal used to wait forever
+/// (its `changed()` never fired), so `stop` never returned.
+/// Several attempts: one attempt only races the shutdown signal
+/// about half the time, so a single green run proves nothing.
+#[tokio::test]
+async fn silent_tls_peer_does_not_block_proxy_stop() {
+    if herd_daemon::runtimes::find_program("openssl", &herd_daemon::runtimes::path_dirs()).is_none()
+    {
+        eprintln!("skipping silent-TLS stop test: openssl not found");
+        return;
+    }
+    let base = std::env::temp_dir().join(format!("herd-tls-stop-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let config_dir = base.join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    let web = base.join("web");
+    fs::create_dir_all(web.join("public")).unwrap();
+    fs::write(web.join("public").join("index.html"), "static-marker-web").unwrap();
+    fs::write(web.join("package.json"), "{}").unwrap();
+
+    let state = DaemonState::load(&config_dir).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let serve_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        serve(listener, serve_state, "test-token".to_string()).await.unwrap();
+    });
+    let mut client = Client::connect(port).await;
+    client.ok("projects.link", json!({"path": web, "domain": "web"})).await;
+    client.ok("domains.secure", json!({"domain": "web.test"})).await;
+
+    for attempt in 0..8 {
+        let http_port = free_port().await;
+        let tls_port = free_port().await;
+        let started =
+            client.ok("proxy.start", json!({"port": http_port, "tls_port": tls_port})).await;
+        assert_eq!(started["running"], true, "attempt {attempt}: {started}");
+        // Burst silent peers on both listeners while stop runs,
+        // and hold them until stop returns: dropping a peer would
+        // unblock its handshake with an error and hide the hang.
+        // The burst keeps connections queued in the accept queue,
+        // so the accept loop's `select!` has a live accept branch
+        // racing the ready shutdown branch; a connection accepted
+        // after the shutdown signal is the one that used to hang
+        // the drain.
+        let flood = tokio::spawn(async move {
+            // Concurrent connects, so the SYNs land as one burst
+            // the accept loop needs real time to drain: a
+            // sequential flood is accepted as fast as it connects
+            // and leaves nothing queued at the shutdown moment.
+            let mut joins = tokio::task::JoinSet::new();
+            for i in 0..400 {
+                let port = if i % 2 == 0 { tls_port } else { http_port };
+                joins.spawn(async move { TcpStream::connect(("127.0.0.1", port)).await.ok() });
+            }
+            let mut held = Vec::new();
+            while let Some(joined) = joins.join_next().await {
+                if let Ok(Some(stream)) = joined {
+                    held.push(stream);
+                }
+            }
+            held
+        });
+        // Let the burst build a backlog before signalling stop.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let mut stop_client = Client::connect(port).await;
+        let stopped =
+            tokio::time::timeout(Duration::from_secs(8), stop_client.call("proxy.stop", json!({})))
+                .await;
+        let held = flood.await.unwrap();
+        let response = stopped
+            .unwrap_or_else(|_| panic!("attempt {attempt}: proxy.stop hung with silent TLS peers"));
+        drop(held);
+        assert!(response.error.is_none(), "attempt {attempt}: {:?}", response.error);
+        assert_eq!(response.result.unwrap()["running"], false, "attempt {attempt}");
+        assert!(
+            TcpStream::connect(("127.0.0.1", tls_port)).await.is_err(),
+            "attempt {attempt}: TLS port still open after stop"
+        );
+        assert!(
+            TcpStream::connect(("127.0.0.1", http_port)).await.is_err(),
+            "attempt {attempt}: HTTP port still open after stop"
+        );
+    }
+    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]

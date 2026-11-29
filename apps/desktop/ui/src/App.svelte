@@ -46,6 +46,12 @@
   let runtimes = $state<Runtime[]>([]);
   let services = $state<Service[]>([]);
   let domains = $state<Domain[]>([]);
+  // Per-list load failures, keyed by list name ('projects', 'runtimes',
+  // 'services', 'domains'). A list failing is NOT a disconnect: the
+  // daemon already answered daemon_status, so only that list is stale
+  // and the others keep their data. Shown with a retry, separately
+  // from `error`, which is reserved for a failed daemon_status.
+  let listErrors = $state<Record<string, string>>({});
   let scanPath = $state('');
   let parkPath = $state('');
   let linkPath = $state('');
@@ -219,6 +225,55 @@
   // can never stick true when a refreshLists() supersedes a refresh().
   let refreshGen = 0;
 
+  // Only a failed daemon_status means the daemon is gone. Clear the
+  // lists then: showing stale data for a dead daemon would be worse
+  // than showing none. A list failure never calls this.
+  function markDisconnected(e: unknown) {
+    connected = false;
+    daemonProtocol = '';
+    error = fail(e);
+    listErrors = {};
+    projects = [];
+    runtimes = [];
+    services = [];
+    domains = [];
+  }
+
+  // Fetch one list without throwing: a failure becomes a per-list
+  // error instead of wiping every list.
+  async function loadList<T>(
+    cmd: string,
+  ): Promise<{ ok: true; value: T } | { ok: false; error: string }> {
+    try {
+      return { ok: true, value: await invoke<T>(cmd) };
+    } catch (e) {
+      return { ok: false, error: fail(e) };
+    }
+  }
+
+  // Fetch all four lists independently. A list that loads replaces
+  // its data and clears its error; a list that fails keeps its old
+  // data and records its error for the retry banner.
+  async function loadLists(gen: number) {
+    const [p, r, s, d] = await Promise.all([
+      loadList<{ projects: Project[] }>('list_projects'),
+      loadList<{ runtimes: Runtime[] }>('list_runtimes'),
+      loadList<{ services: Service[] }>('list_services'),
+      loadList<{ domains: Domain[] }>('list_domains'),
+    ]);
+    if (gen !== refreshGen) return;
+    const next: Record<string, string> = {};
+    if (p.ok) projects = p.value.projects;
+    else next.projects = p.error;
+    if (r.ok) runtimes = r.value.runtimes;
+    else next.runtimes = r.error;
+    if (s.ok) services = s.value.services;
+    else next.services = s.error;
+    if (d.ok) domains = d.value.domains;
+    else next.domains = d.error;
+    listErrors = next;
+  }
+
   async function refresh() {
     const gen = ++refreshGen;
     loading = true;
@@ -228,26 +283,10 @@
       if (gen !== refreshGen) return;
       connected = true;
       daemonProtocol = status.protocol;
-      const [p, r, s, d] = await Promise.all([
-        invoke<{ projects: Project[] }>('list_projects'),
-        invoke<{ runtimes: Runtime[] }>('list_runtimes'),
-        invoke<{ services: Service[] }>('list_services'),
-        invoke<{ domains: Domain[] }>('list_domains'),
-      ]);
-      if (gen !== refreshGen) return;
-      projects = p.projects;
-      runtimes = r.runtimes;
-      services = s.services;
-      domains = d.domains;
+      await loadLists(gen);
     } catch (e) {
       if (gen !== refreshGen) return;
-      connected = false;
-      daemonProtocol = '';
-      error = fail(e);
-      projects = [];
-      runtimes = [];
-      services = [];
-      domains = [];
+      markDisconnected(e);
     } finally {
       if (gen === refreshGen) loading = false;
     }
@@ -286,26 +325,17 @@
   async function refreshLists() {
     const gen = ++refreshGen;
     try {
-      const [p, r, s, d] = await Promise.all([
-        invoke<{ projects: Project[] }>('list_projects'),
-        invoke<{ runtimes: Runtime[] }>('list_runtimes'),
-        invoke<{ services: Service[] }>('list_services'),
-        invoke<{ domains: Domain[] }>('list_domains'),
-      ]);
+      // Connectivity is decided by daemon_status alone. A list
+      // failing after a successful status keeps the old lists and
+      // records a per-list error; only a failed status disconnects.
+      const status = await invoke<{ protocol: string; version: string }>('daemon_status');
       if (gen !== refreshGen) return;
-      projects = p.projects;
-      runtimes = r.runtimes;
-      services = s.services;
-      domains = d.domains;
+      connected = true;
+      daemonProtocol = status.protocol;
+      await loadLists(gen);
     } catch (e) {
       if (gen !== refreshGen) return;
-      connected = false;
-      daemonProtocol = '';
-      error = fail(e);
-      projects = [];
-      runtimes = [];
-      services = [];
-      domains = [];
+      markDisconnected(e);
     } finally {
       if (gen === refreshGen) loading = false;
     }
@@ -470,6 +500,16 @@
         <div class="banner banner-error">
           <div class="banner-body">
             <div><strong>Something went wrong.</strong><span>{error}</span></div>
+          </div>
+        </div>
+      {/if}
+      {#if Object.keys(listErrors).length > 0}
+        <div class="banner banner-error">
+          <div class="banner-body">
+            <div><strong>Some lists failed to load.</strong><span>{Object.entries(listErrors).map(([k, v]) => `${k}: ${v}`).join(' · ')}</span></div>
+          </div>
+          <div class="banner-actions">
+            <button class="btn-secondary" onclick={refreshLists} disabled={loading}>Retry lists</button>
           </div>
         </div>
       {/if}
@@ -763,7 +803,7 @@
             <table class="data-table">
               <thead><tr><th>Domain</th><th>Project</th><th>SSL</th><th>Expires</th><th>Action</th></tr></thead>
               <tbody>
-                {#each domains as d (d.domain)}
+                {#each domains as d (`${d.domain} ${d.project}`)}
                   <tr>
                     <td><strong>{d.domain}</strong></td>
                     <td class="mono-cell">{d.project}</td>
@@ -864,7 +904,7 @@
                 {#if domains.length === 0}
                   <p class="panel-sub">No domains configured yet.</p>
                 {:else}
-                  {#each domains as d (d.domain)}
+                  {#each domains as d (`${d.domain} ${d.project}`)}
                     <div class="kv-row"><span class="kv-key mono">{d.domain}</span><span class="kv-val">{d.secured ? 'Secured' : 'Not secured'}</span></div>
                   {/each}
                 {/if}

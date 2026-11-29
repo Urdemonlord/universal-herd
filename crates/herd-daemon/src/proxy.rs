@@ -233,7 +233,11 @@ fn resolve_static(docroot: &Path, path: &str) -> Option<PathBuf> {
     // files from outside the project.
     let docroot = std::fs::canonicalize(docroot).ok()?;
     let resolved = std::fs::canonicalize(&file).ok()?;
-    if resolved.starts_with(&docroot) { Some(file) } else { None }
+    // Return the canonical path that was checked, not the
+    // pre-check path: a directory symlink swapped between the
+    // check above and the later read would otherwise serve a
+    // file the check never saw.
+    if resolved.starts_with(&docroot) { Some(resolved) } else { None }
 }
 
 /// Resolve one request against the computed routes. When several
@@ -284,6 +288,18 @@ pub async fn current_routes(state: &DaemonState) -> Vec<RouteInfo> {
     compute_routes(&snapshot, &running)
 }
 
+/// How long `ProxyHandle::stop` waits for accepted connections
+/// to finish their graceful shutdown before cancelling whatever
+/// is left. A silent TLS peer or a hung upstream must not wedge
+/// `proxy.stop` forever; 5s is enough for a local dev proxy's
+/// in-flight requests to finish.
+pub const PROXY_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// How long one TLS handshake may take before it is abandoned.
+/// Without this a peer that connects and says nothing holds its
+/// handshake task (and therefore `proxy.stop`) forever.
+pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// How many consecutive accept errors the listener tolerates before
 /// it is declared terminated. Accept errors on a bound listener are
 /// usually transient (fd exhaustion), so they are retried with
@@ -327,9 +343,11 @@ impl ProxyHandle {
 
     /// Signal the accept loops to stop, wait for them to finish,
     /// then wait for every accepted connection to finish its
-    /// graceful shutdown. `stop` does not return while a connection
-    /// is still serving: a client with an open keep-alive connection
-    /// cannot send another request after `stop` returns.
+    /// graceful shutdown, but only up to `PROXY_SHUTDOWN_GRACE`:
+    /// after that the remaining tasks are cancelled instead of
+    /// holding `stop` (and the `proxy.stop` RPC) forever. A client
+    /// with an open keep-alive connection cannot send another
+    /// request after `stop` returns.
     pub async fn stop(self) {
         let _ = self.shutdown.send(true);
         let _ = self.task.await;
@@ -337,7 +355,15 @@ impl ProxyHandle {
             let _ = tls_task.await;
         }
         let mut connections = self.connections.lock().await;
-        while connections.join_next().await.is_some() {}
+        let drained = tokio::time::timeout(PROXY_SHUTDOWN_GRACE, async {
+            while connections.join_next().await.is_some() {}
+        })
+        .await;
+        if drained.is_err() {
+            // Grace period over: cancel whatever is left (a silent
+            // TLS peer, a hung upstream) instead of waiting forever.
+            connections.abort_all();
+        }
     }
 }
 
@@ -460,6 +486,13 @@ async fn accept_loop(
     let mut shutdown_rx = shutdown_tx.subscribe();
     let mut consecutive_errors = 0u32;
     loop {
+        // Reap finished connection tasks while serving, so the
+        // set does not grow for the lifetime of the proxy: `stop`
+        // used to be the only place `join_next` ran.
+        {
+            let mut conns = connections.lock().await;
+            while conns.try_join_next().is_some() {}
+        }
         tokio::select! {
             _ = shutdown_rx.changed() => break,
             accepted = listener.accept() => {
@@ -489,11 +522,24 @@ async fn accept_loop(
                                 let conns = Arc::clone(&connections);
                                 let conns_inner = Arc::clone(&conns);
                                 conns.lock().await.spawn(async move {
+                                    // The shutdown signal may have
+                                    // arrived between accept and
+                                    // subscribe: `subscribe()` marks
+                                    // the current value seen, so a
+                                    // `changed()` wait would never
+                                    // fire for it. Check the value
+                                    // first, before waiting on it.
+                                    if *conn_shutdown.borrow() {
+                                        return;
+                                    }
                                     let tls_stream = tokio::select! {
                                         _ = conn_shutdown.changed() => return,
-                                        accepted = acceptor.accept(stream) => match accepted {
-                                            Ok(stream) => stream,
-                                            Err(error) => {
+                                        accepted = tokio::time::timeout(
+                                            TLS_HANDSHAKE_TIMEOUT,
+                                            acceptor.accept(stream),
+                                        ) => match accepted {
+                                            Ok(Ok(stream)) => stream,
+                                            Ok(Err(error)) => {
                                                 // A failed handshake is
                                                 // a client error (wrong
                                                 // SNI, plain HTTP on the
@@ -505,6 +551,15 @@ async fn accept_loop(
                                                 // would let a port scan
                                                 // kill the proxy.
                                                 tracing::debug!(%error, "tls handshake failed");
+                                                return;
+                                            }
+                                            Err(_) => {
+                                                // A peer that connects
+                                                // and says nothing must
+                                                // not hold this task
+                                                // (and `proxy.stop`)
+                                                // forever.
+                                                tracing::debug!("tls handshake timed out");
                                                 return;
                                             }
                                         },
@@ -553,6 +608,14 @@ async fn serve_connection(
     connections: Arc<Mutex<JoinSet<()>>>,
 ) {
     connections.lock().await.spawn(async move {
+        // Same missed-signal trap as the TLS handshake below:
+        // this receiver may have subscribed after the shutdown
+        // signal was sent, in which case `changed()` below would
+        // never fire and the connection would wait forever for
+        // request bytes that never come. Check the value first.
+        if *conn_shutdown.borrow() {
+            return;
+        }
         let mut conn = Box::pin(http1::Builder::new().serve_connection(
             TokioIo::new(stream),
             service_fn(move |req| handle_request(Arc::clone(&http), req)),
@@ -953,11 +1016,13 @@ mod tests {
         }];
         assert_eq!(
             resolve_route("static.test", "/", &routes),
-            ResolvedRoute::Static { file: docroot.join("index.html") }
+            ResolvedRoute::Static { file: fs::canonicalize(docroot.join("index.html")).unwrap() }
         );
         assert_eq!(
             resolve_route("static.test", "/docs/", &routes),
-            ResolvedRoute::Static { file: docroot.join("docs").join("index.html") }
+            ResolvedRoute::Static {
+                file: fs::canonicalize(docroot.join("docs").join("index.html")).unwrap()
+            }
         );
         // Traversal escapes the docroot: placeholder, never the file.
         assert_eq!(
@@ -1019,7 +1084,9 @@ mod tests {
         }];
         assert_eq!(
             resolve_route("static.test", "/hello%20world.html", &routes),
-            ResolvedRoute::Static { file: docroot.join("hello world.html") }
+            ResolvedRoute::Static {
+                file: fs::canonicalize(docroot.join("hello world.html")).unwrap()
+            }
         );
         // Encoded traversal must be caught after decoding.
         assert_eq!(
@@ -1068,7 +1135,7 @@ mod tests {
         // A real file inside the docroot still serves.
         assert_eq!(
             resolve_route("static.test", "/real.txt", &routes),
-            ResolvedRoute::Static { file: docroot.join("real.txt") }
+            ResolvedRoute::Static { file: fs::canonicalize(docroot.join("real.txt")).unwrap() }
         );
         fs::remove_dir_all(dir).unwrap();
     }

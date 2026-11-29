@@ -47,8 +47,13 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 2
 fi
 
-# Parse pakem.yaml into lines of "name<TAB>command", in canonical order.
+# Parse pakem.yaml into lines of "name<TAB>base64(command)", in
+# canonical order. The command is base64-encoded, not printed raw:
+# a multiline command (`test: |` with several lines) must stay one
+# record, otherwise its later lines would be read back as new
+# checks. Decoding happens in the loop below, on fd 3.
 CHECKS="$(python3 - "$PAKEM_FILE" <<'PYEOF'
+import base64
 import sys
 try:
     import yaml
@@ -83,7 +88,8 @@ for name in ("test", "lint", "format", "build"):
     if not isinstance(cmd, str) or not cmd.strip():
         print(f"FAIL: checks.{name} must be a non-empty command string", file=sys.stderr)
         sys.exit(2)
-    print(f"{name}\t{cmd.strip()}")
+    encoded = base64.b64encode(cmd.strip().encode("utf-8")).decode("ascii")
+    print(f"{name}\t{encoded}")
 PYEOF
 )"
 PARSE_STATUS=$?
@@ -104,10 +110,15 @@ echo "---"
 FAILED=0
 PASSED=0
 cd "$PROJECT_DIR" || exit 2
-while IFS="$(printf '\t')" read -r name cmd; do
+# Records come in on fd 3, not stdin: a check command inherits
+# stdin, so reading records from stdin would let a command like
+# `cat >/dev/null` swallow the following records and silently skip
+# checks. Checks run with stdin from /dev/null for the same reason.
+while IFS="$(printf '\t')" read -r name encoded <&3; do
   [ -z "$name" ] && continue
+  cmd="$(printf '%s' "$encoded" | base64 -d)"
   echo "run [$name]: $cmd"
-  if bash -c "$cmd"; then
+  if bash -c "$cmd" </dev/null; then
     echo "PASS [$name]"
     PASSED=$((PASSED + 1))
   else
@@ -115,9 +126,7 @@ while IFS="$(printf '\t')" read -r name cmd; do
     FAILED=$((FAILED + 1))
   fi
   echo "---"
-done <<EOF
-$CHECKS
-EOF
+done 3<<<"$CHECKS"
 
 echo "pakem-check: $PASSED passed, $FAILED failed"
 if [ "$FAILED" -gt 0 ]; then

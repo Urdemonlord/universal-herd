@@ -481,24 +481,50 @@ async fn dns_answers_forward_and_doctor() {
 /// there is no resolvectl, so install fails -32010 with a clear
 /// message. On a machine with systemd-resolved it may succeed
 /// instead; either way the result is a shaped answer, never a
-/// crash.
+/// crash. The install outcome is recorded: when install succeeded,
+/// the resolver IS registered, so an uninstall error must fail the
+/// test (with the error shown) instead of passing on -32010, which
+/// would leave the registration behind (CodeRabbit PR #13, #27).
 async fn live_install_uninstall(client: &mut Client) {
     let install = client.call("dns.install", json!({})).await;
-    match install.error {
+    let installed = match install.error {
         Some(error) => {
             assert_eq!(error.code, -32010, "{}", error.message);
             assert!(install_error_matches(&error.message), "{}", error.message);
+            false
         }
         None => {
             assert_eq!(install.result.unwrap()["installed"], true);
+            true
         }
-    }
+    };
     let uninstall = client.call("dns.uninstall", json!({})).await;
     match uninstall.error {
-        Some(error) => assert_eq!(error.code, -32010, "{}", error.message),
+        Some(error) => {
+            if let Err(report) = check_live_uninstall(installed, Some(&error.message)) {
+                panic!("{report}");
+            }
+            assert_eq!(error.code, -32010, "{}", error.message);
+        }
         None => {
             assert_eq!(uninstall.result.unwrap()["installed"], false);
         }
+    }
+}
+
+/// Whether a live `dns.uninstall` outcome may be accepted, given
+/// the recorded `dns.install` outcome. When install failed
+/// (-32010, e.g. no privilege / no resolvectl) nothing was
+/// registered, so an uninstall error is expected too. When install
+/// succeeded, an uninstall error means the resolver registration
+/// is left behind: that must fail the test loudly, with the error
+/// shown, instead of passing on the -32010 code alone.
+fn check_live_uninstall(installed: bool, uninstall_error: Option<&str>) -> Result<(), String> {
+    match (installed, uninstall_error) {
+        (true, Some(message)) => Err(format!(
+            "dns.uninstall failed after a successful dns.install; resolver registration may be left behind: {message}"
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -525,4 +551,21 @@ fn install_error_message_matches_every_platform() {
     ));
     assert!(install_error_matches("`ip` (iproute2) was not found on this machine"));
     assert!(!install_error_matches("something else went wrong"));
+}
+
+/// Outcome table for the live install/uninstall sequence (#27):
+/// the uninstall error is only acceptable when the install itself
+/// failed and nothing was registered.
+#[test]
+fn live_uninstall_outcome_table() {
+    // Install failed, uninstall failed: nothing was ever registered.
+    assert!(check_live_uninstall(false, Some("resolvectl was not found")).is_ok());
+    // Install succeeded, uninstall failed: the registration is left
+    // behind, so the test must fail and show the error.
+    let err = check_live_uninstall(true, Some("resolvectl revert failed")).unwrap_err();
+    assert!(err.contains("resolvectl revert failed"), "{err}");
+    assert!(err.contains("left behind"), "{err}");
+    // A successful uninstall is fine whatever the install did.
+    assert!(check_live_uninstall(true, None).is_ok());
+    assert!(check_live_uninstall(false, None).is_ok());
 }

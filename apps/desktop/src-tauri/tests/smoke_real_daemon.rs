@@ -5,7 +5,7 @@
 //!
 //! The test is self-contained and cleans up after itself: it parks and
 //! links one throwaway project under `target/test-workspace/demo-app`,
-//! creates one `sleep` service, then unlinks, unparks, removes the
+//! creates one sleeper service, then unlinks, unparks, removes the
 //! service, and kills the daemon it started. The daemon must NOT be
 //! running before this test starts; the test fails loudly if it is.
 
@@ -33,7 +33,15 @@ struct DaemonGuard {
 
 impl Drop for DaemonGuard {
     fn drop(&mut self) {
+        // `kill` does not exist on Windows; `taskkill` is the
+        // equivalent there. The guard is the panic-path safety
+        // net, so either way a failure is ignored.
+        #[cfg(unix)]
         let _ = std::process::Command::new("kill").arg(self.pid.to_string()).status();
+        #[cfg(windows)]
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/PID", &self.pid.to_string()])
+            .status();
     }
 }
 
@@ -124,9 +132,12 @@ async fn desktop_commands_against_real_daemon() {
 
     // Service lifecycle through the Tauri commands (create/remove go
     // through the client directly; the desktop has no create UI yet).
+    // The sleeper is per-platform (`sleep` on Unix, `ping.exe` on
+    // Windows): neither `sleep` nor `kill` exists on Windows.
+    let (sleeper_cmd, sleeper_args) = herd_daemon::supervisor::sleeper_command();
     client::call(
         "services.create",
-        json!({"name": "smoke-sleep", "command": "sleep", "args": ["120"]}),
+        json!({"name": "smoke-sleep", "command": sleeper_cmd, "args": sleeper_args}),
     )
     .await
     .expect("services.create failed");

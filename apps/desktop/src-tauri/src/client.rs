@@ -19,6 +19,11 @@ use tokio::time::timeout;
 /// How long to wait for the daemon TCP connect before giving up.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// How long to wait for the daemon's response after sending the
+/// request. Same bound as the connect: a silent daemon must not hold
+/// the app open forever (`lib.rs` blocks on this call at exit).
+pub const RESPONSE_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Call a daemon method with the token read from `daemon.token`.
 pub async fn call(method: &str, params: Value) -> Result<Value> {
     let token = herd_daemon::read_token()
@@ -52,7 +57,13 @@ pub async fn call_at(method: &str, params: Value, token: &str, addr: (&str, u16)
     bytes.push(b'\n');
     stream.write_all(&bytes).await?;
     let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).await?;
+    let mut reader = BufReader::new(stream);
+    timeout(RESPONSE_TIMEOUT, reader.read_line(&mut line))
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("timed out waiting for a response from the Herd daemon after 3 seconds")
+        })?
+        .context("failed to read the daemon response")?;
     let response: Response = serde_json::from_str(&line)?;
     if let Some(error) = response.error {
         anyhow::bail!("daemon error {}: {}", error.code, error.message);
@@ -130,5 +141,27 @@ mod tests {
         let error =
             call_at("system.status", json!({}), "test-token", ("127.0.0.1", 1)).await.unwrap_err();
         assert!(error.to_string().contains("is it running?"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn silent_daemon_times_out_waiting_for_response() {
+        // A daemon that accepts and reads the request but never replies
+        // must not hold the caller forever: exit blocks on this call.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let mut lines = BufReader::new(stream).lines();
+                // Read the request, then stay silent.
+                let _ = lines.next_line().await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+        let start = std::time::Instant::now();
+        let error = call_at("system.status", json!({}), "test-token", ("127.0.0.1", port))
+            .await
+            .unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(10), "call hung past the timeout");
+        assert!(error.to_string().contains("timed out waiting for a response"), "{error}");
     }
 }

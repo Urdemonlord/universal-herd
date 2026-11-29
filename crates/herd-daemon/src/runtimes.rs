@@ -104,7 +104,6 @@ pub fn resolve_command(program: &str) -> Option<PathBuf> {
 /// Directories of the current `PATH`, in order.
 pub fn path_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    #[cfg(test)]
     dirs.extend(TEST_PATH_PREPEND.lock().unwrap().iter().cloned());
     dirs.extend(
         std::env::var_os("PATH")
@@ -127,15 +126,18 @@ pub fn path_dirs() -> Vec<PathBuf> {
 /// binaries, and only `ip`/`resolvectl` resolve to the fakes.
 /// The shim tests hold their lock while the prepend is set, so
 /// two shim tests never interleave overrides.
-#[cfg(test)]
+///
+/// This is intentionally NOT `#[cfg(test)]`: integration tests
+/// link the library built without `cfg(test)`, so a test-only
+/// gate would hide these functions from exactly the tests that
+/// need them. The prepend is empty by default, so production
+/// behavior is unchanged.
 static TEST_PATH_PREPEND: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
-#[cfg(test)]
 pub fn set_test_path_prepend(dirs: Vec<PathBuf>) {
     *TEST_PATH_PREPEND.lock().unwrap() = dirs;
 }
 
-#[cfg(test)]
 pub fn clear_test_path_prepend() {
     TEST_PATH_PREPEND.lock().unwrap().clear();
 }
@@ -186,29 +188,119 @@ fn run_version(spec: &RuntimeSpec, binary: &Path) -> Option<String> {
     extract_version(&text)
 }
 
+/// Drain one pipe on a worker thread, sending each chunk as it
+/// arrives, so the parent can use output even when a helper that
+/// inherited the pipe is still alive past the child's exit (no EOF
+/// then, and a plain `read_to_end` would block forever).
+fn drain_pipe<R: io::Read + Send + 'static>(mut pipe: R, tx: mpsc::Sender<Vec<u8>>) {
+    let mut buf = [0u8; 8192];
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+/// Collect everything a drain thread sent, until it finishes (sender
+/// dropped at EOF) or the grace period runs out. The grace only bites
+/// when a helper holds the pipe open; a normal exit closes the pipe
+/// at once, so the common case costs nothing.
+fn collect_drain(rx: mpsc::Receiver<Vec<u8>>, grace: Duration) -> Vec<u8> {
+    let mut out = Vec::new();
+    let deadline = std::time::Instant::now() + grace;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok(chunk) => out.extend_from_slice(&chunk),
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    out
+}
+
+/// Kill the whole probe process group (Unix) or the direct child
+/// (other platforms, where std has no process-group API). The child
+/// is spawned as its own group leader, so the group is exactly the
+/// probe's tree: the version binary plus any helper it spawned that
+/// inherited the pipes.
+#[cfg(unix)]
+fn kill_probe_tree(child: &mut std::process::Child) {
+    let pid = child.id();
+    // SAFETY: `kill` with a negative pid targets a process group;
+    // both arguments are plain integers, no pointers are involved.
+    unsafe {
+        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+    }
+    let _ = child.kill();
+}
+
+#[cfg(not(unix))]
+fn kill_probe_tree(child: &mut std::process::Child) {
+    // No process-group API in std on this platform: the direct child
+    // dies, but a helper holding the pipes can survive; the drain
+    // grace in `run_version_child` still bounds the wait.
+    let _ = child.kill();
+}
+
 /// Run a version command with a hard deadline. The child is spawned
-/// with an explicit handle (not `Command::output`, which waits
-/// forever): on timeout it is killed and reaped before returning, so
-/// a hanging binary cannot leak a thread and a process per probe.
+/// in its own process group with both pipes drained on worker threads
+/// while the parent waits: `wait_with_output` waits for EOF, which
+/// never comes while a helper that inherited stdout is still alive,
+/// even after the version binary itself exited. On timeout the whole
+/// group is killed and reaped before returning, so a hanging binary
+/// cannot leak a thread and a process per probe. A helper that
+/// outlives a normal exit is killed with the group too, so the
+/// drains finish and the version is returned instead of timing out.
 fn run_version_child(binary: &Path, args: &[String]) -> io::Result<std::process::Output> {
     use std::process::Stdio;
-    let mut child =
-        Command::new(binary).args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let mut command = Command::new(binary);
+    command.args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn()?;
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    if let Some(stdout) = child.stdout.take() {
+        std::thread::spawn(move || drain_pipe(stdout, stdout_tx));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        std::thread::spawn(move || drain_pipe(stderr, stderr_tx));
+    }
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
+    let status = loop {
         match child.try_wait()? {
-            Some(_) => break,
+            Some(status) => break Some(status),
             None => {
                 if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
+                    kill_probe_tree(&mut child);
                     let _ = child.wait();
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "version probe timed out"));
+                    break None;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
+    };
+    // The direct child is gone, but a helper may still hold a pipe:
+    // on Unix the group kill ends it, so the drains finish; on other
+    // platforms the grace in `collect_drain` bounds the wait. (On
+    // timeout the group is already dead, so this is a no-op.)
+    kill_probe_tree(&mut child);
+    let stdout = collect_drain(stdout_rx, Duration::from_secs(1));
+    let stderr = collect_drain(stderr_rx, Duration::from_secs(1));
+    match status {
+        Some(status) => Ok(std::process::Output { status, stdout, stderr }),
+        None => Err(io::Error::new(io::ErrorKind::TimedOut, "version probe timed out")),
     }
-    child.wait_with_output()
 }
 
 /// Detect installed runtimes by running each known binary's version
@@ -489,6 +581,53 @@ mod tests {
         // left, which also rules out an unreaped zombie.
         let pid: u32 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
         assert!(!Path::new(&format!("/proc/{pid}")).exists(), "hanging child {pid} still alive");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn version_probe_returns_despite_grandchild_holding_stdout() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir()
+            .join(format!("herd-runtime-test-grandchild-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("grandchild.pid");
+        let script = dir.join("wrapper");
+        // The wrapper prints its version and exits at once, but a
+        // backgrounded `sleep` inherits stdout, so the pipe never
+        // reaches EOF until the sleep dies. The old `wait_with_output`
+        // waited for that EOF (30 s) and the probe timed out even
+        // though the version was already printed.
+        fs::write(
+            &script,
+            format!("#!/bin/sh\nsleep 30 & echo $! > {}\necho v1.2.3\n", pid_file.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let spec = RuntimeSpec {
+            name: "wrap",
+            display: "Wrap",
+            binary: "wrapper",
+            version_args: &["--version"],
+        };
+        let start = std::time::Instant::now();
+        assert_eq!(run_version(&spec, &script).as_deref(), Some("1.2.3"));
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_secs(10), "probe took {elapsed:?}");
+        // The grandchild must be gone: the probe killed its group.
+        // Poll briefly: the SIGKILL lands at once, but init reaping
+        // the zombie can lag a tick under load.
+        let pid: u32 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        let mut gone = false;
+        for _ in 0..50 {
+            if !Path::new(&format!("/proc/{pid}")).exists() {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(gone, "grandchild {pid} survived the probe");
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -494,6 +494,28 @@ fn remove_dummy_link() -> Result<String, String> {
     Ok("removed the herd-dns dummy link".into())
 }
 
+/// Re-read the resolvectl settings just written and check they
+/// actually took: a `resolvectl dns/domain` that reports success
+/// but is not visible back is not a working registration, and
+/// install must say so instead of claiming success. (A real
+/// end-to-end lookup still needs a linked domain and a running
+/// DNS server; `system.doctor` probes that separately.)
+#[cfg(target_os = "linux")]
+fn verify_resolver_registration() -> Result<(), String> {
+    let dns = run_command("resolvectl", &["dns", DUMMY_LINK])
+        .map_err(|error| format!("cannot verify the resolver registration: {error}"))?;
+    let domains = run_command("resolvectl", &["domain", DUMMY_LINK])
+        .map_err(|error| format!("cannot verify the resolver registration: {error}"))?;
+    if resolvectl_lists(&dns, "127.0.0.1") && resolvectl_lists(&domains, "~test") {
+        Ok(())
+    } else {
+        Err(format!(
+            "resolvectl did not report the registration back (dns: {dns:?}, domain: {domains:?}); \
+            inspect it with `resolvectl dns {DUMMY_LINK}` and `resolvectl domain {DUMMY_LINK}`"
+        ))
+    }
+}
+
 /// Register the OS resolver so `*.test` queries reach this
 /// daemon's DNS server on 127.0.0.1:53. This only registers the
 /// resolver; it does not start the DNS server (run `herd dns
@@ -532,6 +554,7 @@ pub fn install_resolver() -> Result<(ResolverMethod, String), String> {
                 `sudo resolvectl domain {DUMMY_LINK} ~test` yourself"
             )
         })?;
+        verify_resolver_registration()?;
         Ok((
             ResolverMethod::Resolvectl,
             format!("resolvectl dns {DUMMY_LINK} 127.0.0.1; resolvectl domain {DUMMY_LINK} ~test"),
@@ -546,7 +569,21 @@ pub fn install_resolver() -> Result<(ResolverMethod, String), String> {
                 or run `sudo mkdir -p /etc/resolver && sudo sh -c 'printf \"nameserver 127.0.0.1\\n\" > /etc/resolver/test'` yourself"
             ));
         }
-        if let Err(error) = std::fs::write(dir.join("test"), "nameserver 127.0.0.1\n") {
+        // Never overwrite a resolver file that belongs to
+        // someone else: a foreign `/etc/resolver/test` may route
+        // `.test` to another DNS server, and clobbering it would
+        // break that setup silently.
+        let path = dir.join("test");
+        if let Ok(existing) = std::fs::read_to_string(&path)
+            && !resolver_file_is_herd(&existing)
+        {
+            return Err(
+                "/etc/resolver/test already exists and does not belong to Herd; refusing to \
+                overwrite it. Back it up or remove it yourself, then retry `herd dns install`"
+                    .into(),
+            );
+        }
+        if let Err(error) = std::fs::write(&path, "nameserver 127.0.0.1\n") {
             return Err(format!(
                 "cannot write /etc/resolver/test: {error}. Registration needs privilege: run as root, \
                 or run `sudo mkdir -p /etc/resolver && sudo sh -c 'printf \"nameserver 127.0.0.1\\n\" > /etc/resolver/test'` yourself"
@@ -660,6 +697,17 @@ pub fn uninstall_resolver() -> Result<(ResolverMethod, String), String> {
     #[cfg(target_os = "macos")]
     {
         let path = std::path::Path::new("/etc/resolver/test");
+        // Only ever delete a file Herd owns: a foreign resolver
+        // file must survive uninstall, and say so, instead of
+        // being removed without a trace.
+        if let Ok(existing) = std::fs::read_to_string(path)
+            && !resolver_file_is_herd(&existing)
+        {
+            return Ok((
+                ResolverMethod::EtcResolver,
+                "/etc/resolver/test belongs to another resolver; left in place".into(),
+            ));
+        }
         match macos_uninstall_outcome(std::fs::remove_file(path)) {
             Ok(removed) => {
                 let _ = run_command("killall", &["-HUP", "mDNSResponder"]);
@@ -731,6 +779,29 @@ fn resolvectl_lists(output: &str, expected: &str) -> bool {
         .split_once(':')
         .map(|(_, values)| values.split_whitespace().any(|value| value == expected))
         .unwrap_or(false)
+}
+
+/// True when an `/etc/resolver/test` file holds only Herd's own
+/// entry: every active line is `nameserver 127.0.0.1` (blank lines
+/// and comments ignored). A file with any other nameserver, or any
+/// other directive, belongs to another resolver and must never be
+/// overwritten or deleted by Herd. Pure over the text so it is
+/// unit-testable without the file.
+#[cfg(any(test, target_os = "macos"))]
+fn resolver_file_is_herd(text: &str) -> bool {
+    let mut saw_herd_line = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line == "nameserver 127.0.0.1" {
+            saw_herd_line = true;
+        } else {
+            return false;
+        }
+    }
+    saw_herd_line
 }
 
 /// True when an `/etc/resolver/test` file routes `.test` to this
@@ -1047,6 +1118,21 @@ mod tests {
     }
 
     #[test]
+    fn resolver_file_ownership_is_herd_only() {
+        assert!(resolver_file_is_herd("nameserver 127.0.0.1\n"));
+        assert!(resolver_file_is_herd("# herd\nnameserver 127.0.0.1\n"));
+        // A foreign nameserver, a lookalike address, or any other
+        // directive makes the file someone else's, even next to a
+        // Herd line.
+        assert!(!resolver_file_is_herd("nameserver 127.0.0.10\n"));
+        assert!(!resolver_file_is_herd("nameserver 8.8.8.8\n"));
+        assert!(!resolver_file_is_herd("nameserver 127.0.0.1\nnameserver 8.8.8.8\n"));
+        assert!(!resolver_file_is_herd("nameserver 127.0.0.1\nport 53\n"));
+        assert!(!resolver_file_is_herd(""));
+        assert!(!resolver_file_is_herd("# only a comment\n"));
+    }
+
+    #[test]
     fn explicit_child_link_beats_parent() {
         let child_links = vec![
             Link { path: "/srv/app".into(), domain: "app.test".into() },
@@ -1266,6 +1352,15 @@ mod tests {
                 Self::new_inner(link_exists, None)
             }
 
+            /// A shim whose `resolvectl dns|domain` queries
+            /// answer nothing, so the post-install verification
+            /// sees no registration.
+            fn new_with_bad_verify() -> Self {
+                let shims = Self::new_inner(false, None);
+                std::fs::write(shims.dir.join("bad-verify"), "").unwrap();
+                shims
+            }
+
             /// A shim whose `ip link show` fails with an error
             /// that is not the missing-device signal (a netlink
             /// error, no permission, ...).
@@ -1308,8 +1403,13 @@ mod tests {
                 std::fs::write(
                     dir.join("resolvectl"),
                     format!(
-                        "#!/bin/sh\necho \"resolvectl $*\" >> \"{log}\"\nexit 0\n",
-                        log = log.display()
+                        "#!/bin/sh\necho \"resolvectl $*\" >> \"{log}\"\n\
+                        if [ ! -f \"{dir}/bad-verify\" ]; then\n  \
+                        if [ \"$1\" = dns ] && [ $# -eq 2 ]; then echo \"Link 2 (herd-dns): 127.0.0.1\"; fi\n  \
+                        if [ \"$1\" = domain ] && [ $# -eq 2 ]; then echo \"Link 2 (herd-dns): ~test\"; fi\nfi\n\
+                        exit 0\n",
+                        log = log.display(),
+                        dir = dir.display()
                     ),
                 )
                 .unwrap();
@@ -1347,6 +1447,8 @@ mod tests {
                     "ip link set herd-dns up",
                     "resolvectl dns herd-dns 127.0.0.1",
                     "resolvectl domain herd-dns ~test",
+                    "resolvectl dns herd-dns",
+                    "resolvectl domain herd-dns",
                 ]
             );
             assert!(detail.contains("herd-dns"), "{detail}");
@@ -1367,9 +1469,33 @@ mod tests {
                     "ip link set herd-dns up",
                     "resolvectl dns herd-dns 127.0.0.1",
                     "resolvectl domain herd-dns ~test",
+                    "resolvectl dns herd-dns",
+                    "resolvectl domain herd-dns",
                 ]
             );
             assert!(detail.contains("herd-dns"), "{detail}");
+        }
+
+        #[test]
+        fn install_fails_when_resolvectl_does_not_report_back() {
+            // The set commands succeed, but the verification
+            // queries see nothing: install must fail loudly
+            // instead of claiming a registration it cannot see.
+            let shims = Shims::new_with_bad_verify();
+            let error = install_resolver().expect_err("install with silent resolvectl");
+            assert!(error.contains("did not report the registration back"), "{error}");
+            assert_eq!(
+                shims.calls(),
+                [
+                    "ip link show herd-dns",
+                    "ip link add herd-dns type dummy",
+                    "ip link set herd-dns up",
+                    "resolvectl dns herd-dns 127.0.0.1",
+                    "resolvectl domain herd-dns ~test",
+                    "resolvectl dns herd-dns",
+                    "resolvectl domain herd-dns",
+                ]
+            );
         }
 
         #[test]

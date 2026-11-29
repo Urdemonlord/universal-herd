@@ -58,12 +58,46 @@ impl Client {
     }
 }
 
-fn looks_like_version(v: &str) -> bool {
-    v.contains('.') && v.chars().next().is_some_and(|c| c.is_ascii_digit())
-}
-
 fn openssl_present() -> bool {
     std::process::Command::new("openssl").arg("version").output().is_ok()
+}
+
+/// Fake `node` / `python3` binaries that print fixed versions,
+/// visible to the daemon through the test-only PATH prepend.
+/// The pin tests must not depend on the host having Node.js or
+/// Python installed: on a Rust-only machine the old test failed
+/// before exercising any pin behavior. The guard clears the
+/// prepend when it drops, so a panic cannot leak the fixture
+/// into another test in this binary.
+#[cfg(unix)]
+struct FakeRuntimes {
+    dir: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl FakeRuntimes {
+    fn install(base: &std::path::Path) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = base.join("fakebin");
+        fs::create_dir_all(&dir).unwrap();
+        for (name, output) in [("node", "v24.22.1"), ("python3", "Python 3.12.3")] {
+            let path = dir.join(name);
+            fs::write(&path, format!("#!/bin/sh\necho {output}\n")).unwrap();
+            let mut perms = fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&path, perms).unwrap();
+        }
+        herd_daemon::runtimes::set_test_path_prepend(vec![dir.clone()]);
+        Self { dir }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FakeRuntimes {
+    fn drop(&mut self) {
+        herd_daemon::runtimes::clear_test_path_prepend();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
 }
 
 #[tokio::test]
@@ -75,6 +109,11 @@ async fn g2_runtime_pin_and_g3_local_https() {
     let web = base.join("web");
     fs::create_dir_all(&web).unwrap();
     fs::write(web.join("package.json"), "{}").unwrap();
+    // Fake runtimes (Unix only): the versioned-pin assertions
+    // below need a detected runtime, and the host may not have
+    // one. The fixture stays live for the whole test.
+    #[cfg(unix)]
+    let _fake_runtimes = FakeRuntimes::install(&base);
 
     let state = DaemonState::load(&config_dir).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -88,62 +127,73 @@ async fn g2_runtime_pin_and_g3_local_https() {
     let status = client.ok("system.status", json!({})).await;
     assert_eq!(status["protocol"], "1.6");
 
-    // G2: runtimes.list reports the real runtimes on this machine.
+    // G2: `runtimes.list` reports detected runtimes. On Unix the
+    // fixture pins node to 24.22.1 and python to 3.12.3, so the
+    // versioned-pin assertions run identically on a Rust-only
+    // machine; elsewhere the test uses whatever node the host
+    // reports, and falls back to versionless pins when the host
+    // reports no node at all.
     let listed = client.ok("runtimes.list", json!({})).await;
     let runtimes = listed["runtimes"].as_array().unwrap();
-    assert!(!runtimes.is_empty(), "no runtimes detected at all");
     let by_name = |name: &str| runtimes.iter().find(|r| r["name"] == name).cloned();
-    // node and python3 are detected on this machine; assert only that
-    // the reported versions look like real versions, not a fixed
-    // release, so the test passes on any machine. Rust is only
-    // present when ~/.cargo/bin is on PATH, so it is not asserted here.
-    let node = by_name("node").expect("node should be detected");
-    assert!(looks_like_version(node["version"].as_str().unwrap()), "{}", node["version"]);
-    let python = by_name("python").expect("python should be detected");
-    assert!(looks_like_version(python["version"].as_str().unwrap()), "{}", python["version"]);
-    let node_version = node["version"].as_str().unwrap().to_string();
+    #[cfg(unix)]
+    let node_version = {
+        let node = by_name("node").expect("fake node should be detected");
+        assert_eq!(node["version"], "24.22.1");
+        let python = by_name("python").expect("fake python should be detected");
+        assert_eq!(python["version"], "3.12.3");
+        Some("24.22.1".to_string())
+    };
+    #[cfg(not(unix))]
+    let node_version: Option<String> =
+        by_name("node").and_then(|n| n["version"].as_str().map(str::to_string));
 
     // Pinning requires a known project: an unscanned path is refused.
-    assert_eq!(
-        client
-            .err_code(
-                "projects.set_runtime",
-                json!({"path": web, "runtime": "node", "version": node_version})
-            )
-            .await,
-        -32602
-    );
+    let mut unscanned = json!({"path": web, "runtime": "node"});
+    if let Some(version) = &node_version {
+        unscanned["version"] = json!(version);
+    }
+    assert_eq!(client.err_code("projects.set_runtime", unscanned).await, -32602);
     client.ok("projects.link", json!({"path": web, "domain": "myapp"})).await;
 
-    // Unknown runtime, wrong version, and uninstalled runtime are -32602.
+    // Unknown runtime is -32602.
     assert_eq!(
         client.err_code("projects.set_runtime", json!({"path": web, "runtime": "zig"})).await,
         -32602
     );
-    assert_eq!(
-        client
-            .err_code(
+    if let Some(node_version) = &node_version {
+        // Wrong version and the matching version: only
+        // meaningful when a node is actually detected.
+        assert_eq!(
+            client
+                .err_code(
+                    "projects.set_runtime",
+                    json!({"path": web, "runtime": "node", "version": "0.0.1"})
+                )
+                .await,
+            -32602
+        );
+        let pinned = client
+            .ok(
                 "projects.set_runtime",
-                json!({"path": web, "runtime": "node", "version": "0.0.1"})
+                json!({"path": web, "runtime": "node", "version": node_version}),
             )
-            .await,
-        -32602
-    );
-    let pinned = client
-        .ok(
-            "projects.set_runtime",
-            json!({"path": web, "runtime": "node", "version": node_version}),
-        )
-        .await;
-    assert_eq!(pinned["runtime"], "node");
-    assert_eq!(pinned["version"], node_version);
-
-    // The pin shows up in projects.list.
-    let listed = client.ok("projects.list", json!({})).await;
-    let projects = listed["projects"].as_array().unwrap();
-    assert_eq!(projects.len(), 1);
-    assert_eq!(projects[0]["runtime"]["runtime"], "node");
-    assert_eq!(projects[0]["runtime"]["version"], node_version);
+            .await;
+        assert_eq!(pinned["runtime"], "node");
+        assert_eq!(pinned["version"], node_version.as_str());
+        let listed = client.ok("projects.list", json!({})).await;
+        let projects = listed["projects"].as_array().unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0]["runtime"]["runtime"], "node");
+        assert_eq!(projects[0]["runtime"]["version"], node_version.as_str());
+    } else {
+        // No node on this machine: the versionless pin still
+        // exercises set/list.
+        let pinned =
+            client.ok("projects.set_runtime", json!({"path": web, "runtime": "node"})).await;
+        assert_eq!(pinned["runtime"], "node");
+        assert!(pinned["version"].is_null());
+    }
     // Re-pinning without a version keeps the pin but drops the version.
     let pinned = client.ok("projects.set_runtime", json!({"path": web, "runtime": "python"})).await;
     assert_eq!(pinned["runtime"], "python");
@@ -276,22 +326,10 @@ async fn clear_runtime_after_directory_deleted() {
     let mut client = Client::connect(port).await;
 
     client.ok("projects.link", json!({"path": web, "domain": "gone"})).await;
-    let listed = client.ok("runtimes.list", json!({})).await;
-    let node_version = listed["runtimes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|r| r["name"] == "node")
-        .expect("node should be detected")["version"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    client
-        .ok(
-            "projects.set_runtime",
-            json!({"path": web, "runtime": "node", "version": node_version}),
-        )
-        .await;
+    // Versionless pin: clearing the pin is what this test
+    // exercises, and it must not depend on the host having a
+    // node installed.
+    client.ok("projects.set_runtime", json!({"path": web, "runtime": "node"})).await;
     let listed = client.ok("projects.list", json!({})).await;
     assert_eq!(listed["projects"][0]["runtime"]["runtime"], "node");
 

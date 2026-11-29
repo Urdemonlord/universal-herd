@@ -29,6 +29,22 @@ use tokio::{
 #[cfg(unix)]
 const STOP_GRACE: Duration = Duration::from_secs(3);
 
+/// A command that sleeps for a while without doing anything:
+/// `sleep` on Unix, `ping.exe` on Windows (there is no `sleep`
+/// binary there, and `ping.exe` is the direct child, so `stop`
+/// kills it without leaving a grandchild behind). Shared by the
+/// supervisor tests and the desktop smoke test, so no caller
+/// hard-codes a Unix-only service binary.
+#[cfg(unix)]
+pub fn sleeper_command() -> (&'static str, Vec<&'static str>) {
+    ("sleep", vec!["300"])
+}
+
+#[cfg(windows)]
+pub fn sleeper_command() -> (&'static str, Vec<&'static str>) {
+    ("ping.exe", vec!["-n", "30", "127.0.0.1"])
+}
+
 struct RunningEntry {
     child: Child,
     pid: u32,
@@ -125,6 +141,25 @@ impl Supervisor {
 
     pub fn last_exit_code(&self, name: &str) -> Option<i32> {
         self.exited.get(name).and_then(|info| info.code)
+    }
+
+    /// Names of the currently running services, sorted, so a caller
+    /// can stop them all (e.g. `system.shutdown`) without reaching
+    /// into the supervisor's map.
+    pub fn running_names(&mut self) -> Vec<String> {
+        self.reap();
+        let mut names: Vec<String> = self.running.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// Stop every running service, best-effort: one service failing
+    /// to stop must not leave the others running (this is the
+    /// `system.shutdown` path, where the daemon exits right after).
+    pub async fn stop_all(&mut self) {
+        for name in self.running_names() {
+            let _ = self.stop(&name).await;
+        }
     }
 
     /// Spawn a service. Fails clearly when the binary is not in PATH,
@@ -394,20 +429,6 @@ mod tests {
         }
     }
 
-    /// A command that sleeps for a while without doing anything:
-    /// `sleep` on Unix, `ping.exe` on Windows (there is no `sleep`
-    /// binary there, and `ping.exe` is the direct child, so `stop`
-    /// kills it without leaving a grandchild behind).
-    #[cfg(unix)]
-    fn sleeper_command() -> (&'static str, Vec<&'static str>) {
-        ("sleep", vec!["300"])
-    }
-
-    #[cfg(windows)]
-    fn sleeper_command() -> (&'static str, Vec<&'static str>) {
-        ("ping.exe", vec!["-n", "30", "127.0.0.1"])
-    }
-
     /// Wait until `pid` no longer exists (kill(pid, 0) fails with
     /// ESRCH), up to ~2s. A grandchild killed by `stop` becomes a
     /// zombie until its new parent (init) reaps it; a single-shot
@@ -555,7 +576,7 @@ mod tests {
     async fn stop_kills_direct_child_on_windows() {
         let dir = tmp_logs("win-stop");
         let mut sup = Supervisor::new(dir.clone()).unwrap();
-        let (cmd, args) = sleeper_command();
+        let (cmd, args) = super::sleeper_command();
         let service = def("pinger", cmd, args, None);
         let pid = sup.start(&service).await.unwrap();
         assert!(pid > 0);
@@ -610,13 +631,31 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
+    async fn stop_all_stops_every_running_service() {
+        let dir = tmp_logs("stop-all");
+        let mut sup = Supervisor::new(dir.clone()).unwrap();
+        let (cmd, args) = super::sleeper_command();
+        sup.start(&def("one", cmd, args.clone(), None)).await.unwrap();
+        sup.start(&def("two", cmd, args, None)).await.unwrap();
+        assert_eq!(sup.running_names(), vec!["one".to_string(), "two".to_string()]);
+        sup.stop_all().await;
+        assert!(sup.running_names().is_empty());
+        assert_eq!(sup.status("one"), "stopped");
+        assert_eq!(sup.status("two"), "stopped");
+        // Stopping an already-empty supervisor is a no-op.
+        sup.stop_all().await;
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn health_checks_port_when_declared() {
         let dir = tmp_logs("health");
         let mut sup = Supervisor::new(dir.clone()).unwrap();
         // A listener on a free port, then a service bound to nothing.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let (sleeper_cmd, sleeper_args) = sleeper_command();
+        let (sleeper_cmd, sleeper_args) = super::sleeper_command();
         let with_port = def("web", sleeper_cmd, sleeper_args, Some(port));
         sup.start(&with_port).await.unwrap();
         assert_eq!(sup.healthy(&with_port).await, Some(true));

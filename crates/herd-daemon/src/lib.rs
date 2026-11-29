@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use certs::{CA_ISSUER, certs_dir, create_leaf, leaf_exists, remove_leaf};
+use certs::{CA_ISSUER, certs_dir, create_leaf, leaf_exists, remove_leaf, stash_leaf};
 use directories::ProjectDirs;
 use dns::DnsHandle;
 use herd_core::{ProjectCandidate, detect_project, scan_projects};
@@ -315,10 +315,14 @@ pub fn stored_dir(raw: &Path) -> PathBuf {
 /// (like `projects.link`, so a spelling such as `/srv/web/.` matches
 /// the linked project in route computation). The spelling as given is
 /// accepted when the OS resolves it; otherwise it is retried with
-/// `.`/`..` segments resolved lexically first. On Windows a canonical
-/// path carries the `\\?\` verbatim prefix, under which a trailing
-/// `/.` is not resolved by the OS, so the raw spelling fails `is_dir`
-/// even though the directory exists (the proxy_pr1 dotsvc case).
+/// `.` segments dropped only. `..` is never resolved lexically: after
+/// a symlink it pops the symlink's target, so a lexical collapse can
+/// name a different directory than the OS would (see
+/// `absolute_no_dot`). On Windows a canonical path carries the `\\?\`
+/// verbatim prefix, under which a trailing `/.` is not resolved by
+/// the OS, so the raw spelling fails `is_dir` even though the
+/// directory exists (the proxy_pr1 dotsvc case); dropping the `.`
+/// fixes that spelling without ever touching `..`.
 /// Checking the raw spelling first keeps previously accepted inputs
 /// byte-identical: same stored value on success, same message on
 /// rejection.
@@ -327,13 +331,36 @@ fn resolve_service_workdir(dir: &str) -> Result<String, String> {
     let path = if raw.is_dir() {
         raw
     } else {
-        let normalized = lexical_normalize(&raw);
+        let normalized = drop_dot_segments(&raw);
+        if normalized.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(format!(
+                "params.workdir is not a directory: {dir} (.. must resolve through the OS, not lexically)"
+            ));
+        }
         if !normalized.is_dir() {
             return Err(format!("params.workdir is not a directory: {dir}"));
         }
         normalized
     };
     Ok(path_string(&stored_dir(&path)))
+}
+
+/// Absolutize a path without touching the filesystem, dropping `.`
+/// segments only; `..` segments are left exactly as spelled, for the
+/// OS to resolve (or for the caller to reject).
+fn drop_dot_segments(raw: &Path) -> PathBuf {
+    let absolute = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")).join(raw)
+    };
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        if !matches!(component, Component::CurDir) {
+            out.push(component.as_os_str());
+        }
+    }
+    out
 }
 
 fn path_string(path: &Path) -> String {
@@ -361,12 +388,18 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             // The desktop calls this on exit when it started the
             // daemon, so an installer can replace herd.exe (a running
             // executable is locked on Windows). The response is
-            // written first: exit on a thread after a short delay, so
+            // written first: exit on a task after a short delay, so
             // the caller sees the success instead of a dropped
             // connection. State is already persisted atomically on
-            // every mutation, so no save is needed here.
-            std::thread::spawn(|| {
-                std::thread::sleep(std::time::Duration::from_millis(200));
+            // every mutation, so no save is needed here. Supervised
+            // services are stopped before the exit: they run in their
+            // own process groups with no parent-death signal, so an
+            // exit without stopping them would orphan them.
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                let mut supervisor = state.supervisor.lock().await;
+                supervisor.stop_all().await;
                 std::process::exit(0);
             });
             Response::success(request.id, json!({"shutdown": true}))
@@ -635,14 +668,31 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             // two concurrent secures could overwrite each other's
             // key/CSR. The guard is held across the blocking call.
             let _cert_guard = state.certs.lock().await;
+            // Stash a copy of the previous pair first: create_leaf
+            // installs the new pair before the record is saved, so
+            // without this a failed save would destroy the pair that
+            // was working before the call.
+            let stashed = match stash_leaf(&certs, &domain) {
+                Ok(stashed) => stashed,
+                Err(error) => {
+                    return internal_error(
+                        request.id,
+                        format!("cannot stage the previous certificate: {error}"),
+                    );
+                }
+            };
             let created = tokio::task::spawn_blocking(move || {
                 create_leaf(&certs, &domain_for_task, &openssl)
             })
             .await;
             let expires_at = match created {
                 Ok(Ok(expires_at)) => expires_at,
-                Ok(Err(message)) => return internal_error(request.id, message),
+                Ok(Err(message)) => {
+                    stashed.discard();
+                    return internal_error(request.id, message);
+                }
                 Err(error) => {
+                    stashed.discard();
                     return internal_error(request.id, format!("certificate task failed: {error}"));
                 }
             };
@@ -659,17 +709,38 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 s.upsert_domain(record);
                 Ok(())
             }) {
-                Ok(()) => Response::success(
-                    request.id,
-                    json!({"domain": domain, "secured": true, "expires_at": expires_at, "issuer": CA_ISSUER}),
-                ),
+                Ok(()) => {
+                    stashed.discard();
+                    Response::success(
+                        request.id,
+                        json!({"domain": domain, "secured": true, "expires_at": expires_at, "issuer": CA_ISSUER}),
+                    )
+                }
                 Err(error) => {
-                    // The certificate files were just created but the
-                    // record did not persist: remove them so a retry
-                    // starts clean instead of seeing a stale pair.
+                    // The new pair is installed but the record did not
+                    // persist: remove the new pair and put the previous
+                    // pair back, so the domain keeps serving the old
+                    // certificate instead of losing TLS entirely.
                     let certs = certs_dir(state.config_dir());
                     let _ = remove_leaf(&certs, &domain);
-                    state_error(request.id, error)
+                    match stashed.restore(&certs, &domain) {
+                        Ok(()) => {
+                            stashed.discard();
+                            state_error(request.id, error)
+                        }
+                        Err(restore_error) => internal_error(
+                            request.id,
+                            format!(
+                                "certificate record did not persist and the previous certificate could not be restored: {restore_error}; staged copy kept at {}",
+                                stashed
+                                    .staged_paths()
+                                    .iter()
+                                    .map(|p| p.display().to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                        ),
+                    }
                 }
             }
         }
@@ -681,11 +752,23 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Err(response) => return response,
             };
             let certs = certs_dir(state.config_dir());
-            // Delete the files first and propagate failures: removing
-            // the record first would report success while the files
-            // remain, with no retry path left.
+            // Stage a copy of the pair first, then delete the live
+            // files, then remove the record: when the record save
+            // fails, the staged copy is put back, so a failed
+            // unsecure never leaves the record pointing at files
+            // that are already gone.
             let _cert_guard = state.certs.lock().await;
+            let stashed = match stash_leaf(&certs, &domain) {
+                Ok(stashed) => stashed,
+                Err(error) => {
+                    return internal_error(
+                        request.id,
+                        format!("cannot stage the certificate files: {error}"),
+                    );
+                }
+            };
             if let Err(error) = remove_leaf(&certs, &domain) {
+                stashed.discard();
                 return internal_error(
                     request.id,
                     format!("cannot delete certificate files: {error}"),
@@ -694,9 +777,27 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             let mut store = state.store.write().await;
             match store.apply(|s| s.remove_domain(&domain)) {
                 Ok(()) => {
+                    stashed.discard();
                     Response::success(request.id, json!({"domain": domain, "secured": false}))
                 }
-                Err(error) => state_error(request.id, error),
+                Err(error) => match stashed.restore(&certs, &domain) {
+                    Ok(()) => {
+                        stashed.discard();
+                        state_error(request.id, error)
+                    }
+                    Err(restore_error) => internal_error(
+                        request.id,
+                        format!(
+                            "certificate record did not persist and the certificate files could not be restored: {restore_error}; staged copy kept at {}",
+                            stashed
+                                .staged_paths()
+                                .iter()
+                                .map(|p| p.display().to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    ),
+                },
             }
         }
         "domains.list" => {
@@ -919,9 +1020,22 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 if handle.is_terminated() {
                     // The listener gave up after repeated accept
                     // errors: reap the dead handle so a fresh proxy
-                    // can start instead of refusing forever.
+                    // can start instead of refusing forever. Drop
+                    // the slot lock while the old handle drains:
+                    // holding it would block `proxy.status` (and a
+                    // concurrent `proxy.stop`) for the whole drain.
+                    // Re-check the slot after re-locking: another
+                    // start may have won it while we were draining.
                     let old = slot.take().unwrap();
+                    drop(slot);
                     old.stop().await;
+                    slot = state.proxy.lock().await;
+                    if slot.is_some() {
+                        return internal_error(
+                            request.id,
+                            "proxy is already running; stop it first with proxy.stop",
+                        );
+                    }
                 } else {
                     return internal_error(
                         request.id,
@@ -943,9 +1057,17 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             }
         }
         "proxy.stop" => {
-            let mut slot = state.proxy.lock().await;
-            let Some(handle) = slot.take() else {
-                return invalid_params(request.id, "proxy is not running");
+            // Take the handle out and drop the slot lock before
+            // draining: `stop` waits for the connections to finish
+            // (up to the grace period), and holding the lock that
+            // whole time would block `proxy.status` and a
+            // concurrent `proxy.start`.
+            let handle = {
+                let mut slot = state.proxy.lock().await;
+                let Some(handle) = slot.take() else {
+                    return invalid_params(request.id, "proxy is not running");
+                };
+                handle
             };
             let port = handle.port;
             let tls_port = handle.tls_port;
@@ -1345,14 +1467,23 @@ mod tests {
     }
 
     #[test]
+    fn drop_dot_segments_only_drops_curdir() {
+        assert_eq!(drop_dot_segments(Path::new("/a/./b/./c")), PathBuf::from("/a/b/c"));
+        // `..` is left exactly as spelled, for the OS to resolve.
+        assert_eq!(drop_dot_segments(Path::new("/a/../b")), PathBuf::from("/a/../b"));
+    }
+
+    #[test]
     #[cfg(unix)]
-    fn service_workdir_accepts_lexical_spelling_when_os_resolution_fails() {
+    fn service_workdir_rejects_dotdot_spelling_when_os_resolution_fails() {
         // Linux analogue of the Windows verbatim-prefix case: the raw
         // spelling is unresolvable by the OS, but the lexically
         // normalized spelling names an existing directory. `link`
         // points at `other/real`, so the OS resolves `link/../x` to
         // `other/x` (missing), while the lexical reading is `base/x`
-        // (present).
+        // (present). The old code accepted the lexical reading and
+        // stored an unrelated directory; the fallback must reject
+        // `..` instead of guessing what the OS would resolve.
         let base = std::env::temp_dir().join(format!("herd-workdir-link-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let real = base.join("other").join("real");
@@ -1362,11 +1493,8 @@ mod tests {
         std::os::unix::fs::symlink(&real, base.join("link")).unwrap();
         let spelled = base.join("link").join("..").join("x");
         assert!(!spelled.is_dir(), "test setup: OS must not resolve the spelling");
-        let canonical = fs::canonicalize(&target).unwrap();
-        assert_eq!(
-            resolve_service_workdir(&spelled.to_string_lossy()).unwrap(),
-            canonical.to_string_lossy()
-        );
+        let error = resolve_service_workdir(&spelled.to_string_lossy()).unwrap_err();
+        assert!(error.contains("is not a directory"), "{error}");
         let _ = fs::remove_dir_all(&base);
     }
 }

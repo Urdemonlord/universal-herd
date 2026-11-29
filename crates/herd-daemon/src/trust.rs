@@ -180,20 +180,12 @@ pub fn install_ca_trust(config_dir: &Path) -> Result<(TrustMethod, String), Stri
                 "Herd CA is already in the Local Machine Root store".into(),
             ));
         }
-        run_command(
-            "powershell",
-            &[
-                "-NoProfile",
-                "-Command",
-                &format!(
-                    "$cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2('{ca_str}'); $store = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root','LocalMachine'); $store.Open('ReadWrite'); $store.Add($cert)"
-                ),
-            ],
-        )
-        .map_err(|error| {
+        run_command("powershell", &["-NoProfile", "-Command", &windows_install_command(&ca_str)])
+            .map_err(|error| {
             format!(
                 "{error}. Trust install needs an elevated PowerShell: run PowerShell as \
-                Administrator and run `$cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2('{ca_str}'); $store = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root','LocalMachine'); $store.Open('ReadWrite'); $store.Add($cert)` yourself"
+                Administrator and run `{}` yourself",
+                windows_install_command(&ca_str)
             )
         })?;
         Ok((
@@ -221,29 +213,7 @@ pub fn uninstall_ca_trust(config_dir: &Path) -> Result<(TrustMethod, String), St
         // copy lives in the system store, so uninstall also works
         // after the daemon config dir was deleted.
         let dest = Path::new("/usr/local/share/ca-certificates/herd-ca.crt");
-        if !dest.is_file() {
-            return Ok((
-                TrustMethod::DebianCaCertificates,
-                "Herd CA was not installed in the system bundle; nothing to uninstall".into(),
-            ));
-        }
-        fs::remove_file(dest).map_err(|error| {
-            format!(
-                "cannot remove {}: {error}. Trust uninstall needs privilege: run as root, \
-                or run `sudo rm /usr/local/share/ca-certificates/herd-ca.crt && sudo update-ca-certificates` yourself",
-                dest.display(),
-            )
-        })?;
-        run_command("update-ca-certificates", &[]).map_err(|error| {
-            format!(
-                "{error}. The CA file was removed but the bundle was not refreshed: run `sudo update-ca-certificates` yourself"
-            )
-        })?;
-        Ok((
-            TrustMethod::DebianCaCertificates,
-            "removed the Herd CA from /usr/local/share/ca-certificates and ran update-ca-certificates"
-                .into(),
-        ))
+        uninstall_ca_trust_linux(dest)
     }
     #[cfg(target_os = "macos")]
     {
@@ -325,6 +295,38 @@ pub fn uninstall_ca_trust(config_dir: &Path) -> Result<(TrustMethod, String), St
     }
 }
 
+/// Linux uninstall against an explicit store path, so the
+/// no-op path (nothing installed) is unit-testable without
+/// touching the real system store: the default integration test
+/// must never call `trust.uninstall`, because it would delete a
+/// real installed Herd CA when one is present.
+#[cfg(any(test, target_os = "linux"))]
+fn uninstall_ca_trust_linux(dest: &Path) -> Result<(TrustMethod, String), String> {
+    if !dest.is_file() {
+        return Ok((
+            TrustMethod::DebianCaCertificates,
+            "Herd CA was not installed in the system bundle; nothing to uninstall".into(),
+        ));
+    }
+    fs::remove_file(dest).map_err(|error| {
+        format!(
+            "cannot remove {}: {error}. Trust uninstall needs privilege: run as root, \
+            or run `sudo rm /usr/local/share/ca-certificates/herd-ca.crt && sudo update-ca-certificates` yourself",
+            dest.display(),
+        )
+    })?;
+    run_command("update-ca-certificates", &[]).map_err(|error| {
+        format!(
+            "{error}. The CA file was removed but the bundle was not refreshed: run `sudo update-ca-certificates` yourself"
+        )
+    })?;
+    Ok((
+        TrustMethod::DebianCaCertificates,
+        "removed the Herd CA from /usr/local/share/ca-certificates and ran update-ca-certificates"
+            .into(),
+    ))
+}
+
 /// PowerShell that prints the thumbprint of every Herd CA in the
 /// Local Machine Root store (empty output when none is present).
 /// Shared by install, uninstall, and the doctor probe so the
@@ -341,7 +343,17 @@ pub fn uninstall_ca_trust(config_dir: &Path) -> Result<(TrustMethod, String), St
 #[cfg(any(test, target_os = "windows"))]
 fn windows_list_command() -> String {
     format!(
-        "$store = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root','LocalMachine'); $store.Open('ReadOnly'); $store.Certificates | Where-Object {{ $_.Subject -eq 'CN={CA_ISSUER}' }} | Select-Object -ExpandProperty Thumbprint"
+        "$ErrorActionPreference = 'Stop'; $store = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root','LocalMachine'); $store.Open('ReadOnly'); $store.Certificates | Where-Object {{ $_.Subject -eq 'CN={CA_ISSUER}' }} | Select-Object -ExpandProperty Thumbprint"
+    )
+}
+
+/// PowerShell that imports the Herd CA into the Local Machine
+/// Root store. Shared by the install call and its error message
+/// so the manual fallback prints exactly what install runs.
+#[cfg(any(test, target_os = "windows"))]
+fn windows_install_command(ca_str: &str) -> String {
+    format!(
+        "$ErrorActionPreference = 'Stop'; $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2('{ca_str}'); $store = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root','LocalMachine'); $store.Open('ReadWrite'); $store.Add($cert)"
     )
 }
 
@@ -351,8 +363,13 @@ fn windows_list_command() -> String {
 /// certificate collection would invalidate the enumerator.
 #[cfg(any(test, target_os = "windows"))]
 fn windows_remove_command() -> String {
+    // `$ErrorActionPreference = 'Stop'` first: a failed `Open`
+    // is only statement-terminating by default, so without it
+    // the script would carry on with an unopened store, find
+    // zero certificates, and report a successful removal that
+    // never happened.
     format!(
-        "$store = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root','LocalMachine'); $store.Open('ReadWrite'); @($store.Certificates | Where-Object {{ $_.Subject -eq 'CN={CA_ISSUER}' }}) | ForEach-Object {{ $store.Remove($_) }}"
+        "$ErrorActionPreference = 'Stop'; $store = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root','LocalMachine'); $store.Open('ReadWrite'); @($store.Certificates | Where-Object {{ $_.Subject -eq 'CN={CA_ISSUER}' }}) | ForEach-Object {{ $store.Remove($_) }}"
     )
 }
 
@@ -546,6 +563,7 @@ mod tests {
     #[test]
     fn windows_list_command_queries_the_dotnet_store_without_the_cert_drive() {
         let command = windows_list_command();
+        assert!(command.starts_with("$ErrorActionPreference = 'Stop'; "), "{command}");
         assert!(command.contains("X509Store"), "{command}");
         assert!(command.contains("'Root'"), "{command}");
         assert!(command.contains("'LocalMachine'"), "{command}");
@@ -557,8 +575,19 @@ mod tests {
     }
 
     #[test]
+    fn windows_install_command_stops_on_a_failed_store_open() {
+        let command = windows_install_command("C:\\herd\\ca.crt");
+        assert!(command.starts_with("$ErrorActionPreference = 'Stop'; "), "{command}");
+        assert!(command.contains("X509Certificate2('C:\\herd\\ca.crt')"), "{command}");
+        assert!(command.contains("Open('ReadWrite')"), "{command}");
+        assert!(command.contains("Add($cert)"), "{command}");
+        assert!(!command.contains("Cert:"), "{command}");
+    }
+
+    #[test]
     fn windows_remove_command_removes_by_subject_without_the_cert_drive() {
         let command = windows_remove_command();
+        assert!(command.starts_with("$ErrorActionPreference = 'Stop'; "), "{command}");
         assert!(command.contains("X509Store"), "{command}");
         assert!(command.contains("Open('ReadWrite')"), "{command}");
         assert!(command.contains("CN=Herd Local CA"), "{command}");
@@ -576,5 +605,20 @@ mod tests {
         let error = install_ca_trust(&config_dir).unwrap_err();
         assert!(error.contains("no Herd CA yet"), "{error}");
         let _ = fs::remove_dir_all(&config_dir);
+    }
+
+    #[test]
+    fn linux_uninstall_noop_when_dest_absent() {
+        // The no-op path, pinned in isolation: no system store
+        // is touched, no command is run, nothing is created.
+        let dir = std::env::temp_dir().join(format!("herd-trust-test-noop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("herd-ca.crt");
+        let (method, detail) = uninstall_ca_trust_linux(&dest).unwrap();
+        assert_eq!(method, TrustMethod::DebianCaCertificates);
+        assert!(detail.contains("nothing to uninstall"), "{detail}");
+        assert!(!dest.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

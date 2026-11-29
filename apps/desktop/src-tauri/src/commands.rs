@@ -108,7 +108,7 @@ fn find_daemon_binary() -> Option<(PathBuf, Option<&'static str>)> {
     let path_var = std::env::var_os("PATH").unwrap_or_default();
     for dir in std::env::split_paths(&path_var) {
         for (name, arg) in [("herd-daemon", None), ("herd", Some("daemon"))] {
-            let candidate = dir.join(name);
+            let candidate = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
             if candidate.is_file() {
                 return Some((candidate, arg));
             }
@@ -127,7 +127,10 @@ fn find_daemon_binary() -> Option<(PathBuf, Option<&'static str>)> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir.join("../../..");
     for (name, arg) in [("herd-daemon", None), ("herd", Some("daemon"))] {
-        let candidate = workspace_root.join("target").join("debug").join(name);
+        let candidate = workspace_root
+            .join("target")
+            .join("debug")
+            .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         if candidate.is_file() {
             return Some((candidate, arg));
         }
