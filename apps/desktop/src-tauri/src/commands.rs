@@ -1,6 +1,7 @@
 //! Tauri commands: thin wrappers over the daemon JSON-RPC client.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -129,9 +130,31 @@ fn find_daemon_binary() -> Option<(PathBuf, Option<&'static str>)> {
     None
 }
 
+/// Whether this app session started the daemon. Only a daemon this
+/// session started is stopped on exit: a daemon the user started by
+/// hand (or another app instance) keeps running.
+static DAEMON_STARTED_BY_APP: AtomicBool = AtomicBool::new(false);
+
+/// Stop the daemon if this app session started it, so an installer
+/// can replace herd.exe (a running executable is locked on Windows)
+/// and no orphan daemon is left behind. Best effort: a daemon that
+/// is already gone is not an error.
+pub async fn stop_daemon_if_started() -> Result<Value, String> {
+    if !DAEMON_STARTED_BY_APP.load(Ordering::Relaxed) {
+        return Ok(json!({"stopped": false, "reason": "daemon was not started by this app"}));
+    }
+    DAEMON_STARTED_BY_APP.store(false, Ordering::Relaxed);
+    match client::call("system.shutdown", json!({})).await {
+        Ok(result) => Ok(json!({"stopped": true, "result": result})),
+        Err(error) => Ok(json!({"stopped": false, "reason": err_string(error)})),
+    }
+}
+
 #[tauri::command]
 pub async fn start_daemon() -> Result<Value, String> {
     if let Ok(status) = client::call("system.status", json!({})).await {
+        // The daemon answering now was not started by this call.
+        DAEMON_STARTED_BY_APP.store(false, Ordering::Relaxed);
         return Ok(json!({"started": false, "already_running": true, "status": status}));
     }
     let (binary, arg) = find_daemon_binary().ok_or_else(|| {
@@ -156,6 +179,7 @@ pub async fn start_daemon() -> Result<Value, String> {
     for _ in 0..25 {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         if let Ok(status) = client::call("system.status", json!({})).await {
+            DAEMON_STARTED_BY_APP.store(true, Ordering::Relaxed);
             return Ok(json!({"started": true, "pid": pid, "status": status}));
         }
     }

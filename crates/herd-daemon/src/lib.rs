@@ -318,6 +318,20 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 "protocol": PROTOCOL_VERSION, "status": "running", "platform": std::env::consts::OS,
             }),
         ),
+        "system.shutdown" => {
+            // The desktop calls this on exit when it started the
+            // daemon, so an installer can replace herd.exe (a running
+            // executable is locked on Windows). The response is
+            // written first: exit on a thread after a short delay, so
+            // the caller sees the success instead of a dropped
+            // connection. State is already persisted atomically on
+            // every mutation, so no save is needed here.
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                std::process::exit(0);
+            });
+            Response::success(request.id, json!({"shutdown": true}))
+        }
         "projects.scan" => {
             let path = request.params.get("path").and_then(|v| v.as_str()).map(PathBuf::from);
             let Some(path) = path else {

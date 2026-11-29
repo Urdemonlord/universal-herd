@@ -15,7 +15,7 @@ pub mod client;
 pub mod commands;
 
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             commands::daemon_status,
             commands::start_daemon,
@@ -29,6 +29,15 @@ pub fn run() {
             commands::start_service,
             commands::stop_service
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Universal Herd desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building Universal Herd desktop application");
+    app.run(|_app_handle, event| {
+        if let tauri::RunEvent::ExitRequested { .. } = event {
+            // Best effort: the app is quitting anyway, and a daemon
+            // that is already gone is not an error. Only a daemon
+            // this session started is stopped; see
+            // `commands::stop_daemon_if_started`.
+            let _ = tauri::async_runtime::block_on(commands::stop_daemon_if_started());
+        }
+    });
 }

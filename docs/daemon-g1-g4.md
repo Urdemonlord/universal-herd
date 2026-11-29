@@ -145,6 +145,20 @@ Contoh:
 {"jsonrpc": "2.0", "id": 4, "method": "services.logs", "params": {"name": "redis", "lines": 20}, "token": "<token>"}
 ```
 
+### System: shutdown
+
+| Method | Params | Hasil |
+|---|---|---|
+| `system.shutdown` | - | `{"shutdown": true}` |
+
+Meminta daemon berhenti: daemon menjawab sukses dulu, lalu keluar
+sendiri setelah 200 ms. Dipakai desktop saat aplikasi keluar, bila
+daemon itu dimulai oleh aplikasi sendiri: installer Windows tidak
+bisa mengganti `herd.exe` selagi daemon masih berjalan (file
+executable yang sedang berjalan terkunci). Daemon yang dimulai manual
+oleh pengguna tidak disentuh. Protocol version naik 1.4 -> 1.5 karena
+method baru ditambahkan.
+
 ## CLI
 
 ```console
