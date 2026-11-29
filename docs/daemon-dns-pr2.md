@@ -108,12 +108,19 @@ explicit stop first.
 Params: none. Registers the OS resolver so `*.test` queries
 reach this daemon. Linux: creates a dummy interface named
 `herd-dns` (`ip link add herd-dns type dummy`, then `ip link
-set herd-dns up`) and points it at the daemon (`resolvectl dns
+set herd-dns up`, then `ip addr add 127.0.0.2/8 dev herd-dns`)
+and points it at the daemon (`resolvectl dns
 herd-dns 127.0.0.1`, `resolvectl domain herd-dns ~test`). A
 dummy interface is used because systemd-resolved refuses DNS
 settings on the loopback interface: `resolvectl dns lo ...`
 fails with "Link lo is loopback device", and no privilege
-bypasses it. The `ip` command must exist (`iproute2`); without
+bypasses it. The address is there because resolved does not
+use DNS servers on a link that carries no address: a bare
+dummy link is recorded by `resolvectl dns/domain` but never
+routes a query, so `*.test` would not resolve through the
+system resolver. 127.0.0.2 has no listener and the link
+carries no traffic; the address only marks the link
+configured. The `ip` command must exist (`iproute2`); without
 it install fails -32010 with a clear message. macOS: writes
 `/etc/resolver/test` (`nameserver 127.0.0.1` plus the ownership
 marker `# managed by Herd`); a file without the marker is
@@ -141,7 +148,9 @@ that is still an open product decision (plan section 10).
 
 Params: none. Removes the registration: Linux `resolvectl
 revert herd-dns` and then `ip link del herd-dns` (tolerated
-when the interface is already gone), macOS removes
+when the interface is already gone; deleting the link drops
+its 127.0.0.2/8 address with it, so uninstall removes nothing
+else), macOS removes
 `/etc/resolver/test`, Windows removes the Herd NRPT rule.
 Returns `{"installed": false, "method": "resolvectl",
 "detail": "..."}`. Idempotent: a missing registration is not

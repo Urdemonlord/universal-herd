@@ -520,8 +520,24 @@ pub(crate) fn run_command(program: &str, args: &[&str]) -> Result<String, String
 /// link carries no traffic; it only gives resolvectl a
 /// non-loopback link to attach the 127.0.0.1 DNS server and the
 /// `~test` routing domain to.
+///
+/// Address assigned to the dummy link (see
+/// `DUMMY_LINK_ADDR`). systemd-resolved does not use DNS
+/// servers on a link that carries no address: a bare dummy link
+/// is recorded by `resolvectl dns/domain` (the read-back
+/// verification passes) but never routes a query, so `*.test`
+/// does not resolve through the system resolver.
 #[cfg(target_os = "linux")]
 const DUMMY_LINK: &str = "herd-dns";
+
+/// Loopback-range address on the herd-dns dummy link. It only
+/// marks the link configured so systemd-resolved uses the DNS
+/// server attached to it; nothing listens on 127.0.0.2 and no
+/// traffic ever leaves the link. A /8 keeps the address inside
+/// the loopback range, the same range the DNS server itself
+/// (127.0.0.1) lives in.
+#[cfg(target_os = "linux")]
+const DUMMY_LINK_ADDR: &str = "127.0.0.2/8";
 
 /// Create the herd-dns dummy interface and bring it up, if it
 /// does not exist yet. Idempotent: an existing link is left
@@ -533,7 +549,7 @@ const DUMMY_LINK: &str = "herd-dns";
 #[cfg(target_os = "linux")]
 fn ensure_dummy_link() -> Result<(), String> {
     if run_command("ip", &["link", "show", DUMMY_LINK]).is_ok() {
-        return bring_dummy_link_up();
+        return activate_dummy_link();
     }
     match run_command("ip", &["link", "add", DUMMY_LINK, "type", "dummy"]) {
         Ok(_) => {}
@@ -541,16 +557,23 @@ fn ensure_dummy_link() -> Result<(), String> {
         Err(error) => {
             return Err(format!(
                 "{error}. Registration needs privilege: run as root, or run \
-                `sudo ip link add {DUMMY_LINK} type dummy && sudo ip link set {DUMMY_LINK} up` yourself"
+                `sudo ip link add {DUMMY_LINK} type dummy && sudo ip link set {DUMMY_LINK} up && sudo ip addr add {DUMMY_LINK_ADDR} dev {DUMMY_LINK}` yourself"
             ));
         }
     }
-    bring_dummy_link_up()
+    activate_dummy_link()
 }
 
-/// Bring the herd-dns dummy interface up. Split out so both a
-/// new link and an already-existing one go through the same
-/// activation step.
+/// Bring the herd-dns dummy interface up and give it its
+/// loopback-range address. Split out so both a new link and an
+/// already-existing one go through the same activation step.
+#[cfg(target_os = "linux")]
+fn activate_dummy_link() -> Result<(), String> {
+    bring_dummy_link_up()?;
+    assign_dummy_link_address()
+}
+
+/// Bring the herd-dns dummy interface up.
 #[cfg(target_os = "linux")]
 fn bring_dummy_link_up() -> Result<(), String> {
     run_command("ip", &["link", "set", DUMMY_LINK, "up"]).map_err(|error| {
@@ -560,6 +583,25 @@ fn bring_dummy_link_up() -> Result<(), String> {
         )
     })?;
     Ok(())
+}
+
+/// Assign the loopback-range address to the herd-dns dummy link
+/// (see `DUMMY_LINK_ADDR`). Idempotent: an address that is
+/// already there is left alone, and a link that gains the
+/// address between the check and the add is tolerated. The
+/// guard mirrors the `ip link add` race in `ensure_dummy_link`:
+/// the error text carries the netlink reason, so "File exists"
+/// is the signal, not a failure.
+#[cfg(target_os = "linux")]
+fn assign_dummy_link_address() -> Result<(), String> {
+    match run_command("ip", &["addr", "add", DUMMY_LINK_ADDR, "dev", DUMMY_LINK]) {
+        Ok(_) => Ok(()),
+        Err(error) if error.contains("exists") => Ok(()),
+        Err(error) => Err(format!(
+            "{error}. Registration needs privilege: run as root, or run \
+            `sudo ip addr add {DUMMY_LINK_ADDR} dev {DUMMY_LINK}` yourself"
+        )),
+    }
 }
 
 /// Remove the herd-dns dummy interface, if it exists. A missing
@@ -1762,6 +1804,14 @@ mod tests {
                 shims
             }
 
+            /// A shim whose `ip addr add` fails with "File exists",
+            /// as if the dummy link already carried the address.
+            fn new_with_addr_exists() -> Self {
+                let shims = Self::new_inner(false, None);
+                std::fs::write(shims.dir.join("addr-exists"), "").unwrap();
+                shims
+            }
+
             /// A shim whose `ip link show` fails with an error
             /// that is not the missing-device signal (a netlink
             /// error, no permission, ...).
@@ -1795,7 +1845,8 @@ mod tests {
                         if [ \"$1\" = link ] && [ \"$2\" = show ]; then\n  \
                         if [ -f \"{dir}/link-error\" ]; then cat \"{dir}/link-error\" >&2; exit 1; fi\n  \
                         if [ -f \"{dir}/link-exists\" ]; then exit 0; \
-                        else echo 'Device \"herd-dns\" does not exist.' >&2; exit 1; fi\nfi\nexit 0\n",
+                        else echo 'Device \"herd-dns\" does not exist.' >&2; exit 1; fi\nfi\n\
+                        if [ \"$1\" = addr ] && [ -f \"{dir}/addr-exists\" ]; then echo 'RTNETLINK answers: File exists' >&2; exit 2; fi\nexit 0\n",
                         log = log.display(),
                         dir = dir.display()
                     ),
@@ -1846,6 +1897,31 @@ mod tests {
                     "ip link show herd-dns",
                     "ip link add herd-dns type dummy",
                     "ip link set herd-dns up",
+                    "ip addr add 127.0.0.2/8 dev herd-dns",
+                    "resolvectl dns herd-dns 127.0.0.1",
+                    "resolvectl domain herd-dns ~test",
+                    "resolvectl dns herd-dns",
+                    "resolvectl domain herd-dns",
+                ]
+            );
+            assert!(detail.contains("herd-dns"), "{detail}");
+        }
+
+        #[test]
+        fn install_tolerates_an_address_that_is_already_there() {
+            // Reinstalling over a link that already carries
+            // 127.0.0.2/8 must not fail on the duplicate address:
+            // the "File exists" answer is the idempotency signal.
+            let shims = Shims::new_with_addr_exists();
+            let (method, detail) = install_resolver().expect("install with shims");
+            assert_eq!(method, ResolverMethod::Resolvectl);
+            assert_eq!(
+                shims.calls(),
+                [
+                    "ip link show herd-dns",
+                    "ip link add herd-dns type dummy",
+                    "ip link set herd-dns up",
+                    "ip addr add 127.0.0.2/8 dev herd-dns",
                     "resolvectl dns herd-dns 127.0.0.1",
                     "resolvectl domain herd-dns ~test",
                     "resolvectl dns herd-dns",
@@ -1868,6 +1944,7 @@ mod tests {
                 [
                     "ip link show herd-dns",
                     "ip link set herd-dns up",
+                    "ip addr add 127.0.0.2/8 dev herd-dns",
                     "resolvectl dns herd-dns 127.0.0.1",
                     "resolvectl domain herd-dns ~test",
                     "resolvectl dns herd-dns",
@@ -1891,6 +1968,7 @@ mod tests {
                     "ip link show herd-dns",
                     "ip link add herd-dns type dummy",
                     "ip link set herd-dns up",
+                    "ip addr add 127.0.0.2/8 dev herd-dns",
                     "resolvectl dns herd-dns 127.0.0.1",
                     "resolvectl domain herd-dns ~test",
                     "resolvectl dns herd-dns",
