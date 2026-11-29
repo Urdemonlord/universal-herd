@@ -3,7 +3,7 @@
 pakem:
   version: "1.2.0"
 checks:
-  test: cargo test --workspace
+  test: cargo build --workspace && cargo test --workspace
   lint: cargo clippy --workspace --all-targets -- -D warnings
   format: cargo fmt --check
   build: cargo build
