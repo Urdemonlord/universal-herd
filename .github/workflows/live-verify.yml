@@ -1,0 +1,460 @@
+name: Live verification
+
+# Live verification of the DNS + TLS layers on real machines.
+#
+# What this proves (see LIVE-VERIFICATION-DNS-PR9.md, the runbook):
+#   - `herd dns install` registers the OS resolver on each OS and
+#     `*.test` resolves through the system resolver, over UDP and TCP.
+#   - `herd domains secure` + `herd trust install` make
+#     https://myapp.test/ verify against the system trust store
+#     (no --cacert), with the leaf issued for the linked domain.
+#   - The `.test` answers do not depend on the upstream resolver
+#     (dead-upstream split check at the end).
+#   - The log prints the resolver state before and after uninstall,
+#     so the two open CodeRabbit decision items can be answered from
+#     it: (a) marker ownership of the `herd-dns` dummy link
+#     (comment 4729287474) and (b) whether the dummy link needs a
+#     routable address for systemd-resolved unicast
+#     (comment 4729287472).
+#
+# Trigger: workflow_dispatch ONLY. This is not on push/PR: it
+# mutates the runner's system resolver and trust store, and it
+# costs real CI minutes on three OSes. Run it from main after
+# merging, or from a feature branch to dry-run the workflow itself.
+#
+# Privilege: the daemon itself runs the privileged commands
+# (`ip`, `resolvectl`, `update-ca-certificates`, `security`),
+# so the daemon runs as root on Linux/macOS (sudo) and inherits
+# the already-elevated token on Windows. The CLI stays
+# unprivileged and talks to the daemon over RPC. Both share
+# HERD_CONFIG_DIR (a temp dir), so the daemon token is readable
+# by both. setcap cap_net_bind_service is NOT used here: it only
+# fixes the port 53/80/443 bind, not the `ip`/`resolvectl`/
+# `update-ca-certificates`/`security` calls.
+#
+# Runner images: the matrix uses the same `-latest` labels as
+# rust.yml. As of Nov 2026 `macos-latest` resolves to macOS 26
+# (Tahoe) arm64, which is exactly the version with the open
+# /etc/resolver/ risk (a single bug report that the mechanism
+# silently breaks for TLDs outside the IANA root zone, including
+# .test), so this job doubles as the test for it.
+# TODO: pin `macos-26` explicitly if `macos-latest` drifts to a
+# newer macOS, or the macOS 26 risk stops being tested here.
+#
+# Deliberately NOT covered by this workflow:
+#   - A GUI browser opening http(s)://myapp.test (no desktop
+#     session on these runners; curl is the transport check).
+#   - Firefox NSS store (Firefox does not use the OS trust
+#     store; needs the enterprise-roots step, still open).
+#   - Interactive password / Touch ID prompts on macOS: the
+#     trust install runs as root via sudo, which is expected
+#     to avoid the prompt; if `security` ever blocks on one,
+#     the job timeout (not a hang) is the backstop.
+#
+# If any step fails, the cleanup step still runs (if: always())
+# and the daemon log is uploaded as an artifact, so a half-
+# registered runner is never left behind silently.
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "Runner OS to verify (all runs the full matrix)"
+        type: choice
+        required: false
+        default: all
+        options: [all, ubuntu-latest, windows-latest, macos-latest]
+
+jobs:
+  live-verify:
+    if: ${{ inputs.os == 'all' || inputs.os == matrix.os }}
+    # One live run per OS at a time: two runs would fight over
+    # ports 53/80/443 and the same resolver registration.
+    # (Inside the job so `matrix` is available.)
+    concurrency:
+      group: live-verify-${{ matrix.os }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      HERD_CONFIG_DIR: ${{ runner.temp }}/herd-config
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build herd
+        run: cargo build --workspace
+
+      - name: Add herd to PATH (unix)
+        if: runner.os != 'Windows'
+        run: echo "$PWD/target/debug" >> "$GITHUB_PATH"
+
+      - name: Add herd to PATH (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"$PWD\target\debug" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append'
+
+      # Preflight: fail fast with a clear message if a tool the
+      # checks depend on is missing from the runner image.
+      # `openssl` is a hard dependency of the daemon itself
+      # (certs.rs shells out to it to create the CA and leaves).
+      - name: Preflight tools (unix)
+        if: runner.os != 'Windows'
+        run: |
+          command -v dig
+          command -v openssl
+          command -v curl
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            command -v resolvectl
+            command -v ip
+          fi
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            command -v scutil
+            command -v dscacheutil
+          fi
+
+      - name: Preflight tools (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-Command openssl.exe | Out-Null
+          Get-Command curl.exe | Out-Null
+          Get-Command Resolve-DnsName | Out-Null
+          Get-Command Get-DnsClientNrptRule | Out-Null
+
+      - name: Create the sample project (unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p "$RUNNER_TEMP/myapp/public"
+          cat > "$RUNNER_TEMP/myapp/public/index.html" <<'EOF'
+          <!doctype html>
+          <title>myapp</title>
+          <p>HERD-LIVE-VERIFY-MYAPP</p>
+          EOF
+
+      - name: Create the sample project (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\myapp\public" | Out-Null
+          @"
+          <!doctype html>
+          <title>myapp</title>
+          <p>HERD-LIVE-VERIFY-MYAPP</p>
+          "@ | Out-File -FilePath "$env:RUNNER_TEMP\myapp\public\index.html" -Encoding utf8
+
+      # The daemon runs as root (see the header comment). `herd`
+      # is invoked by absolute path because sudo does not inherit
+      # the GITHUB_PATH addition.
+      - name: Start the daemon as root (unix)
+        if: runner.os != 'Windows'
+        run: |
+          sudo -E nohup "$PWD/target/debug/herd" daemon > "$RUNNER_TEMP/herd-daemon.log" 2>&1 &
+          for i in $(seq 1 30); do
+            herd status >/dev/null 2>&1 && break
+            sleep 2
+          done
+          herd status
+
+      - name: Start the daemon (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Windows runners are already elevated, so no sudo: the
+          # daemon inherits the admin token.
+          $p = Start-Process -FilePath "herd.exe" -ArgumentList "daemon" -RedirectStandardOutput "$env:RUNNER_TEMP\herd-daemon.log" -RedirectStandardError "$env:RUNNER_TEMP\herd-daemon.err.log" -NoNewWindow -PassThru
+          $p.Id | Out-File -FilePath "$env:RUNNER_TEMP\herd-daemon.pid" -Encoding ascii
+          $up = $false
+          for ($i = 0; $i -lt 30; $i++) {
+            herd status | Out-Null
+            if ($LASTEXITCODE -eq 0) { $up = $true; break }
+            Start-Sleep -Seconds 2
+          }
+          if (-not $up) { throw "daemon did not come up" }
+          herd status
+
+      # Start from a clean slate: both uninstalls are idempotent
+      # (a missing registration is not an error), so this also
+      # clears leftovers from an earlier aborted run.
+      - name: Register and link (unix)
+        if: runner.os != 'Windows'
+        run: |
+          herd dns uninstall
+          herd trust uninstall --yes
+          herd projects link "$RUNNER_TEMP/myapp" myapp.test
+          herd proxy start
+          herd dns start
+          herd dns install
+          herd dns status
+          herd doctor
+
+      - name: Register and link (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Run([scriptblock]$b) { & $b; if ($LASTEXITCODE -ne 0) { throw "command failed with exit ${LASTEXITCODE}: $($b.ToString().Trim())" } }
+          Run { herd dns uninstall }
+          Run { herd trust uninstall --yes }
+          Run { herd projects link "$env:RUNNER_TEMP\myapp" myapp.test }
+          Run { herd proxy start }
+          # Windows has no /etc/resolv.conf, so the daemon cannot
+          # discover the system resolver: pass it explicitly. The
+          # runner's own resolver first, 1.1.1.1 as fallback.
+          $upstream = (Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object { $_.ServerAddresses.Count -gt 0 } | Select-Object -First 1).ServerAddresses[0]
+          if (-not $upstream) { $upstream = "1.1.1.1" }
+          Write-Host "Using upstream $upstream"
+          Run { herd dns start --upstream $upstream }
+          Run { herd dns install }
+          Run { herd dns status }
+          Run { herd doctor }
+
+      # Direct DNS checks against the daemon on 127.0.0.1:53.
+      # UDP first (no +tcp): DNS-over-UDP is the check that has
+      # never passed anywhere (the sandbox blocks UDP sendto).
+      - name: DNS checks (unix)
+        if: runner.os != 'Windows'
+        run: |
+          test "$(dig +short @127.0.0.1 myapp.test A)" = "127.0.0.1"
+          dig @127.0.0.1 myapp.test A | grep -Eq 'myapp\.test\.[[:space:]]+60[[:space:]]+IN[[:space:]]+A[[:space:]]+127\.0\.0\.1'
+          test "$(dig +short +tcp @127.0.0.1 myapp.test A)" = "127.0.0.1"
+          test "$(dig +short @127.0.0.1 api.myapp.test A)" = "127.0.0.1"
+          dig @127.0.0.1 other.test A | grep -q 'status: NXDOMAIN'
+          test -n "$(dig +short @127.0.0.1 example.com A)"
+
+      - name: DNS checks (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # -DnsOnly keeps LLMNR/NetBIOS out of the answer; -Server
+          # queries the daemon directly, bypassing the NRPT rule.
+          $r = Resolve-DnsName -Name myapp.test -Type A -Server 127.0.0.1 -DnsOnly
+          if (($r | Select-Object -First 1).IPAddress -ne "127.0.0.1") { throw "UDP direct query did not answer 127.0.0.1" }
+          if (($r | Select-Object -First 1).TTL -ne 60) { throw "TTL is $(($r | Select-Object -First 1).TTL), expected 60" }
+          $r = Resolve-DnsName -Name myapp.test -Type A -Server 127.0.0.1 -TcpOnly -DnsOnly
+          if (($r | Select-Object -First 1).IPAddress -ne "127.0.0.1") { throw "TCP direct query did not answer 127.0.0.1" }
+          $r = Resolve-DnsName -Name api.myapp.test -Type A -Server 127.0.0.1 -DnsOnly
+          if (($r | Select-Object -First 1).IPAddress -ne "127.0.0.1") { throw "subdomain did not answer 127.0.0.1" }
+          $nxdomain = $false
+          try { Resolve-DnsName -Name other.test -Type A -Server 127.0.0.1 -DnsOnly | Out-Null } catch { if ($_.Exception.Message -match "does not exist") { $nxdomain = $true } else { throw } }
+          if (-not $nxdomain) { throw "other.test did not return NXDOMAIN" }
+          $r = Resolve-DnsName -Name example.com -Type A -Server 127.0.0.1 -DnsOnly
+          if (-not ($r | Select-Object -First 1).IPAddress) { throw "forward lookup for example.com returned no address" }
+
+      # The same names through the SYSTEM resolver (no -Server /
+      # no @127.0.0.1): this is the end-to-end registration proof.
+      # `dig`/`nslookup` are deliberately not used for this on
+      # macOS: they bypass the system resolver.
+      - name: System resolver checks (linux)
+        if: runner.os == 'Linux'
+        run: |
+          resolvectl query myapp.test | grep -q '127.0.0.1'
+          getent hosts myapp.test | grep -q '127.0.0.1'
+          resolvectl domain herd-dns | grep -q '~test'
+          resolvectl dns herd-dns | grep -q '127.0.0.1'
+          herd doctor | grep -q '"system_resolves": "yes"'
+
+      - name: System resolver checks (macos)
+        if: runner.os == 'macOS'
+        run: |
+          dscacheutil -q host -a name myapp.test | grep -q '127.0.0.1'
+          sudo cat /etc/resolver/test | grep -q '# managed by Herd'
+          herd doctor | grep -q '"system_resolves": "yes"'
+
+      - name: System resolver checks (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # No -Server: this goes through the Windows DNS client
+          # and the NRPT rule, exactly like a browser would.
+          $r = Resolve-DnsName -Name myapp.test -Type A -DnsOnly
+          if (($r | Select-Object -First 1).IPAddress -ne "127.0.0.1") { throw "system resolver did not answer 127.0.0.1 for myapp.test" }
+          $doctor = herd doctor | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "herd doctor failed" }
+          if ($doctor -notmatch '"system_resolves": "yes"') { throw "doctor does not report system_resolves yes" }
+
+      # Evidence for the two open CodeRabbit decision items.
+      # Print, do not assert: a human reads the answers off the
+      # log. (a) Is there a marker on the dummy link, or anything
+      # that could collide with another tool? (b) Does the dummy
+      # link carry an address, or does resolved unicast to it
+      # without one?
+      - name: Registration evidence (linux)
+        if: runner.os == 'Linux'
+        run: |
+          resolvectl status
+          ip link show herd-dns
+          ip addr show herd-dns
+
+      - name: Registration evidence (macos)
+        if: runner.os == 'macOS'
+        run: |
+          scutil --dns
+          sudo cat /etc/resolver/test
+
+      - name: Registration evidence (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-DnsClientNrptRule | Where-Object { $_.DisplayName -eq "Herd" } | Format-List Name, Namespace, NameServers, Comment
+
+      # CA trust + HTTPS. `timeout` guards the privileged calls
+      # on Linux; no `timeout` binary ships with macOS, so the
+      # macOS step relies on the job timeout instead. curl uses
+      # the system trust store on every OS; --cacert is
+      # deliberately not used.
+      - name: Secure and trust (unix)
+        if: runner.os != 'Windows'
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            timeout 120 herd domains secure myapp.test
+            timeout 120 herd trust install --yes
+          else
+            herd domains secure myapp.test
+            herd trust install --yes
+          fi
+          herd doctor | grep -q '"trusted": "yes"'
+
+      - name: Secure and trust (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Run([scriptblock]$b) { & $b; if ($LASTEXITCODE -ne 0) { throw "command failed with exit ${LASTEXITCODE}: $($b.ToString().Trim())" } }
+          Run { herd domains secure myapp.test }
+          Run { herd trust install --yes }
+          $doctor = herd doctor | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "herd doctor failed" }
+          if ($doctor -notmatch '"trusted": "yes"') { throw "doctor does not report the CA trusted" }
+
+      - name: HTTP and HTTPS via the system resolver (unix)
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsS http://myapp.test/ | grep -q 'HERD-LIVE-VERIFY-MYAPP'
+          curl -fsS https://myapp.test/ | grep -q 'HERD-LIVE-VERIFY-MYAPP'
+
+      - name: HTTP and HTTPS via the system resolver (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # `curl` alone is Invoke-WebRequest in PowerShell;
+          # curl.exe is the real curl.
+          $http = curl.exe -fsS http://myapp.test/
+          if ($LASTEXITCODE -ne 0) { throw "curl http://myapp.test/ failed (exit $LASTEXITCODE)" }
+          if (-not ($http | Select-String -Quiet 'HERD-LIVE-VERIFY-MYAPP')) { throw "HTTP response did not contain the marker" }
+          $https = curl.exe -fsS https://myapp.test/
+          if ($LASTEXITCODE -ne 0) { throw "curl https://myapp.test/ failed (exit $LASTEXITCODE)" }
+          if (-not ($https | Select-String -Quiet 'HERD-LIVE-VERIFY-MYAPP')) { throw "HTTPS response did not contain the marker" }
+
+      # The leaf must be for myapp.test, issued by the Herd CA:
+      # a handshake that fell back to another domain's cert, or
+      # no cert at all, fails here.
+      - name: TLS certificate identity (unix)
+        if: runner.os != 'Windows'
+        run: |
+          cert_info=$(echo | openssl s_client -connect myapp.test:443 -servername myapp.test 2>/dev/null | openssl x509 -noout -subject -issuer)
+          echo "$cert_info"
+          echo "$cert_info" | grep -q 'myapp.test'
+          echo "$cert_info" | grep -q 'Herd Local CA'
+
+      - name: TLS certificate identity (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cert_info = "" | openssl s_client -connect myapp.test:443 -servername myapp.test 2>$null | openssl x509 -noout -subject -issuer
+          if ($LASTEXITCODE -ne 0) { throw "openssl s_client failed (exit $LASTEXITCODE)" }
+          Write-Host $cert_info
+          if (-not ($cert_info | Select-String -Quiet 'myapp.test')) { throw "leaf subject is not myapp.test" }
+          if (-not ($cert_info | Select-String -Quiet 'Herd Local CA')) { throw "leaf issuer is not the Herd Local CA" }
+
+      # .test answers must not depend on the upstream: restart
+      # the DNS server against a dead upstream and check that
+      # myapp.test still answers while example.com SERVFAILs.
+      # (The runbook's "kill the real upstream" variant is not
+      # possible on a hosted runner, so a dead upstream is
+      # used instead.)
+      - name: Dead-upstream split (unix)
+        if: runner.os != 'Windows'
+        run: |
+          herd dns stop
+          herd dns start --upstream 127.0.0.1 --upstream-port 59999
+          test "$(dig +short @127.0.0.1 myapp.test A)" = "127.0.0.1"
+          dig @127.0.0.1 example.com A | grep -q 'status: SERVFAIL'
+          herd dns stop
+
+      - name: Dead-upstream split (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Run([scriptblock]$b) { & $b; if ($LASTEXITCODE -ne 0) { throw "command failed with exit ${LASTEXITCODE}: $($b.ToString().Trim())" } }
+          Run { herd dns stop }
+          Run { herd dns start --upstream 127.0.0.1 --upstream-port 59999 }
+          $r = Resolve-DnsName -Name myapp.test -Type A -Server 127.0.0.1 -DnsOnly
+          if (($r | Select-Object -First 1).IPAddress -ne "127.0.0.1") { throw "myapp.test stopped answering with a dead upstream" }
+          $failed = $false
+          try { Resolve-DnsName -Name example.com -Type A -Server 127.0.0.1 -DnsOnly | Out-Null } catch { $failed = $true; Write-Host "forward failed as expected: $($_.Exception.Message)" }
+          if (-not $failed) { throw "example.com still resolved with a dead upstream" }
+          Run { herd dns stop }
+
+      # Cleanup always runs, even if a check above failed: the
+      # runner's resolver and trust store must be left clean.
+      # Uninstalls are strict (a failed revert is a real
+      # finding); stops are tolerated (the server may already
+      # be stopped by the dead-upstream step).
+      - name: Cleanup (unix)
+        if: always() && runner.os != 'Windows'
+        run: |
+          herd dns uninstall
+          herd trust uninstall --yes
+          herd doctor || true
+          herd dns stop || true
+          herd proxy stop || true
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            resolvectl status || true
+          fi
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            scutil --dns || true
+            sudo cat /etc/resolver/test 2>/dev/null || echo "/etc/resolver/test is gone"
+          fi
+          # Bracket trick: a plain `pkill -f 'herd daemon'`
+          # matches this shell's own command line and kills it.
+          sudo pkill -f 'herd daemo[n]' || true
+          cat "$RUNNER_TEMP/herd-daemon.log" || true
+
+      - name: Cleanup (windows)
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Run([scriptblock]$b) { & $b; if ($LASTEXITCODE -ne 0) { throw "command failed with exit ${LASTEXITCODE}: $($b.ToString().Trim())" } }
+          Run { herd dns uninstall }
+          Run { herd trust uninstall --yes }
+          herd doctor | Out-Null
+          herd dns stop | Out-Null
+          herd proxy stop | Out-Null
+          Get-DnsClientNrptRule | Where-Object { $_.DisplayName -eq "Herd" } | Format-List Name, Namespace, NameServers, Comment
+          $pidFile = "$env:RUNNER_TEMP\herd-daemon.pid"
+          if (Test-Path $pidFile) { Stop-Process -Id (Get-Content $pidFile) -Force -ErrorAction SilentlyContinue }
+          Get-Content "$env:RUNNER_TEMP\herd-daemon.log" -ErrorAction SilentlyContinue
+          Write-Host "cleanup done"
+
+      - name: Upload daemon log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: herd-daemon-log-${{ matrix.os }}
+          path: ${{ runner.temp }}/herd-daemon.log
+          if-no-files-found: warn
