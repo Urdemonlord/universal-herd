@@ -644,7 +644,7 @@ fn keychain_has_current_ca(ca_pem: &str, keychain_pem: &str) -> bool {
 /// netlink error, no permission, ...) is not evidence of
 /// absence. Pure over the error text so it is unit-testable
 /// without `ip`.
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 fn link_query_reports_absent(error: &str) -> bool {
     error.contains("does not exist")
 }
