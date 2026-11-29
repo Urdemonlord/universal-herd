@@ -31,11 +31,12 @@
 
 #[cfg(target_os = "macos")]
 use crate::certs::CA_ISSUER;
+#[cfg(target_os = "linux")]
+use crate::runtimes::{find_program, path_dirs};
 use crate::{
     DaemonState,
     certs::{ca_crt_path, certs_dir},
     proxy::port_owner,
-    runtimes::{find_program, path_dirs},
     state::Link,
 };
 use async_trait::async_trait;
