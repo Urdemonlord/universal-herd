@@ -109,13 +109,13 @@ fn find_daemon_binary() -> Option<(PathBuf, Option<&'static str>)> {
             }
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            for (name, arg) in [("herd-daemon", None), ("herd", Some("daemon"))] {
-                let candidate = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-                if candidate.is_file() {
-                    return Some((candidate, arg));
-                }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for (name, arg) in [("herd-daemon", None), ("herd", Some("daemon"))] {
+            let candidate = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+            if candidate.is_file() {
+                return Some((candidate, arg));
             }
         }
     }

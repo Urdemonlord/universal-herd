@@ -16,8 +16,7 @@ use serde_json::{Value, json};
 use universal_herd_desktop::client;
 use universal_herd_desktop::commands::{
     daemon_status, link_project, list_domains, list_projects, list_runtimes, list_services,
-    park_project, scan_projects, start_daemon, start_service, stop_daemon_if_started,
-    stop_service,
+    park_project, scan_projects, start_daemon, start_service, stop_daemon_if_started, stop_service,
 };
 
 fn repo_root() -> PathBuf {
