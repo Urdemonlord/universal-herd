@@ -1,0 +1,1590 @@
+//! Embedded DNS server for linked `.test` domains (PR-2,
+//! protocol 1.4). Answers `*.test` from the link table in
+//! `state.json` and forwards everything else to the system
+//! resolver. Answers are computed from state every time they are
+//! needed; nothing DNS specific is stored, the same as the proxy
+//! routes in `proxy.rs`.
+//!
+//! Answer rules for one name (plan section 3, spike PR-0 section 3):
+//! 1. A linked `.test` name, or a subdomain of one, answers
+//!    127.0.0.1, TTL 60, for A queries. Other query types on a
+//!    linked name answer NOERROR with no records.
+//! 2. A `.test` name that is not linked answers NXDOMAIN.
+//! 3. Anything else is forwarded to the upstream resolver.
+//!
+//! The forwarder talks TCP only, with a 2s timeout and 1 attempt
+//! (the hickory defaults are 5s x 2 attempts, which the spike
+//! measured as a 10s SERVFAIL when the upstream is dead). TCP
+//! forwarding measured a 1ms median in the spike, and TCP is the
+//! only upstream transport that works in the sandbox (UDP sendto
+//! is blocked there). The server itself still binds UDP 53 as
+//! well as TCP 53; DNS-over-UDP is untested in the sandbox and
+//! must be verified on a real machine before PR-2 merges.
+//!
+//! API usage was verified against the hickory 0.26.3 crate
+//! sources: `Server` (not `ServerFuture`), `register_listener`
+//! takes a third argument, `TokioRuntimeProvider` lives in
+//! `hickory_resolver::net::runtime`, the shutdown token cancels
+//! `block_until_done`, and the resolver timeout/attempts live on
+//! `ResolverOpts` via `ResolverBuilder::options_mut`. Versions
+//! are pinned exactly in the workspace `Cargo.toml`.
+
+#[cfg(target_os = "macos")]
+use crate::certs::CA_ISSUER;
+#[cfg(target_os = "linux")]
+use crate::runtimes::{find_program, path_dirs};
+use crate::{
+    DaemonState,
+    certs::{ca_crt_path, certs_dir},
+    proxy::port_owner,
+    state::Link,
+};
+use async_trait::async_trait;
+use hickory_proto::{
+    op::{Header, HeaderCounts, ResponseCode},
+    rr::{RData, Record, RecordType, rdata::A, rdata::SOA},
+};
+use hickory_resolver::{
+    TokioResolver,
+    config::{ConnectionConfig, NameServerConfig, ResolverConfig},
+    net::{DnsError, NetError, runtime::TokioRuntimeProvider},
+};
+use hickory_server::{
+    net::runtime::Time,
+    proto::op::Metadata,
+    server::{Request, RequestHandler, ResponseHandler, ResponseInfo, Server},
+    zone_handler::MessageResponseBuilder,
+};
+use serde_json::{Value, json};
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs},
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+use tokio::{
+    net::{TcpListener, UdpSocket},
+    task::JoinHandle,
+};
+use tokio_util::sync::CancellationToken;
+use tracing::warn;
+
+/// Default DNS listen port. `dns.start` accepts an explicit port
+/// for tests; production use is port 53.
+pub const DEFAULT_DNS_PORT: u16 = 53;
+
+/// TTL for local `.test` answers.
+pub const LOCAL_TTL: u32 = 60;
+
+/// Upstream timeout: the hickory default is 5s, which the spike
+/// measured as a 10s SERVFAIL when the upstream is dead (5s x 2
+/// attempts). 2s x 1 attempt fails fast for a local forwarder.
+pub const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Upstream attempts: 1, for the same reason as `UPSTREAM_TIMEOUT`.
+pub const UPSTREAM_ATTEMPTS: usize = 1;
+
+/// Normalize a queried DNS name: lowercase, no trailing dot.
+pub fn normalize_name(name: &str) -> String {
+    name.trim_end_matches('.').to_lowercase()
+}
+
+/// True when the name is under the `.test` suffix.
+pub fn is_test_name(name: &str) -> bool {
+    normalize_name(name).ends_with(".test")
+}
+
+/// Answer for a `.test` name from the link table: exact match, or a
+/// sub-domain of a linked domain (plan section 3: `<sub>.nama.test`
+/// goes to the same site). Returns None when the name is not a
+/// linked `.test` name.
+pub fn resolve_local(name: &str, links: &[Link]) -> Option<Ipv4Addr> {
+    let name = normalize_name(name);
+    if !name.ends_with(".test") {
+        return None;
+    }
+    for link in links {
+        let domain = link.domain.to_lowercase();
+        if name == domain || name.ends_with(&format!(".{domain}")) {
+            return Some(Ipv4Addr::new(127, 0, 0, 1));
+        }
+    }
+    None
+}
+
+/// First nameserver in a `resolv.conf` text. Pure over the text so
+/// it can be unit-tested without touching the system file.
+pub fn first_nameserver(resolv_conf: &str) -> Option<Ipv4Addr> {
+    for line in resolv_conf.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("nameserver") {
+            continue;
+        }
+        if let Some(ip) = fields.next().and_then(|text| text.parse::<IpAddr>().ok())
+            && let IpAddr::V4(ipv4) = ip
+        {
+            return Some(ipv4);
+        }
+    }
+    None
+}
+
+/// The system resolver to forward to: the first nameserver in
+/// `/etc/resolv.conf` (Unix). `None` on Windows and on machines
+/// without a resolv.conf nameserver; the caller must then fail
+/// clearly or take an explicit `--upstream`.
+pub fn system_upstream() -> Option<IpAddr> {
+    #[cfg(unix)]
+    {
+        std::fs::read_to_string("/etc/resolv.conf")
+            .ok()
+            .and_then(|text| first_nameserver(&text))
+            .map(IpAddr::V4)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// Build the upstream forwarder: TCP only, 2s timeout, 1 attempt.
+/// The port is carried on the connection config, so a test can
+/// point the forwarder at a fake upstream on a high port.
+pub fn build_forwarder(upstream: IpAddr, upstream_port: u16) -> Result<TokioResolver, String> {
+    let mut connection = ConnectionConfig::tcp();
+    connection.port = upstream_port;
+    let config = ResolverConfig::from_name_servers(vec![NameServerConfig::new(
+        upstream,
+        true,
+        vec![connection],
+    )]);
+    let mut builder = TokioResolver::builder_with_config(config, TokioRuntimeProvider::default());
+    builder.options_mut().timeout = UPSTREAM_TIMEOUT;
+    builder.options_mut().attempts = UPSTREAM_ATTEMPTS;
+    builder.build().map_err(|error| format!("cannot build DNS forwarder: {error}"))
+}
+
+/// The hickory request handler: local `.test` answers from the
+/// daemon's link table, NXDOMAIN for unlinked `.test` names,
+/// forwarding for everything else. Links are read from the store
+/// on every request, so a link made after the server started is
+/// answered immediately, with no reload step.
+pub struct HerdDnsHandler {
+    daemon: Arc<DaemonState>,
+    resolver: Arc<TokioResolver>,
+}
+
+#[async_trait]
+impl RequestHandler for HerdDnsHandler {
+    async fn handle_request<R: ResponseHandler, T: Time>(
+        &self,
+        request: &Request,
+        response_handler: R,
+    ) -> ResponseInfo {
+        let builder = MessageResponseBuilder::from_message_request(request);
+        let metadata = Metadata::response_from_request(&request.metadata);
+        let Some(query) = request.queries.queries().first() else {
+            let response = builder.error_msg(&request.metadata, ResponseCode::FormErr);
+            return send(response_handler, request, response).await;
+        };
+        let name = query.name().to_string();
+        let qtype = query.query_type();
+        let links = {
+            let store = self.daemon.store.read().await;
+            store.state.links.clone()
+        };
+
+        // Linked `.test` name: answer locally.
+        if let Some(ip) = resolve_local(&name, &links) {
+            if qtype == RecordType::A {
+                let record =
+                    Record::from_rdata(query.name().clone().into(), LOCAL_TTL, RData::A(A(ip)));
+                let response = builder.build(metadata, std::iter::once(&record), &[], &[], &[]);
+                return send(response_handler, request, response).await;
+            }
+            // AAAA and friends on a linked name: NOERROR, no records.
+            let response = builder.build_no_records(metadata);
+            return send(response_handler, request, response).await;
+        }
+
+        // Unlinked `.test` name: it does not exist in our table.
+        if is_test_name(&name) {
+            let response = builder.error_msg(&request.metadata, ResponseCode::NXDomain);
+            return send(response_handler, request, response).await;
+        }
+
+        // Everything else: forward to the upstream resolver.
+        // A negative upstream answer keeps its response code
+        // and its authority records; only a transport failure
+        // becomes SERVFAIL.
+        match self.resolver.lookup(query.name().clone(), qtype).await {
+            Ok(lookup) => {
+                let answers: Vec<Record> = lookup.answers().to_vec();
+                let response = builder.build(metadata, answers.iter(), &[], &[], &[]);
+                send(response_handler, request, response).await
+            }
+            Err(error) => match negative_response_parts(&error) {
+                Some((code, soa, authorities)) => {
+                    let mut metadata = metadata;
+                    metadata.response_code = code;
+                    let soa_record = soa.map(|record| {
+                        Record::from_rdata(
+                            record.name.clone(),
+                            record.ttl,
+                            RData::SOA(record.data.clone()),
+                        )
+                    });
+                    let response = builder.build(
+                        metadata,
+                        std::iter::empty(),
+                        authorities.iter().copied(),
+                        soa_record.iter(),
+                        std::iter::empty(),
+                    );
+                    send(response_handler, request, response).await
+                }
+                None => {
+                    let response = builder.error_msg(&request.metadata, ResponseCode::ServFail);
+                    send(response_handler, request, response).await
+                }
+            },
+        }
+    }
+}
+
+/// The parts of an upstream negative answer worth preserving:
+/// its response code, its SOA record, and its authority
+/// records. `None` when the error is not a negative answer (a
+/// transport failure, a timeout, a refused connection), which
+/// stays SERVFAIL. The SOA record appears exactly once: hickory
+/// puts it in both `NoRecords.soa` and `NoRecords.authorities`
+/// (it is extracted from the authority section), and the
+/// response builder chains the separate SOA slot back into the
+/// authority section, so forwarding both would emit it twice.
+/// Authority records that are the same SOA are dropped here;
+/// the separate SOA slot carries it. An explicit upstream
+/// refusal (REFUSED, SERVFAIL, and friends) keeps its code too.
+/// Split out so the mapping is unit-testable without a live
+/// upstream.
+type NegativeResponse<'a> = Option<(ResponseCode, Option<&'a Record<SOA>>, Vec<&'a Record>)>;
+
+fn negative_response_parts(error: &NetError) -> NegativeResponse<'_> {
+    match error {
+        NetError::Dns(DnsError::NoRecordsFound(no_records)) => {
+            let authorities: &[Record] = no_records.authorities.as_deref().unwrap_or_default();
+            let authorities: Vec<&Record> = match &no_records.soa {
+                Some(soa) => authorities
+                    .iter()
+                    .filter(|record| {
+                        record.record_type() != RecordType::SOA || record.name != soa.name
+                    })
+                    .collect(),
+                None => authorities.iter().collect(),
+            };
+            Some((no_records.response_code, no_records.soa.as_deref(), authorities))
+        }
+        NetError::Dns(DnsError::ResponseCode(code)) => Some((*code, None, Vec::new())),
+        _ => None,
+    }
+}
+
+/// Send a DNS response. A send failure means the client is gone;
+/// log it and return a SERVFAIL info instead of unwrapping (the
+/// spike flagged its own unwrap here as not production-safe).
+async fn send<'a, R: ResponseHandler>(
+    mut response_handler: R,
+    request: &Request,
+    response: hickory_server::zone_handler::MessageResponse<
+        '_,
+        'a,
+        impl Iterator<Item = &'a Record> + Send + 'a,
+        impl Iterator<Item = &'a Record> + Send + 'a,
+        impl Iterator<Item = &'a Record> + Send + 'a,
+        impl Iterator<Item = &'a Record> + Send + 'a,
+    >,
+) -> ResponseInfo {
+    match response_handler.send_response(response).await {
+        Ok(info) => info,
+        Err(error) => {
+            warn!(%error, "dns response send failed");
+            let mut metadata = Metadata::response_from_request(&request.metadata);
+            metadata.response_code = ResponseCode::ServFail;
+            ResponseInfo::from(Header { metadata, counts: HeaderCounts::default() })
+        }
+    }
+}
+
+/// A running DNS server: its port, start time, upstream, the
+/// shutdown token, and the server task. Stopping cancels the
+/// token and waits for `block_until_done` to finish, so no query
+/// is cut off mid-flight by dropping the task.
+pub struct DnsHandle {
+    pub port: u16,
+    pub started_at: SystemTime,
+    pub upstream: IpAddr,
+    pub upstream_port: u16,
+    shutdown: CancellationToken,
+    task: JoinHandle<()>,
+}
+
+impl DnsHandle {
+    /// True when the server task already finished on its own (the
+    /// listener died). `dns.status` reports such a handle as not
+    /// running, and `dns.start` may replace it, mirroring the
+    /// proxy's terminated-listener handling.
+    pub fn is_finished(&self) -> bool {
+        self.task.is_finished()
+    }
+
+    pub async fn stop(self) {
+        self.shutdown.cancel();
+        let _ = self.task.await;
+    }
+}
+
+/// Bind failure for `dns.start`, with the UDP/TCP protocol in the
+/// message. Shares the proxy's normalization, so an address-in-use
+/// failure always reports "Address already in use" on every OS and
+/// the integration test's assertion holds on Windows too.
+fn dns_bind_error_message(protocol: &str, port: u16, error: &std::io::Error) -> String {
+    format!("cannot bind {protocol} 127.0.0.1:{port}: {}", crate::proxy::bind_error_text(error))
+}
+
+/// Start the DNS server on 127.0.0.1:`port`, answering `.test`
+/// from the link table and forwarding the rest to `upstream`.
+/// Fails with a clear message when a socket cannot bind, naming
+/// the owning process when it can be detected on Linux.
+pub async fn start_dns(
+    state: Arc<DaemonState>,
+    port: u16,
+    upstream: IpAddr,
+    upstream_port: u16,
+) -> Result<DnsHandle, String> {
+    let resolver = Arc::new(build_forwarder(upstream, upstream_port)?);
+    let handler = HerdDnsHandler { daemon: Arc::clone(&state), resolver };
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), port);
+    let udp = UdpSocket::bind(addr).await.map_err(|error| {
+        let owner = port_owner(port).map(|name| format!(" (owned by {name})")).unwrap_or_default();
+        format!("{}{owner}", dns_bind_error_message("UDP", port, &error))
+    })?;
+    let tcp = TcpListener::bind(addr).await.map_err(|error| {
+        let owner = port_owner(port).map(|name| format!(" (owned by {name})")).unwrap_or_default();
+        format!("{}{owner}", dns_bind_error_message("TCP", port, &error))
+    })?;
+    let mut server = Server::new(handler);
+    server.register_socket(udp);
+    server.register_listener(tcp, Duration::from_secs(5), 4096);
+    let shutdown = server.shutdown_token().clone();
+    let task = tokio::spawn(async move {
+        if let Err(error) = server.block_until_done().await {
+            warn!(%error, "dns server ended with error");
+        }
+    });
+    Ok(DnsHandle { port, started_at: SystemTime::now(), upstream, upstream_port, shutdown, task })
+}
+
+/// How the OS resolver was registered, for `dns.install` replies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolverMethod {
+    /// Linux, systemd-resolved via `resolvectl`.
+    Resolvectl,
+    /// macOS, `/etc/resolver/test`.
+    EtcResolver,
+    /// Windows, NRPT rule.
+    Nrpt,
+}
+
+impl ResolverMethod {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Resolvectl => "resolvectl",
+            Self::EtcResolver => "etc-resolver",
+            Self::Nrpt => "nrpt",
+        }
+    }
+}
+
+fn run_command(program: &str, args: &[&str]) -> Result<String, String> {
+    // Resolve through the search path first: `Command::new`
+    // would resolve a bare name through the process-wide PATH,
+    // which the tests must not mutate (see the test-only
+    // prepend in `runtimes::path_dirs`).
+    let resolved = crate::runtimes::resolve_command(program)
+        .ok_or_else(|| format!("cannot run {program}: not found in PATH"))?;
+    let output = std::process::Command::new(resolved)
+        .args(args)
+        .output()
+        .map_err(|error| format!("cannot run {program}: {error}"))?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).to_string());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = stderr.trim();
+    if detail.is_empty() {
+        return Err(format!("{program} {} failed with status {}", args.join(" "), output.status));
+    }
+    Err(format!("{program} {} failed: {detail}", args.join(" ")))
+}
+
+/// Name of the dummy interface the Linux resolver
+/// registration uses. systemd-resolved refuses DNS settings on
+/// the loopback link (`lo` is rejected as a loopback device by
+/// `verify_unmanaged_link`, and root cannot bypass that check),
+/// so the registration lives on this dummy link instead. The
+/// link carries no traffic; it only gives resolvectl a
+/// non-loopback link to attach the 127.0.0.1 DNS server and the
+/// `~test` routing domain to.
+#[cfg(target_os = "linux")]
+const DUMMY_LINK: &str = "herd-dns";
+
+/// Create the herd-dns dummy interface and bring it up, if it
+/// does not exist yet. Idempotent: an existing link is left
+/// alone, and a link that appears between the check and the
+/// create is tolerated. The activation step runs for an existing
+/// link too: a previous install may have created the link and
+/// then failed to bring it up, and returning early would leave
+/// it down forever.
+#[cfg(target_os = "linux")]
+fn ensure_dummy_link() -> Result<(), String> {
+    if run_command("ip", &["link", "show", DUMMY_LINK]).is_ok() {
+        return bring_dummy_link_up();
+    }
+    match run_command("ip", &["link", "add", DUMMY_LINK, "type", "dummy"]) {
+        Ok(_) => {}
+        Err(error) if error.contains("exists") => {}
+        Err(error) => {
+            return Err(format!(
+                "{error}. Registration needs privilege: run as root, or run \
+                `sudo ip link add {DUMMY_LINK} type dummy && sudo ip link set {DUMMY_LINK} up` yourself"
+            ));
+        }
+    }
+    bring_dummy_link_up()
+}
+
+/// Bring the herd-dns dummy interface up. Split out so both a
+/// new link and an already-existing one go through the same
+/// activation step.
+#[cfg(target_os = "linux")]
+fn bring_dummy_link_up() -> Result<(), String> {
+    run_command("ip", &["link", "set", DUMMY_LINK, "up"]).map_err(|error| {
+        format!(
+            "{error}. Registration needs privilege: run as root, or run \
+            `sudo ip link set {DUMMY_LINK} up` yourself"
+        )
+    })?;
+    Ok(())
+}
+
+/// Remove the herd-dns dummy interface, if it exists. A missing
+/// link is not an error; uninstall is idempotent. The returned
+/// string describes what happened to the link, for the uninstall
+/// detail. When `ip` is not installed the inert link, if any,
+/// is left in place and the detail says so, instead of failing
+/// an uninstall whose registration is already gone.
+#[cfg(target_os = "linux")]
+fn remove_dummy_link() -> Result<String, String> {
+    if find_program("ip", &path_dirs()).is_none() {
+        return Ok(
+            "`ip` (iproute2) is not installed; the herd-dns dummy link, if any, was left in place"
+                .into(),
+        );
+    }
+    if run_command("ip", &["link", "show", DUMMY_LINK]).is_err() {
+        return Ok("herd-dns dummy link already absent".into());
+    }
+    run_command("ip", &["link", "del", DUMMY_LINK]).map_err(|error| {
+        format!(
+            "{error}. Uninstall needs privilege: run as root, or run \
+            `sudo ip link del {DUMMY_LINK}` yourself"
+        )
+    })?;
+    Ok("removed the herd-dns dummy link".into())
+}
+
+/// Register the OS resolver so `*.test` queries reach this
+/// daemon's DNS server on 127.0.0.1:53. This only registers the
+/// resolver; it does not start the DNS server (run `herd dns
+/// start` for that) and it does not install any helper: there is
+/// no setuid/sudo helper in this PR, that is still an open
+/// product decision. Registration needs privilege, so as a
+/// non-root user the command fails and the error names the exact
+/// privileged command to run instead of pretending it worked.
+pub fn install_resolver() -> Result<(ResolverMethod, String), String> {
+    #[cfg(target_os = "linux")]
+    {
+        if find_program("resolvectl", &path_dirs()).is_none() {
+            return Err("systemd-resolved (resolvectl) was not found on this machine; \
+                Herd cannot register the .test resolver here. On a system without \
+                systemd-resolved, register 127.0.0.1 for .test with your DNS manager \
+                (NetworkManager, dnsmasq) instead"
+                .into());
+        }
+        if find_program("ip", &path_dirs()).is_none() {
+            return Err("`ip` (iproute2) was not found on this machine; \
+                Herd cannot create the herd-dns dummy interface. Install \
+                iproute2, or register 127.0.0.1 for .test with your DNS manager \
+                (NetworkManager, dnsmasq) instead"
+                .into());
+        }
+        ensure_dummy_link()?;
+        run_command("resolvectl", &["dns", DUMMY_LINK, "127.0.0.1"]).map_err(|error| {
+            format!(
+                "{error}. Registration needs privilege: run as root, or run \
+                `sudo resolvectl dns {DUMMY_LINK} 127.0.0.1 && sudo resolvectl domain {DUMMY_LINK} ~test` yourself"
+            )
+        })?;
+        run_command("resolvectl", &["domain", DUMMY_LINK, "~test"]).map_err(|error| {
+            format!(
+                "{error}. Registration needs privilege: run as root, or run \
+                `sudo resolvectl domain {DUMMY_LINK} ~test` yourself"
+            )
+        })?;
+        Ok((
+            ResolverMethod::Resolvectl,
+            format!("resolvectl dns {DUMMY_LINK} 127.0.0.1; resolvectl domain {DUMMY_LINK} ~test"),
+        ))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let dir = std::path::Path::new("/etc/resolver");
+        if let Err(error) = std::fs::create_dir_all(dir) {
+            return Err(format!(
+                "cannot create /etc/resolver: {error}. Registration needs privilege: run as root, \
+                or run `sudo mkdir -p /etc/resolver && sudo sh -c 'printf \"nameserver 127.0.0.1\\n\" > /etc/resolver/test'` yourself"
+            ));
+        }
+        if let Err(error) = std::fs::write(dir.join("test"), "nameserver 127.0.0.1\n") {
+            return Err(format!(
+                "cannot write /etc/resolver/test: {error}. Registration needs privilege: run as root, \
+                or run `sudo mkdir -p /etc/resolver && sudo sh -c 'printf \"nameserver 127.0.0.1\\n\" > /etc/resolver/test'` yourself"
+            ));
+        }
+        // Best effort: nudge mDNSResponder to re-read /etc/resolver.
+        let _ = run_command("killall", &["-HUP", "mDNSResponder"]);
+        Ok((ResolverMethod::EtcResolver, "wrote /etc/resolver/test".into()))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        run_command(
+            "powershell",
+            &[
+                "-NoProfile",
+                "-Command",
+                "Add-DnsClientNrptRule -Namespace \".test\" -NameServers \"127.0.0.1\" -DisplayName \"Herd\"",
+            ],
+        )
+        .map_err(|error| {
+            format!(
+                "{error}. Registration needs an elevated PowerShell: run PowerShell as \
+                Administrator and run `Add-DnsClientNrptRule -Namespace \".test\" \
+                -NameServers \"127.0.0.1\" -DisplayName \"Herd\"` yourself"
+            )
+        })?;
+        Ok((
+            ResolverMethod::Nrpt,
+            "Add-DnsClientNrptRule -Namespace \".test\" -NameServers \"127.0.0.1\"".into(),
+        ))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        Err("resolver registration is not implemented for this OS yet".into())
+    }
+}
+
+/// Map a `/etc/resolver/test` removal result to the macOS
+/// uninstall outcome. Only a missing file is a silent success:
+/// every other failure (a root-owned file the daemon cannot
+/// remove, a permission error) is reported with the privileged
+/// removal command, instead of claiming success while macOS
+/// keeps using the registration. Pure over the io result so it
+/// is unit-testable without touching the system file; the
+/// caller is macOS-only, the tests run everywhere.
+#[cfg(any(test, target_os = "macos"))]
+fn macos_uninstall_outcome(result: std::io::Result<()>) -> Result<bool, String> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!(
+            "cannot remove /etc/resolver/test: {error}. Uninstall needs privilege: run as root, \
+            or run `sudo rm /etc/resolver/test` yourself"
+        )),
+    }
+}
+
+/// Normalized body of a PEM certificate (the base64 payload,
+/// no header, footer, or whitespace), so the same certificate
+/// compares equal regardless of line wrapping.
+#[cfg(any(test, target_os = "macos"))]
+fn pem_body(pem: &str) -> String {
+    pem.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("-----"))
+        .collect()
+}
+
+/// True when any certificate in `keychain_pem` (PEM blocks
+/// printed by `security find-certificate -p`) is the same
+/// certificate as `ca_pem`. Pure over the text so it is
+/// unit-testable without a keychain.
+#[cfg(any(test, target_os = "macos"))]
+fn keychain_has_current_ca(ca_pem: &str, keychain_pem: &str) -> bool {
+    let current = pem_body(ca_pem);
+    if current.is_empty() {
+        return false;
+    }
+    keychain_pem.split("-----BEGIN CERTIFICATE-----").skip(1).any(|block| {
+        let end = block.find("-----END CERTIFICATE-----").unwrap_or(block.len());
+        pem_body(&block[..end]) == current
+    })
+}
+
+/// Whether an `ip link show` failure confirms the dummy link is
+/// absent. iproute2 reports a missing device as
+/// `Device "herd-dns" does not exist.`; any other failure (a
+/// netlink error, no permission, ...) is not evidence of
+/// absence. Pure over the error text so it is unit-testable
+/// without `ip`.
+#[cfg(target_os = "linux")]
+fn link_query_reports_absent(error: &str) -> bool {
+    error.contains("does not exist")
+}
+
+/// Undo `install_resolver`: remove the OS resolver registration.
+/// A missing registration is not an error; uninstall is
+/// idempotent.
+pub fn uninstall_resolver() -> Result<(ResolverMethod, String), String> {
+    #[cfg(target_os = "linux")]
+    {
+        if find_program("resolvectl", &path_dirs()).is_none() {
+            return Err(
+                "systemd-resolved (resolvectl) was not found on this machine; nothing to uninstall"
+                    .into(),
+            );
+        }
+        // A second uninstall must not fail: `resolvectl revert`
+        // on a missing link errors before the dummy link can be
+        // removed, so a confirmed-absent link reports uninstalled
+        // up front. Only the iproute2 "does not exist" signal
+        // confirms absence: any other query failure says
+        // nothing about the link, so it is propagated instead
+        // of reported as absent. A missing `ip` binary leaves
+        // the question open, and then revert runs as before.
+        match run_command("ip", &["link", "show", DUMMY_LINK]) {
+            Ok(_) => {}
+            Err(error) if error.contains("cannot run ip") => {}
+            Err(error) if link_query_reports_absent(&error) => {
+                return Ok((
+                    ResolverMethod::Resolvectl,
+                    "herd-dns dummy link already absent; nothing to uninstall".into(),
+                ));
+            }
+            Err(error) => {
+                return Err(format!("cannot check whether the {DUMMY_LINK} link exists: {error}"));
+            }
+        }
+        run_command("resolvectl", &["revert", DUMMY_LINK]).map_err(|error| {
+            format!(
+                "{error}. Uninstall needs privilege: run as root, or run \
+                `sudo resolvectl revert {DUMMY_LINK}` yourself"
+            )
+        })?;
+        let link_note = remove_dummy_link()?;
+        Ok((ResolverMethod::Resolvectl, format!("resolvectl revert {DUMMY_LINK}; {link_note}")))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let path = std::path::Path::new("/etc/resolver/test");
+        match macos_uninstall_outcome(std::fs::remove_file(path)) {
+            Ok(removed) => {
+                let _ = run_command("killall", &["-HUP", "mDNSResponder"]);
+                Ok((
+                    ResolverMethod::EtcResolver,
+                    if removed {
+                        "removed /etc/resolver/test".into()
+                    } else {
+                        "/etc/resolver/test was already absent".into()
+                    },
+                ))
+            }
+            Err(message) => Err(message),
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        run_command(
+            "powershell",
+            &[
+                "-NoProfile",
+                "-Command",
+                "Get-DnsClientNrptRule | Where-Object { $_.DisplayName -eq 'Herd' } | Remove-DnsClientNrptRule -Force",
+            ],
+        )
+        .map_err(|error| {
+            format!(
+                "{error}. Uninstall needs an elevated PowerShell: run PowerShell as \
+                Administrator and remove the Herd NRPT rule yourself"
+            )
+        })?;
+        Ok((ResolverMethod::Nrpt, "removed the Herd NRPT rule".into()))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        Err("resolver unregistration is not implemented for this OS yet".into())
+    }
+}
+
+/// One layer of the `system.doctor` report. `yes` / `no` are
+/// facts; `unknown` means the check could not be run on this
+/// machine, never a guess.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Check {
+    Yes,
+    No,
+    Unknown,
+}
+
+impl Check {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Yes => "yes",
+            Self::No => "no",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// True when a `resolvectl dns|domain <link>` output lists
+/// exactly `expected` as one whitespace-separated value after
+/// the `Link N (<name>):` prefix. A substring check is wrong:
+/// `127.0.0.10` contains `127.0.0.1` and `~testing` contains
+/// `~test`, so both would report a route that does not exist.
+/// Pure over the text so it is unit-testable without resolvectl.
+#[cfg(any(test, target_os = "linux"))]
+fn resolvectl_lists(output: &str, expected: &str) -> bool {
+    output
+        .split_once(':')
+        .map(|(_, values)| values.split_whitespace().any(|value| value == expected))
+        .unwrap_or(false)
+}
+
+/// True when an `/etc/resolver/test` file routes `.test` to this
+/// daemon: some active `nameserver` line names exactly
+/// `127.0.0.1`. A substring check is wrong: `127.0.0.10`
+/// contains `127.0.0.1`, and a commented-out line is not an
+/// active entry. Pure over the text so it is unit-testable
+/// without the file.
+#[cfg(any(test, target_os = "macos"))]
+fn resolver_file_routes_to_localhost(text: &str) -> bool {
+    text.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        fields.next() == Some("nameserver")
+            && fields.next().and_then(|value| value.parse::<IpAddr>().ok())
+                == Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)))
+    })
+}
+
+/// Probe whether the OS resolver routes `.test` to this daemon.
+/// Linux reads the live resolvectl link settings; macOS reads
+/// `/etc/resolver/test`; Windows is not probed yet, so it reports
+/// unknown instead of a guess.
+fn probe_registration() -> (Check, String) {
+    #[cfg(target_os = "linux")]
+    {
+        if find_program("resolvectl", &path_dirs()).is_none() {
+            return (
+                Check::Unknown,
+                "resolvectl not found; cannot tell whether .test is registered".into(),
+            );
+        }
+        let dns = run_command("resolvectl", &["dns", DUMMY_LINK]);
+        let domains = run_command("resolvectl", &["domain", DUMMY_LINK]);
+        match (dns, domains) {
+            (Ok(dns), Ok(domains)) => {
+                if resolvectl_lists(&dns, "127.0.0.1") && resolvectl_lists(&domains, "~test") {
+                    (Check::Yes, format!("resolvectl: {DUMMY_LINK} routes ~test to 127.0.0.1"))
+                } else {
+                    (
+                        Check::No,
+                        format!(
+                            "resolvectl: {DUMMY_LINK} does not route ~test to 127.0.0.1; run `herd dns install`"
+                        ),
+                    )
+                }
+            }
+            (Err(error), _) | (_, Err(error)) => {
+                (Check::Unknown, format!("resolvectl query failed: {error}"))
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        match std::fs::read_to_string("/etc/resolver/test") {
+            Ok(text) if resolver_file_routes_to_localhost(&text) => {
+                (Check::Yes, "/etc/resolver/test routes .test to 127.0.0.1".into())
+            }
+            Ok(_) => (
+                Check::No,
+                "/etc/resolver/test exists but does not point at 127.0.0.1; run `herd dns install`"
+                    .into(),
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                (Check::No, "/etc/resolver/test does not exist; run `herd dns install`".into())
+            }
+            Err(error) => (Check::Unknown, format!("cannot read /etc/resolver/test: {error}")),
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        (
+            Check::Unknown,
+            "NRPT detection is not implemented yet; check with `Get-DnsClientNrptRule`".into(),
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        (Check::Unknown, "resolver detection is not implemented for this OS yet".into())
+    }
+}
+
+/// Probe whether the Herd CA is in the system trust store.
+/// Linux checks the Debian/Ubuntu bundle for the CA text;
+/// macOS asks the System keychain; Windows is not probed yet.
+fn probe_ca_trust(config_dir: &std::path::Path) -> (bool, Check, String) {
+    let ca = ca_crt_path(&certs_dir(config_dir));
+    if !ca.exists() {
+        return (
+            false,
+            Check::No,
+            "no Herd CA yet; run `herd domains secure <domain>` first".into(),
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let bundle = std::path::Path::new("/etc/ssl/certs/ca-certificates.crt");
+        match (std::fs::read_to_string(&ca), std::fs::read_to_string(bundle)) {
+            (Ok(ca_text), Ok(bundle_text)) => {
+                if bundle_text.contains(ca_text.trim()) {
+                    (true, Check::Yes, "Herd CA is in /etc/ssl/certs/ca-certificates.crt".into())
+                } else {
+                    (
+                        true,
+                        Check::No,
+                        "Herd CA exists but is not in the system bundle; trust install is PR-3"
+                            .into(),
+                    )
+                }
+            }
+            (Err(error), _) => (true, Check::Unknown, format!("cannot read the Herd CA: {error}")),
+            (_, Err(_)) => (
+                true,
+                Check::Unknown,
+                "no Debian/Ubuntu CA bundle found; RHEL-style trust stores are not probed yet"
+                    .into(),
+            ),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // `find-certificate -c` matches by name only, so an
+        // older Herd CA would report the current one as trusted.
+        // Compare the certificate itself instead: print the
+        // keychain matches as PEM and check whether any of them
+        // is byte-for-byte the current CA.
+        match std::fs::read_to_string(&ca) {
+            Err(error) => (true, Check::Unknown, format!("cannot read the Herd CA: {error}")),
+            Ok(ca_pem) => match run_command(
+                "security",
+                &[
+                    "find-certificate",
+                    "-p",
+                    "-c",
+                    CA_ISSUER,
+                    "-a",
+                    "/Library/Keychains/System.keychain",
+                ],
+            ) {
+                Ok(found_pem)
+                    if !found_pem.contains("-----BEGIN CERTIFICATE-----") =>
+                {
+                    (
+                        true,
+                        Check::No,
+                        "Herd CA is not in the System keychain; trust install is PR-3".into(),
+                    )
+                }
+                Ok(found_pem) if keychain_has_current_ca(&ca_pem, &found_pem) => {
+                    (true, Check::Yes, "Herd CA is in the System keychain".into())
+                }
+                Ok(_) => (
+                    true,
+                    Check::No,
+                    "a Herd CA is in the System keychain, but it is not the current one; trust install is PR-3"
+                        .into(),
+                ),
+                // The query itself failed to run (no `security`
+                // binary, a broken keychain): that is not proof
+                // the CA is absent, so report unknown with the
+                // diagnostic instead of a confident no.
+                Err(error) => (
+                    true,
+                    Check::Unknown,
+                    format!("cannot query the System keychain: {error}"),
+                ),
+            },
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = ca;
+        (
+            true,
+            Check::Unknown,
+            "Windows trust store detection is not implemented yet; check with `certutil -store Root`"
+                .into(),
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = ca;
+        (true, Check::Unknown, "CA trust detection is not implemented for this OS yet".into())
+    }
+}
+
+/// The `system.doctor` report: the three layers (DNS resolve,
+/// proxy listen, CA trust), one by one. Every probe reports what
+/// it actually found; anything that cannot be detected is
+/// `unknown`, never a guessed yes.
+pub async fn doctor_report(state: &DaemonState) -> Value {
+    let config_dir = state.config_dir().to_path_buf();
+    let (dns_running, dns_port) = {
+        let slot = state.dns.lock().await;
+        match slot.as_ref() {
+            Some(handle) if !handle.is_finished() => (true, Some(handle.port)),
+            _ => (false, None),
+        }
+    };
+    let domains = answered_domains(state).await;
+    let first_domain = domains.first().cloned();
+    let domains = domains.len();
+
+    // Layer 1, DNS: does the daemon itself answer a linked name?
+    let (direct_answer, direct_detail) =
+        flatten_direct_probe(dns_running, dns_port, first_domain.clone()).await;
+
+    // Layer 1, registration: does the OS route .test to the daemon?
+    let (registered, registration_detail) = tokio::task::spawn_blocking(probe_registration)
+        .await
+        .unwrap_or((Check::Unknown, "resolver probe task failed".into()));
+
+    // Layer 1, end to end: does the system resolver answer?
+    let system_resolves = match first_domain.clone() {
+        None => (Check::Unknown, "no linked domain to test".into()),
+        Some(domain) => {
+            let target = format!("{domain}:80");
+            match tokio::task::spawn_blocking(move || {
+                target.to_socket_addrs().map(|mut iter| iter.next())
+            })
+            .await
+            {
+                Ok(Ok(Some(addr))) if addr.ip() == IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)) => (
+                    Check::Yes,
+                    format!("{domain} resolves to 127.0.0.1 through the system resolver"),
+                ),
+                Ok(Ok(Some(addr))) => (
+                    Check::No,
+                    format!(
+                        "{domain} resolves to {} through the system resolver, not 127.0.0.1",
+                        addr.ip()
+                    ),
+                ),
+                Ok(Ok(None)) => {
+                    (Check::No, format!("{domain} does not resolve through the system resolver"))
+                }
+                Ok(Err(error)) => (
+                    Check::No,
+                    format!("{domain} does not resolve through the system resolver: {error}"),
+                ),
+                Err(error) => {
+                    (Check::Unknown, format!("system resolution probe task failed: {error}"))
+                }
+            }
+        }
+    };
+
+    // Layer 2, proxy: is it listening?
+    let proxy = {
+        let slot = state.proxy.lock().await;
+        match slot.as_ref() {
+            Some(handle) if !handle.is_terminated() => {
+                json!({"running": true, "port": handle.port})
+            }
+            _ => json!({"running": false, "port": null}),
+        }
+    };
+
+    // Layer 3, CA: does it exist, and is it trusted?
+    let (ca_exists, ca_trusted, ca_detail) =
+        tokio::task::spawn_blocking(move || probe_ca_trust(&config_dir)).await.unwrap_or((
+            false,
+            Check::Unknown,
+            "CA probe task failed".into(),
+        ));
+
+    json!({
+        "dns": {
+            "daemon_running": dns_running,
+            "port": dns_port,
+            "domains_answered": domains,
+            "direct_answer": direct_answer,
+            "direct_detail": direct_detail,
+            "resolver_registered": registered.as_str(),
+            "registration_detail": registration_detail,
+            "system_resolves": system_resolves.0.as_str(),
+            "system_detail": system_resolves.1,
+        },
+        "proxy": proxy,
+        "ca": {
+            "exists": ca_exists,
+            "trusted": ca_trusted.as_str(),
+            "detail": ca_detail,
+        },
+    })
+}
+
+/// Run the direct-answer probe against the running DNS server.
+/// Split out of `doctor_report` so the main flow stays readable:
+/// the probe needs an owned resolver and a parsed name, and every
+/// failure mode reports `fail` with the reason instead of
+/// panicking on a bad name.
+async fn flatten_direct_probe(
+    dns_running: bool,
+    dns_port: Option<u16>,
+    first_domain: Option<String>,
+) -> (&'static str, String) {
+    if !dns_running {
+        return ("not_running", "DNS server is not running; run `herd dns start`".into());
+    }
+    let Some(domain) = first_domain else {
+        return (
+            "no_domain",
+            "no linked domain to test; link a project first with `herd projects link`".into(),
+        );
+    };
+    let Some(port) = dns_port else {
+        return ("not_running", "DNS server is not running; run `herd dns start`".into());
+    };
+    let resolver = match build_forwarder(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), port) {
+        Ok(resolver) => resolver,
+        Err(error) => return ("fail", format!("cannot build a DNS probe client: {error}")),
+    };
+    use hickory_proto::rr::Name;
+    let name: Name = match domain.parse() {
+        Ok(name) => name,
+        Err(error) => return ("fail", format!("linked domain {domain:?} does not parse: {error}")),
+    };
+    match resolver.lookup_ip(name).await {
+        Ok(ips) => {
+            let ips: Vec<IpAddr> = ips.iter().collect();
+            if ips.iter().any(|ip| *ip == IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))) {
+                ("ok", format!("{domain} resolves to 127.0.0.1 via the Herd DNS server"))
+            } else {
+                ("fail", format!("{domain} resolved to {ips:?}, not 127.0.0.1"))
+            }
+        }
+        Err(error) => ("fail", format!("{domain} lookup failed: {error}")),
+    }
+}
+
+/// Linked domains currently answered by the DNS server, sorted.
+/// Only `.test` domains: `projects.link` also accepts plain
+/// names such as `example.com`, and those are forwarded upstream,
+/// never answered locally. Counting them would make status and
+/// doctor claim answers the server cannot give, and doctor
+/// would probe the wrong name first.
+pub async fn answered_domains(state: &DaemonState) -> Vec<String> {
+    let store = state.store.read().await;
+    let mut domains: Vec<String> = store
+        .state
+        .links
+        .iter()
+        .map(|link| link.domain.clone())
+        .filter(|domain| is_test_name(domain))
+        .collect();
+    domains.sort();
+    domains.dedup();
+    domains
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{Link, State};
+
+    fn links() -> Vec<Link> {
+        vec![
+            Link { path: "/home/arya/projek/myapp".into(), domain: "myapp.test".into() },
+            Link { path: "/home/arya/projek/blog".into(), domain: "blog.test".into() },
+        ]
+    }
+
+    #[test]
+    fn exact_match_resolves() {
+        assert_eq!(resolve_local("myapp.test", &links()), Some(Ipv4Addr::new(127, 0, 0, 1)));
+    }
+
+    #[test]
+    fn subdomain_of_linked_resolves() {
+        assert_eq!(resolve_local("api.myapp.test", &links()), Some(Ipv4Addr::new(127, 0, 0, 1)));
+    }
+
+    #[test]
+    fn unlinked_test_name_does_not_resolve() {
+        assert_eq!(resolve_local("other.test", &links()), None);
+    }
+
+    #[test]
+    fn non_test_name_does_not_resolve() {
+        assert_eq!(resolve_local("example.com", &links()), None);
+        assert_eq!(resolve_local("myapp.testing", &links()), None);
+    }
+
+    #[test]
+    fn name_matching_is_case_insensitive_and_dot_tolerant() {
+        assert_eq!(resolve_local("MyApp.TEST.", &links()), Some(Ipv4Addr::new(127, 0, 0, 1)));
+    }
+
+    #[test]
+    fn is_test_name_checks_suffix() {
+        assert!(is_test_name("foo.test"));
+        assert!(!is_test_name("foo.testing"));
+        assert!(!is_test_name("example.com"));
+    }
+
+    #[test]
+    fn resolvectl_match_is_exact_not_substring() {
+        assert!(resolvectl_lists("Link 2 (herd-dns): 127.0.0.1", "127.0.0.1"));
+        assert!(resolvectl_lists("Link 2 (herd-dns): 8.8.8.8 127.0.0.1", "127.0.0.1"));
+        assert!(resolvectl_lists("Link 2 (herd-dns): ~test", "~test"));
+        // Lookalikes must not match: 127.0.0.10 is not 127.0.0.1
+        // and ~testing is not ~test.
+        assert!(!resolvectl_lists("Link 2 (herd-dns): 127.0.0.10", "127.0.0.1"));
+        assert!(!resolvectl_lists("Link 2 (herd-dns): ~testing", "~test"));
+        assert!(!resolvectl_lists("Link 2 (herd-dns):", "127.0.0.1"));
+        assert!(!resolvectl_lists("", "127.0.0.1"));
+    }
+
+    #[test]
+    fn resolver_file_match_is_exact_not_substring() {
+        assert!(resolver_file_routes_to_localhost("nameserver 127.0.0.1\n"));
+        assert!(resolver_file_routes_to_localhost("nameserver 127.0.0.10\nnameserver 127.0.0.1\n"));
+        assert!(resolver_file_routes_to_localhost("  nameserver 127.0.0.1 # local\n"));
+        // Lookalikes must not match: 127.0.0.10 is not 127.0.0.1,
+        // and a commented-out line is not an active entry.
+        assert!(!resolver_file_routes_to_localhost("nameserver 127.0.0.10\n"));
+        assert!(!resolver_file_routes_to_localhost("# nameserver 127.0.0.1\n"));
+        assert!(!resolver_file_routes_to_localhost("nameserver not-an-ip\n"));
+        assert!(!resolver_file_routes_to_localhost(""));
+    }
+
+    #[test]
+    fn explicit_child_link_beats_parent() {
+        let child_links = vec![
+            Link { path: "/srv/app".into(), domain: "app.test".into() },
+            Link { path: "/srv/z".into(), domain: "z.app.test".into() },
+        ];
+        assert_eq!(resolve_local("z.app.test", &child_links), Some(Ipv4Addr::new(127, 0, 0, 1)));
+        assert_eq!(
+            resolve_local("api.z.app.test", &child_links),
+            Some(Ipv4Addr::new(127, 0, 0, 1))
+        );
+        // A suffix lookalike is not a subdomain.
+        assert_eq!(resolve_local("notmyapp.test", &links()), None);
+        assert_eq!(resolve_local("myapp.test.evil.com", &links()), None);
+    }
+
+    #[test]
+    fn resolv_conf_first_nameserver() {
+        let text = "# comment\nnameserver 198.19.0.1\nnameserver 8.8.8.8\n";
+        assert_eq!(first_nameserver(text), Some(Ipv4Addr::new(198, 19, 0, 1)));
+        assert_eq!(first_nameserver(""), None);
+        assert_eq!(first_nameserver("nameserver ::1\n"), None);
+        assert_eq!(first_nameserver("nameserver not-an-ip\n"), None);
+        assert_eq!(
+            first_nameserver("search example.com\nnameserver 1.1.1.1\n"),
+            Some(Ipv4Addr::new(1, 1, 1, 1))
+        );
+    }
+
+    #[test]
+    fn forwarder_uses_tuned_timeout_and_attempts() {
+        let resolver = build_forwarder(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 53).unwrap();
+        assert_eq!(resolver.options().timeout, UPSTREAM_TIMEOUT);
+        assert_eq!(resolver.options().timeout, Duration::from_secs(2));
+        assert_eq!(resolver.options().attempts, UPSTREAM_ATTEMPTS);
+        assert_eq!(resolver.options().attempts, 1);
+    }
+
+    fn soa_record() -> Box<Record<SOA>> {
+        Box::new(Record::from_rdata(
+            "example.".parse().unwrap(),
+            60,
+            SOA::new(
+                "ns.example.".parse().unwrap(),
+                "hostmaster.example.".parse().unwrap(),
+                1,
+                3600,
+                600,
+                86400,
+                60,
+            ),
+        ))
+    }
+
+    fn no_records_error(
+        code: ResponseCode,
+        soa: Option<Box<Record<SOA>>>,
+        authorities: Option<std::sync::Arc<[Record]>>,
+    ) -> NetError {
+        use hickory_proto::op::Query;
+        use hickory_resolver::net::NoRecords;
+        let query = Query::query("unknown.example.".parse().unwrap(), RecordType::A);
+        let mut no_records = NoRecords::new(query, code);
+        no_records.soa = soa;
+        no_records.authorities = authorities;
+        NetError::Dns(DnsError::NoRecordsFound(no_records))
+    }
+
+    #[test]
+    fn negative_upstream_answer_keeps_its_code_and_soa() {
+        let authority = Record::from_rdata(
+            "example.".parse().unwrap(),
+            60,
+            RData::A(A(Ipv4Addr::new(93, 184, 216, 34))),
+        );
+        let error = no_records_error(
+            ResponseCode::NXDomain,
+            Some(soa_record()),
+            Some(std::sync::Arc::new([authority])),
+        );
+        let parts = negative_response_parts(&error);
+        let (code, soa, authorities) = parts.expect("negative answer");
+        assert_eq!(code, ResponseCode::NXDomain);
+        assert!(soa.is_some());
+        assert_eq!(authorities.len(), 1);
+    }
+
+    #[test]
+    fn negative_upstream_answer_without_records_keeps_its_code() {
+        let error = no_records_error(ResponseCode::NoError, None, None);
+        let parts = negative_response_parts(&error);
+        let (code, soa, authorities) = parts.expect("negative answer");
+        assert_eq!(code, ResponseCode::NoError);
+        assert!(soa.is_none());
+        assert!(authorities.is_empty());
+    }
+
+    #[test]
+    fn negative_upstream_answer_emits_soa_once() {
+        // Hickory puts the upstream SOA in both `NoRecords.soa`
+        // and `NoRecords.authorities`; the response builder
+        // chains the separate SOA slot back into the authority
+        // section, so forwarding both would answer the SOA twice.
+        let soa = soa_record();
+        let soa_as_record =
+            Record::from_rdata(soa.name.clone(), soa.ttl, RData::SOA(soa.data.clone()));
+        let error = no_records_error(
+            ResponseCode::NXDomain,
+            Some(soa),
+            Some(std::sync::Arc::new([soa_as_record])),
+        );
+        let parts = negative_response_parts(&error);
+        let (code, soa, authorities) = parts.expect("negative answer");
+        assert_eq!(code, ResponseCode::NXDomain);
+        assert!(soa.is_some());
+        assert!(authorities.is_empty(), "SOA must not appear in both slots");
+    }
+
+    #[test]
+    fn upstream_refusal_keeps_its_code() {
+        let error = NetError::Dns(DnsError::ResponseCode(ResponseCode::Refused));
+        let parts = negative_response_parts(&error);
+        let (code, soa, authorities) = parts.expect("refusal is a preserved code");
+        assert_eq!(code, ResponseCode::Refused);
+        assert!(soa.is_none());
+        assert!(authorities.is_empty());
+    }
+
+    #[test]
+    fn transport_failure_has_no_negative_answer() {
+        let error = NetError::Io(std::sync::Arc::new(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "upstream timed out",
+        )));
+        assert!(negative_response_parts(&error).is_none());
+    }
+
+    #[test]
+    fn macos_uninstall_outcome_removed_is_success() {
+        assert_eq!(macos_uninstall_outcome(Ok(())), Ok(true));
+    }
+
+    #[test]
+    fn macos_uninstall_outcome_missing_file_is_success() {
+        assert_eq!(
+            macos_uninstall_outcome(Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"))),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn macos_uninstall_outcome_other_errors_are_reported() {
+        let error = macos_uninstall_outcome(Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
+        )))
+        .expect_err("permission error must be reported");
+        assert!(error.contains("sudo rm /etc/resolver/test"), "{error}");
+    }
+
+    #[test]
+    fn dns_bind_error_message_normalizes_windows_address_in_use() {
+        let windows_text = "Only one usage of each socket address (protocol/network address/port) is normally permitted. (os error 10048)";
+        let error = std::io::Error::new(std::io::ErrorKind::AddrInUse, windows_text);
+        let message = dns_bind_error_message("TCP", 50378, &error);
+        assert_eq!(message, "cannot bind TCP 127.0.0.1:50378: Address already in use");
+        assert!(!message.contains("Only one usage"), "{message}");
+    }
+
+    #[test]
+    fn dns_bind_error_message_keeps_unix_address_in_use_verbatim() {
+        let error = std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            "Address already in use (os error 98)",
+        );
+        assert_eq!(
+            dns_bind_error_message("UDP", 53, &error),
+            "cannot bind UDP 127.0.0.1:53: Address already in use (os error 98)"
+        );
+    }
+
+    #[test]
+    fn pem_body_ignores_line_wrapping() {
+        let a = "-----BEGIN CERTIFICATE-----\nAAAABBBB\nCCCC\n-----END CERTIFICATE-----\n";
+        let b = "-----BEGIN CERTIFICATE-----\nAAAA\nBBBBCCCC\n-----END CERTIFICATE-----\n";
+        assert_eq!(pem_body(a), pem_body(b));
+        assert_eq!(pem_body(a), "AAAABBBBCCCC");
+    }
+
+    #[test]
+    fn keychain_match_needs_the_same_certificate() {
+        let ca = "-----BEGIN CERTIFICATE-----\nAAAABBBB\n-----END CERTIFICATE-----\n";
+        let same_wrapped = "-----BEGIN CERTIFICATE-----\nAAAA\nBBBB\n-----END CERTIFICATE-----\n";
+        let other = "-----BEGIN CERTIFICATE-----\nXXXXYYYY\n-----END CERTIFICATE-----\n";
+        assert!(keychain_has_current_ca(ca, same_wrapped));
+        assert!(!keychain_has_current_ca(ca, other));
+        assert!(!keychain_has_current_ca(ca, ""));
+        assert!(!keychain_has_current_ca("", same_wrapped));
+        // An older cert next to the current one still matches.
+        let both = format!("{other}{same_wrapped}");
+        assert!(keychain_has_current_ca(ca, &both));
+    }
+
+    #[test]
+    fn links_from_state_answer_the_same_as_links() {
+        let state = State { version: 1, links: links(), ..Default::default() };
+        assert_eq!(resolve_local("blog.test", &state.links), Some(Ipv4Addr::new(127, 0, 0, 1)));
+        assert_eq!(resolve_local("other.test", &state.links), None);
+    }
+
+    /// Fake `ip` and `resolvectl` binaries for the Linux
+    /// install/uninstall tests: they log every invocation and
+    /// succeed, except `ip link show`, which fails when the dummy
+    /// link does not exist yet (controlled by a `link-exists`
+    /// file in the shim dir). The fakes are visible through a
+    /// test-only prepend to the search path, never by mutating
+    /// the process-wide `PATH`: `std::env::set_var` from a test
+    /// thread races any other thread reading the environment,
+    /// and the lock below only serializes the shim tests
+    /// themselves. The tests hold the lock while they run, so
+    /// two shim tests never interleave prepends.
+    #[cfg(target_os = "linux")]
+    mod resolver_shim_tests {
+        use super::*;
+        use crate::runtimes::{clear_test_path_prepend, set_test_path_prepend};
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Mutex;
+
+        static SHIM_LOCK: Mutex<()> = Mutex::new(());
+        static SHIM_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+        struct Shims {
+            dir: std::path::PathBuf,
+            log: std::path::PathBuf,
+            _guard: std::sync::MutexGuard<'static, ()>,
+        }
+
+        impl Shims {
+            fn new(link_exists: bool) -> Self {
+                Self::new_inner(link_exists, None)
+            }
+
+            /// A shim whose `ip link show` fails with an error
+            /// that is not the missing-device signal (a netlink
+            /// error, no permission, ...).
+            fn new_with_link_error(error: &str) -> Self {
+                Self::new_inner(false, Some(error.to_string()))
+            }
+
+            fn new_inner(link_exists: bool, link_error: Option<String>) -> Self {
+                // A previous shim test may have panicked while
+                // holding the lock; its Shims drop clears the
+                // prepend before the guard is released, so
+                // recovering from poisoning is safe.
+                let guard = SHIM_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let n = SHIM_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let dir =
+                    std::env::temp_dir().join(format!("herd-dns-shim-{}-{n}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let log = dir.join("calls.log");
+                std::fs::write(&log, "").unwrap();
+                if link_exists {
+                    std::fs::write(dir.join("link-exists"), "").unwrap();
+                }
+                if let Some(error) = &link_error {
+                    std::fs::write(dir.join("link-error"), error).unwrap();
+                }
+                std::fs::write(
+                    dir.join("ip"),
+                    format!(
+                        "#!/bin/sh\necho \"ip $*\" >> \"{log}\"\n\
+                        if [ \"$1\" = link ] && [ \"$2\" = show ]; then\n  \
+                        if [ -f \"{dir}/link-error\" ]; then cat \"{dir}/link-error\" >&2; exit 1; fi\n  \
+                        if [ -f \"{dir}/link-exists\" ]; then exit 0; \
+                        else echo 'Device \"herd-dns\" does not exist.' >&2; exit 1; fi\nfi\nexit 0\n",
+                        log = log.display(),
+                        dir = dir.display()
+                    ),
+                )
+                .unwrap();
+                std::fs::write(
+                    dir.join("resolvectl"),
+                    format!(
+                        "#!/bin/sh\necho \"resolvectl $*\" >> \"{log}\"\nexit 0\n",
+                        log = log.display()
+                    ),
+                )
+                .unwrap();
+                for name in ["ip", "resolvectl"] {
+                    let mut perms = std::fs::metadata(dir.join(name)).unwrap().permissions();
+                    perms.set_mode(0o755);
+                    std::fs::set_permissions(dir.join(name), perms).unwrap();
+                }
+                set_test_path_prepend(vec![dir.clone()]);
+                Self { dir, log, _guard: guard }
+            }
+
+            fn calls(&self) -> Vec<String> {
+                std::fs::read_to_string(&self.log).unwrap().lines().map(str::to_string).collect()
+            }
+        }
+
+        impl Drop for Shims {
+            fn drop(&mut self) {
+                clear_test_path_prepend();
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        #[test]
+        fn install_registers_the_dummy_link_not_loopback() {
+            let shims = Shims::new(false);
+            let (method, detail) = install_resolver().expect("install with shims");
+            assert_eq!(method, ResolverMethod::Resolvectl);
+            assert_eq!(
+                shims.calls(),
+                [
+                    "ip link show herd-dns",
+                    "ip link add herd-dns type dummy",
+                    "ip link set herd-dns up",
+                    "resolvectl dns herd-dns 127.0.0.1",
+                    "resolvectl domain herd-dns ~test",
+                ]
+            );
+            assert!(detail.contains("herd-dns"), "{detail}");
+        }
+
+        #[test]
+        fn install_brings_an_existing_link_up() {
+            // A previous install may have created the link and
+            // then failed to activate it; the next install must
+            // retry the activation instead of returning early.
+            let shims = Shims::new(true);
+            let (method, detail) = install_resolver().expect("install with shims");
+            assert_eq!(method, ResolverMethod::Resolvectl);
+            assert_eq!(
+                shims.calls(),
+                [
+                    "ip link show herd-dns",
+                    "ip link set herd-dns up",
+                    "resolvectl dns herd-dns 127.0.0.1",
+                    "resolvectl domain herd-dns ~test",
+                ]
+            );
+            assert!(detail.contains("herd-dns"), "{detail}");
+        }
+
+        #[test]
+        fn uninstall_reverts_and_removes_the_dummy_link() {
+            let shims = Shims::new(true);
+            let (method, detail) = uninstall_resolver().expect("uninstall with shims");
+            assert_eq!(method, ResolverMethod::Resolvectl);
+            assert_eq!(
+                shims.calls(),
+                [
+                    "ip link show herd-dns",
+                    "resolvectl revert herd-dns",
+                    "ip link show herd-dns",
+                    "ip link del herd-dns",
+                ]
+            );
+            assert!(detail.contains("herd-dns"), "{detail}");
+        }
+
+        #[test]
+        fn uninstall_with_absent_link_is_already_uninstalled() {
+            // A second uninstall must not fail on `resolvectl
+            // revert` for a link that is already gone.
+            let shims = Shims::new(false);
+            let (method, detail) = uninstall_resolver().expect("uninstall with shims");
+            assert_eq!(method, ResolverMethod::Resolvectl);
+            assert_eq!(shims.calls(), ["ip link show herd-dns"]);
+            assert!(detail.contains("already absent"), "{detail}");
+        }
+
+        #[test]
+        fn link_query_absence_needs_the_iproute2_signal() {
+            assert!(link_query_reports_absent(
+                "ip link show herd-dns failed: Device \"herd-dns\" does not exist."
+            ));
+            assert!(!link_query_reports_absent(
+                "ip link show herd-dns failed: RTNETLINK answers: Operation not permitted"
+            ));
+            assert!(!link_query_reports_absent("cannot run ip: not found in PATH"));
+            assert!(!link_query_reports_absent(
+                "ip link show herd-dns failed with status exit status: 1"
+            ));
+        }
+
+        #[test]
+        fn uninstall_propagates_a_failed_link_query() {
+            // A failed `ip link show` is not proof the link is
+            // gone: a netlink error must surface instead of a
+            // false "already absent".
+            let shims = Shims::new_with_link_error("RTNETLINK answers: Operation not permitted");
+            let error = uninstall_resolver().expect_err("uninstall with failing link query");
+            assert!(error.contains("Operation not permitted"), "{error}");
+            assert_eq!(shims.calls(), ["ip link show herd-dns"]);
+        }
+    }
+}

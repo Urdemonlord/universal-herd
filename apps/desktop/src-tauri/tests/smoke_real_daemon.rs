@@ -23,6 +23,20 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..")
 }
 
+/// Kills the daemon started by the test when it drops, so a
+/// failed assertion mid-test never leaves a daemon running on
+/// port 47831. The explicit kill at the end of the test stays:
+/// this is only the safety net for the panic path.
+struct DaemonGuard {
+    pid: u64,
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("kill").arg(self.pid.to_string()).status();
+    }
+}
+
 fn projects_of(value: &Value) -> Vec<Value> {
     value["projects"].as_array().cloned().unwrap_or_default()
 }
@@ -57,11 +71,14 @@ async fn desktop_commands_against_real_daemon() {
     let _ = client::call("services.remove", json!({"name": "smoke-sleep"})).await;
 
     // Start the daemon through the Tauri command under test.
+    // The guard kills the daemon if any later assertion panics,
+    // so a failed run never leaves a daemon behind on port 47831.
     let started = start_daemon().await.expect("start_daemon failed");
     assert_eq!(started["started"], true, "{started}");
     let pid = started["pid"].as_u64().expect("start_daemon returned no pid");
+    let _daemon_guard = DaemonGuard { pid };
     let status = daemon_status().await.expect("daemon did not answer after start");
-    assert_eq!(status["protocol"], "1.3");
+    assert_eq!(status["protocol"], "1.4");
     assert_eq!(status["status"], "running");
 
     // Scan finds the throwaway project. A bare scan does not put the
