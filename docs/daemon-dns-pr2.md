@@ -55,7 +55,10 @@ explicitly in that case (an explicit IPv6 upstream such as
 - `-32010` when the DNS server is already running.
 - `-32010` when a socket cannot bind, naming the owning
   process when it can be detected on Linux (via `/proc/net/tcp`
-  + `/proc/<pid>/fd`, shared with the proxy).
+  + `/proc/<pid>/fd`, shared with the proxy). An address-in-use
+  failure always reports the phrase "Address already in use" on
+  every OS (Windows reports a different text natively), the same
+  normalization the proxy uses.
 - `-32010` when no upstream can be determined and none was
   passed (no `/etc/resolv.conf` nameserver, e.g. Windows):
   the message says to pass `params.upstream` explicitly.

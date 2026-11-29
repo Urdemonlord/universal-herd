@@ -341,6 +341,14 @@ impl DnsHandle {
     }
 }
 
+/// Bind failure for `dns.start`, with the UDP/TCP protocol in the
+/// message. Shares the proxy's normalization, so an address-in-use
+/// failure always reports "Address already in use" on every OS and
+/// the integration test's assertion holds on Windows too.
+fn dns_bind_error_message(protocol: &str, port: u16, error: &std::io::Error) -> String {
+    format!("cannot bind {protocol} 127.0.0.1:{port}: {}", crate::proxy::bind_error_text(error))
+}
+
 /// Start the DNS server on 127.0.0.1:`port`, answering `.test`
 /// from the link table and forwarding the rest to `upstream`.
 /// Fails with a clear message when a socket cannot bind, naming
@@ -356,11 +364,11 @@ pub async fn start_dns(
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), port);
     let udp = UdpSocket::bind(addr).await.map_err(|error| {
         let owner = port_owner(port).map(|name| format!(" (owned by {name})")).unwrap_or_default();
-        format!("cannot bind UDP 127.0.0.1:{port}: {error}{owner}")
+        format!("{}{owner}", dns_bind_error_message("UDP", port, &error))
     })?;
     let tcp = TcpListener::bind(addr).await.map_err(|error| {
         let owner = port_owner(port).map(|name| format!(" (owned by {name})")).unwrap_or_default();
-        format!("cannot bind TCP 127.0.0.1:{port}: {error}{owner}")
+        format!("{}{owner}", dns_bind_error_message("TCP", port, &error))
     })?;
     let mut server = Server::new(handler);
     server.register_socket(udp);
@@ -1292,6 +1300,27 @@ mod tests {
         )))
         .expect_err("permission error must be reported");
         assert!(error.contains("sudo rm /etc/resolver/test"), "{error}");
+    }
+
+    #[test]
+    fn dns_bind_error_message_normalizes_windows_address_in_use() {
+        let windows_text = "Only one usage of each socket address (protocol/network address/port) is normally permitted. (os error 10048)";
+        let error = std::io::Error::new(std::io::ErrorKind::AddrInUse, windows_text);
+        let message = dns_bind_error_message("TCP", 50378, &error);
+        assert_eq!(message, "cannot bind TCP 127.0.0.1:50378: Address already in use");
+        assert!(!message.contains("Only one usage"), "{message}");
+    }
+
+    #[test]
+    fn dns_bind_error_message_keeps_unix_address_in_use_verbatim() {
+        let error = std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            "Address already in use (os error 98)",
+        );
+        assert_eq!(
+            dns_bind_error_message("UDP", 53, &error),
+            "cannot bind UDP 127.0.0.1:53: Address already in use (os error 98)"
+        );
     }
 
     #[test]

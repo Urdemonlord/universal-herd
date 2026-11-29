@@ -330,24 +330,27 @@ impl ProxyHandle {
     }
 }
 
-/// Human-readable bind failure for `proxy.start`, without the owner
-/// suffix (the caller appends it). The OS error text for an occupied
-/// port differs per platform ("Address already in use" on Unix,
-/// "Only one usage of each socket address..." on Windows), so an
+/// The OS error text for an occupied port, normalized so an
 /// address-in-use failure always reports the one phrase the docs
-/// and the integration test state. A message that already carries
-/// the phrase is kept verbatim, so the Linux text does not change;
-/// any other error keeps the OS text so its cause is not hidden.
-fn bind_error_message(port: u16, error: &io::Error) -> String {
+/// and the integration tests state ("Address already in use" on Unix,
+/// "Only one usage of each socket address..." on Windows). A message
+/// that already carries the phrase is kept verbatim, so the Linux
+/// text does not change; any other error keeps the OS text so its
+/// cause is not hidden. Shared with `dns.rs`, whose bind failures
+/// carry a UDP/TCP protocol prefix in front of the same text.
+pub(crate) fn bind_error_text(error: &io::Error) -> String {
     let text = error.to_string();
-    let text = if error.kind() == io::ErrorKind::AddrInUse
-        && !text.starts_with("Address already in use")
-    {
+    if error.kind() == io::ErrorKind::AddrInUse && !text.starts_with("Address already in use") {
         "Address already in use".to_string()
     } else {
         text
-    };
-    format!("cannot bind 127.0.0.1:{port}: {text}")
+    }
+}
+
+/// Human-readable bind failure for `proxy.start`, without the owner
+/// suffix (the caller appends it).
+fn bind_error_message(port: u16, error: &io::Error) -> String {
+    format!("cannot bind 127.0.0.1:{port}: {}", bind_error_text(error))
 }
 
 /// Start the HTTP proxy on 127.0.0.1:`port`. Fails -32010-style with a
