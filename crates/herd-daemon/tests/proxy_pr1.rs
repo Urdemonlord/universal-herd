@@ -191,7 +191,10 @@ async fn http_get_with_header(
 }
 
 /// One raw HTTP GET through the proxy. Returns (status,
-/// content-type, body).
+/// content-type, body). Unix-only: the sole caller is the
+/// symlinked-stylesheet test, which is `#[cfg(unix)]` (symlinks),
+/// so on Windows the helper would be dead code.
+#[cfg(unix)]
 async fn http_get_headers(port: u16, host: &str, path: &str) -> (u16, String, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");

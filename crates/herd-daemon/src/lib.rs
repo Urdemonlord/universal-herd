@@ -1613,11 +1613,18 @@ mod tests {
         // be resolved, so the absolute spelling is returned. The
         // missing `gone` keeps every prefix unresolvable until
         // `base` itself, which has too few components left to
-        // absorb the four pending `..`.
-        assert_eq!(
-            stored_dir(&base.join("gone").join("..").join("..").join("..").join("..").join("proj")),
-            base.join("gone").join("..").join("..").join("..").join("..").join("proj")
-        );
+        // absorb the pending `..`. Twelve `..` (eleven pending
+        // after `gone` cancels one) exceeds any plausible temp-dir
+        // depth: four was enough on Linux (`/tmp/<name>`) but
+        // macOS temp dirs are eight components deep
+        // (`/private/var/folders/xx/<hash>/T/<name>`), so four
+        // `..` resolved there instead of falling back.
+        let mut raw = base.join("gone");
+        for _ in 0..12 {
+            raw = raw.join("..");
+        }
+        raw = raw.join("proj");
+        assert_eq!(stored_dir(&raw), raw);
     }
 
     /// A `..` after a symlink pops the symlink's target, even when
