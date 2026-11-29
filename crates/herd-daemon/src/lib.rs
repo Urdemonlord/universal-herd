@@ -326,29 +326,29 @@ pub fn stored_dir(raw: &Path) -> PathBuf {
         // once the prefix has no `..` left; until then keep peeling.
         // Unix realpath fails on a missing intermediate component, so
         // this changes nothing there.
-        if !prefix.components().any(|c| matches!(c, Component::ParentDir)) {
-            if let Ok(canonical) = fs::canonicalize(prefix) {
-                // A `..` that was peeled off the tail cancels a
-                // component of the surviving prefix: pop that
-                // many components off the canonical prefix before
-                // appending the tail, or the result names a
-                // directory under the cancelled component
-                // (`/base/keep/gone/../../proj` must resolve to
-                // `/base/proj`, not `/base/keep/proj`). When the
-                // prefix has too few components to pop, the path
-                // cannot be resolved at all, so fall back to the
-                // absolute spelling as before.
-                let mut out = canonical;
-                for _ in 0..skip {
-                    if !out.pop() {
-                        return absolute;
-                    }
+        if !prefix.components().any(|c| matches!(c, Component::ParentDir))
+            && let Ok(canonical) = fs::canonicalize(prefix)
+        {
+            // A `..` that was peeled off the tail cancels a
+            // component of the surviving prefix: pop that
+            // many components off the canonical prefix before
+            // appending the tail, or the result names a
+            // directory under the cancelled component
+            // (`/base/keep/gone/../../proj` must resolve to
+            // `/base/proj`, not `/base/keep/proj`). When the
+            // prefix has too few components to pop, the path
+            // cannot be resolved at all, so fall back to the
+            // absolute spelling as before.
+            let mut out = canonical;
+            for _ in 0..skip {
+                if !out.pop() {
+                    return absolute;
                 }
-                for component in suffix.iter().rev() {
-                    out.push(component);
-                }
-                return out;
             }
+            for component in suffix.iter().rev() {
+                out.push(component);
+            }
+            return out;
         }
         match prefix.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => {
