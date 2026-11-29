@@ -285,6 +285,6 @@ must be spawned async, never with a blocking wait.
   arbitrary test data for the passthrough test, not the real
   version (the client passes the version through, it does not
   enforce it). `tests/smoke_real_daemon.rs` asserts the real
-  protocol (`"1.5"`). The workspace test suite does not run
+  protocol (`"1.6"`). The workspace test suite does not run
   them (`apps/desktop/src-tauri` is excluded from the
   workspace).

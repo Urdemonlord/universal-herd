@@ -5,11 +5,11 @@ use serde_json::Value;
 /// (services) methods were added, 1.1 -> 1.2 for the G2 (isolate) and
 /// G3 (secure) methods, 1.2 -> 1.3 for the PR-1 proxy methods, 1.3
 /// -> 1.4 for the PR-2 DNS methods, 1.4 -> 1.5 for the
-/// `system.shutdown` method, and 1.4 -> 1.5 for the PR-3 TLS
+/// `system.shutdown` method, and 1.5 -> 1.6 for the PR-3 TLS
 /// termination (`proxy.start` tls_port) and trust methods; see BSD:
 /// method or field changes must raise the protocol version, not just
 /// the app version.
-pub const PROTOCOL_VERSION: &str = "1.5";
+pub const PROTOCOL_VERSION: &str = "1.6";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {

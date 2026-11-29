@@ -196,7 +196,7 @@ async fn tls_terminates_and_trust_reports() {
     let mut client = Client::connect(port).await;
 
     let status = client.ok("system.status", json!({})).await;
-    assert_eq!(status["protocol"], "1.5");
+    assert_eq!(status["protocol"], "1.6");
 
     // Trust with no CA yet: install refuses before touching the
     // system store, and uninstall of a never-installed CA succeeds

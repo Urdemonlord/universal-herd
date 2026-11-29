@@ -43,14 +43,14 @@ enum Command {
         command: DomainCommand,
     },
     /// Serve linked domains over HTTP on port 80 and HTTPS on port
-    /// 443 (protocol 1.3; TLS termination added in 1.5).
+    /// 443 (protocol 1.3; TLS termination added in 1.6).
     Proxy {
         #[command(subcommand)]
         command: ProxyCommand,
     },
     /// Install or remove the Herd local CA in the system trust
     /// store, so browsers accept https://name.test without a
-    /// warning (protocol 1.5).
+    /// warning (protocol 1.6).
     Trust {
         #[command(subcommand)]
         command: TrustCommand,

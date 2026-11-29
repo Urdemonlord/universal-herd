@@ -1,4 +1,4 @@
-# Daemon TLS PR-3 (protocol 1.5)
+# Daemon TLS PR-3 (protocol 1.6)
 
 TLS termination for linked `.test` domains, built into the
 daemon on rustls 0.23.46 + tokio-rustls 0.26.6 with the ring
@@ -134,6 +134,6 @@ herd trust uninstall [--yes]
 - Firefox uses its own NSS store and will not trust the Herd
   CA from the system store; that needs the enterprise-roots
   step from the spike, still open.
-- Protocol 1.5 also carries the Task 1 `system.shutdown`
-  method on its own branch (`fix/pr10-coderabbit-followup`);
-  whichever merges second needs a re-bump to 1.6.
+- Protocol 1.6 also carries the Task 1 `system.shutdown`
+  method (merged first as PR #12, protocol 1.5); this PR
+  re-bumped to 1.6 after that merge.

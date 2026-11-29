@@ -1,5 +1,5 @@
 //! HTTP + HTTPS proxy + static file server for linked `.test` domains (PR-1,
-//! protocol 1.3; TLS termination PR-3, protocol 1.5). Routes are computed from `state.json` (links,
+//! protocol 1.3; TLS termination PR-3, protocol 1.6). Routes are computed from `state.json` (links,
 //! services) every time they are needed; no route table is stored.
 //!
 //! Route order for one domain (plan section 3):

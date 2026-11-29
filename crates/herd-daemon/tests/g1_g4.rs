@@ -117,7 +117,7 @@ async fn g1_park_link_list_and_g4_service_lifecycle() {
 
     // Old methods still behave.
     let status = client.ok("system.status", json!({})).await;
-    assert_eq!(status["protocol"], "1.5");
+    assert_eq!(status["protocol"], "1.6");
     assert_eq!(status["status"], "running");
 
     // G1: park, link, list.
@@ -428,7 +428,7 @@ async fn system_shutdown_stops_real_daemon() {
     // not rebuild the `herd` binary, so an old one would fail the
     // shutdown call with -32601 instead of this clear message.
     assert_eq!(
-        status["protocol"], "1.5",
+        status["protocol"], "1.6",
         "stale herd binary: rebuild it with `cargo build -p herd` first"
     );
     let result = client.ok("system.shutdown", json!({})).await;
