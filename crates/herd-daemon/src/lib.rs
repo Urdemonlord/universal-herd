@@ -234,16 +234,67 @@ pub fn lexical_normalize(raw: &Path) -> PathBuf {
 }
 
 /// Resolve a path naming a stored registration (unpark/unlink):
-/// canonicalize when the directory still exists, otherwise absolutize
-/// lexically (relative to the current directory) without touching the
-/// filesystem, so a deleted directory can still be unregistered.
-/// A symlinked path whose target is gone will not match the stored
-/// canonical path; that case still reports "not parked/linked".
+/// canonicalize when the directory still exists, otherwise
+/// canonicalize the deepest existing ancestor and append the deleted
+/// tail lexically, so symlinks in the surviving prefix still
+/// resolve (e.g. on macOS /var is a symlink to /private/var, and a
+/// directory deleted under it must still match the canonical path
+/// stored when it was linked). Only when the symlink itself is in
+/// the deleted tail can the path no longer be resolved, and that
+/// case still reports "not parked/linked".
 pub fn stored_dir(raw: &Path) -> PathBuf {
     if let Ok(canonical) = fs::canonicalize(raw) {
         return canonical;
     }
-    lexical_normalize(raw)
+    let absolute = lexical_normalize(raw);
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut prefix = absolute.as_path();
+    loop {
+        match fs::canonicalize(prefix) {
+            Ok(canonical) => {
+                let mut out = canonical;
+                for component in suffix.iter().rev() {
+                    out.push(component);
+                }
+                return out;
+            }
+            Err(_) => match prefix.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => {
+                    if let Some(name) = prefix.file_name() {
+                        suffix.push(name.to_os_string());
+                    }
+                    prefix = parent;
+                }
+                _ => return absolute,
+            },
+        }
+    }
+}
+
+/// Resolve a `services.create` workdir to its stored spelling: the
+/// directory must exist, and the stored value is the canonical path
+/// (like `projects.link`, so a spelling such as `/srv/web/.` matches
+/// the linked project in route computation). The spelling as given is
+/// accepted when the OS resolves it; otherwise it is retried with
+/// `.`/`..` segments resolved lexically first. On Windows a canonical
+/// path carries the `\\?\` verbatim prefix, under which a trailing
+/// `/.` is not resolved by the OS, so the raw spelling fails `is_dir`
+/// even though the directory exists (the proxy_pr1 dotsvc case).
+/// Checking the raw spelling first keeps previously accepted inputs
+/// byte-identical: same stored value on success, same message on
+/// rejection.
+fn resolve_service_workdir(dir: &str) -> Result<String, String> {
+    let raw = PathBuf::from(dir);
+    let path = if raw.is_dir() {
+        raw
+    } else {
+        let normalized = lexical_normalize(&raw);
+        if !normalized.is_dir() {
+            return Err(format!("params.workdir is not a directory: {dir}"));
+        }
+        normalized
+    };
+    Ok(path_string(&stored_dir(&path)))
 }
 
 fn path_string(path: &Path) -> String {
@@ -681,19 +732,10 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 },
             };
             let workdir = match request.params.get("workdir").and_then(|v| v.as_str()) {
-                Some(dir) => {
-                    let path = PathBuf::from(dir);
-                    if !path.is_dir() {
-                        return invalid_params(
-                            request.id,
-                            format!("params.workdir is not a directory: {dir}"),
-                        );
-                    }
-                    // Canonicalize at the boundary, like `projects.link`:
-                    // a spelling such as `/srv/web/.` must match the
-                    // linked project `/srv/web` in route computation.
-                    Some(path_string(&stored_dir(&path)))
-                }
+                Some(dir) => match resolve_service_workdir(dir) {
+                    Ok(workdir) => Some(workdir),
+                    Err(message) => return invalid_params(request.id, message),
+                },
                 None => None,
             };
             let def = ServiceDef { name, command, args, port, workdir, kind };
@@ -1073,24 +1115,114 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stored_dir_canonicalizes_when_present_and_absolutizes_when_deleted() {
+    fn stored_dir_canonicalizes_when_present_and_deleted() {
         let base =
             std::env::temp_dir().join(format!("herd-stored-dir-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let target = base.join("sub").join("proj");
         fs::create_dir_all(&target).unwrap();
-        // Existing directory: canonicalized (resolves `.` segments).
-        assert_eq!(stored_dir(&base.join("sub").join(".").join("proj")), target);
-        // Deleted directory: no filesystem access, but the absolute
-        // path (with `.`/`..` resolved lexically) is still returned.
+        // Existing directory: canonicalized (resolves `.` segments and
+        // symlinks, e.g. /var on macOS is a symlink to /private/var),
+        // so the expectation is canonicalized too.
+        let target_canonical = fs::canonicalize(&target).unwrap();
+        assert_eq!(stored_dir(&base.join("sub").join(".").join("proj")), target_canonical);
+        // Deleted directory: the surviving prefix still resolves, so
+        // the deleted path matches what was stored when it existed.
+        // The expectation is the canonical base (identical to `base`
+        // unless the temp dir itself is reached through a symlink).
+        let base_canonical = fs::canonicalize(&base).unwrap();
+        let deleted_target = base_canonical.join("sub").join("proj");
         fs::remove_dir_all(&base).unwrap();
-        assert_eq!(stored_dir(&target), target);
-        assert_eq!(stored_dir(&base.join("sub").join("..").join("sub").join("proj")), target);
+        assert_eq!(stored_dir(&target), deleted_target);
+        assert_eq!(
+            stored_dir(&base.join("sub").join("..").join("sub").join("proj")),
+            deleted_target
+        );
         // A relative path is resolved against the current directory.
         let cwd = std::env::current_dir().unwrap();
         let relative = target.strip_prefix(&cwd).ok().map(|p| p.to_path_buf());
         if let Some(relative) = relative {
             assert_eq!(stored_dir(&relative), target);
         }
+        // Deleted directory under a symlinked parent: the symlink in
+        // the surviving prefix still resolves, so the deleted path
+        // matches what was stored when it existed (the macOS TMPDIR
+        // case: /var is a symlink to /private/var).
+        let link_base =
+            std::env::temp_dir().join(format!("herd-stored-dir-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&link_base);
+        let real = link_base.join("real");
+        let target = real.join("proj");
+        fs::create_dir_all(&target).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, link_base.join("link")).unwrap();
+        #[cfg(unix)]
+        {
+            let target_canonical = fs::canonicalize(&target).unwrap();
+            let via_link = link_base.join("link").join("proj");
+            assert_eq!(stored_dir(&via_link), target_canonical);
+            fs::remove_dir_all(&target).unwrap();
+            assert_eq!(stored_dir(&via_link), target_canonical);
+        }
+        let _ = fs::remove_dir_all(&link_base);
+    }
+
+    #[test]
+    fn service_workdir_accepts_trailing_dot_spelling() {
+        let base = std::env::temp_dir().join(format!("herd-workdir-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let target = base.join("proj");
+        fs::create_dir_all(&target).unwrap();
+        // A workdir spelled with a trailing `/.` stores the canonical
+        // directory (the proxy_pr1 dotsvc case: on Windows the stored
+        // path is spelled `...\blog/.`, which the OS refuses under the
+        // `\\?\` verbatim prefix).
+        let canonical = fs::canonicalize(&target).unwrap();
+        assert_eq!(
+            resolve_service_workdir(&format!("{}/.", target.to_string_lossy())).unwrap(),
+            canonical.to_string_lossy()
+        );
+        assert_eq!(
+            resolve_service_workdir(&target.to_string_lossy()).unwrap(),
+            canonical.to_string_lossy()
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn service_workdir_rejects_missing_directory() {
+        let missing = std::env::temp_dir()
+            .join(format!("herd-workdir-missing-{}", std::process::id()))
+            .join("nope");
+        let missing_str = missing.to_string_lossy();
+        let error = resolve_service_workdir(&missing_str).unwrap_err();
+        assert!(error.contains("is not a directory"), "{error}");
+        assert!(error.contains(&*missing_str), "{error}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn service_workdir_accepts_lexical_spelling_when_os_resolution_fails() {
+        // Linux analogue of the Windows verbatim-prefix case: the raw
+        // spelling is unresolvable by the OS, but the lexically
+        // normalized spelling names an existing directory. `link`
+        // points at `other/real`, so the OS resolves `link/../x` to
+        // `other/x` (missing), while the lexical reading is `base/x`
+        // (present).
+        let base = std::env::temp_dir().join(format!("herd-workdir-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let real = base.join("other").join("real");
+        fs::create_dir_all(&real).unwrap();
+        let target = base.join("x");
+        fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&real, base.join("link")).unwrap();
+        let spelled = base.join("link").join("..").join("x");
+        assert!(!spelled.is_dir(), "test setup: OS must not resolve the spelling");
+        let canonical = fs::canonicalize(&target).unwrap();
+        assert_eq!(
+            resolve_service_workdir(&spelled.to_string_lossy()).unwrap(),
+            canonical.to_string_lossy()
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -37,6 +37,7 @@ use serde::Serialize;
 use std::{
     collections::HashSet,
     convert::Infallible,
+    io,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -329,13 +330,33 @@ impl ProxyHandle {
     }
 }
 
+/// Human-readable bind failure for `proxy.start`, without the owner
+/// suffix (the caller appends it). The OS error text for an occupied
+/// port differs per platform ("Address already in use" on Unix,
+/// "Only one usage of each socket address..." on Windows), so an
+/// address-in-use failure always reports the one phrase the docs
+/// and the integration test state. A message that already carries
+/// the phrase is kept verbatim, so the Linux text does not change;
+/// any other error keeps the OS text so its cause is not hidden.
+fn bind_error_message(port: u16, error: &io::Error) -> String {
+    let text = error.to_string();
+    let text = if error.kind() == io::ErrorKind::AddrInUse
+        && !text.starts_with("Address already in use")
+    {
+        "Address already in use".to_string()
+    } else {
+        text
+    };
+    format!("cannot bind 127.0.0.1:{port}: {text}")
+}
+
 /// Start the HTTP proxy on 127.0.0.1:`port`. Fails -32010-style with a
 /// clear message when the port is already taken, naming the owning
 /// process when it can be detected.
 pub async fn start_proxy(state: Arc<DaemonState>, port: u16) -> Result<ProxyHandle, String> {
     let listener = TcpListener::bind(("127.0.0.1", port)).await.map_err(|error| {
         let owner = port_owner(port).map(|name| format!(" (owned by {name})")).unwrap_or_default();
-        format!("cannot bind 127.0.0.1:{port}: {error}{owner}")
+        format!("{}{owner}", bind_error_message(port, &error))
     })?;
     let client: Client<HttpConnector, Full<Bytes>> =
         Client::builder(TokioExecutor::new()).build_http();
@@ -975,6 +996,35 @@ mod tests {
         let page = unknown_page("stranger.test");
         assert!(page.contains("stranger.test"));
         assert!(page.contains("404"));
+    }
+
+    #[test]
+    fn bind_error_message_normalizes_windows_address_in_use() {
+        let windows_text = "Only one usage of each socket address (protocol/network address/port) is normally permitted. (os error 10048)";
+        let error = io::Error::new(io::ErrorKind::AddrInUse, windows_text);
+        let message = bind_error_message(50378, &error);
+        assert_eq!(message, "cannot bind 127.0.0.1:50378: Address already in use");
+        assert!(!message.contains("Only one usage"), "{message}");
+    }
+
+    #[test]
+    fn bind_error_message_keeps_unix_address_in_use_verbatim() {
+        let error =
+            io::Error::new(io::ErrorKind::AddrInUse, "Address already in use (os error 98)");
+        assert_eq!(
+            bind_error_message(80, &error),
+            "cannot bind 127.0.0.1:80: Address already in use (os error 98)"
+        );
+    }
+
+    #[test]
+    fn bind_error_message_keeps_other_errors_verbatim() {
+        let error =
+            io::Error::new(io::ErrorKind::PermissionDenied, "Permission denied (os error 13)");
+        assert_eq!(
+            bind_error_message(80, &error),
+            "cannot bind 127.0.0.1:80: Permission denied (os error 13)"
+        );
     }
 
     #[cfg(target_os = "linux")]

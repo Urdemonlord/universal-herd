@@ -133,7 +133,8 @@ domains on port 80, so production use is port 80.
   connection closed by stop, workdir canonicalization at
   `services.create`, and the -32010 cases. The `port_owner`
   assertion is Linux-only; other targets still assert the -32010
-  error code and the port conflict.
+  error code, the port, and the `Address already in use` phrase
+  (the bind message is platform-independent).
 - Smoke test (manual, real daemon + CLI + curl, no DNS):
   `curl --noproxy '*' -H "Host: api.test" http://127.0.0.1/`.
   In the sandbox, curl to localhost must use `--noproxy`, or it
