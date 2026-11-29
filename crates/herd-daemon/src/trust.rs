@@ -24,7 +24,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(test, target_os = "macos", target_os = "windows"))]
 use crate::certs::CA_ISSUER;
 use crate::certs::{ca_crt_path, certs_dir};
 use crate::dns::{Check, run_command};
@@ -310,7 +310,7 @@ pub fn uninstall_ca_trust(config_dir: &Path) -> Result<(TrustMethod, String), St
                 "-NoProfile",
                 "-Command",
                 &format!(
-                    "Get-ChildItem Cert:\\LocalMachine\\Root | Where-Object {{ $_.Subject -eq 'CN={CA_ISSUER}' }} | Remove-Item"
+                    "Import-Module PKI; Get-ChildItem Cert:\\LocalMachine\\Root | Where-Object {{ $_.Subject -eq 'CN={CA_ISSUER}' }} | Remove-Item"
                 ),
             ],
         )
@@ -336,10 +336,18 @@ pub fn uninstall_ca_trust(config_dir: &Path) -> Result<(TrustMethod, String), St
 /// Local Machine Root store (empty output when none is present).
 /// Shared by install, uninstall, and the doctor probe so the
 /// subject match stays in one place.
-#[cfg(target_os = "windows")]
+///
+/// The `Cert:` drive comes from the PKI module, which is not
+/// auto-loaded in a non-interactive `-NoProfile -Command`
+/// session: without the explicit import the query fails with
+/// "Cannot find drive. A drive with the name 'Cert' does not
+/// exist" and the probe reports unknown instead of no. Load it
+/// first. `Import-Certificate` (install) needs no prefix because
+/// resolving the cmdlet name auto-loads the module itself.
+#[cfg(any(test, target_os = "windows"))]
 fn windows_list_command() -> String {
     format!(
-        "Get-ChildItem Cert:\\LocalMachine\\Root | Where-Object {{ $_.Subject -eq 'CN={CA_ISSUER}' }} | Select-Object -ExpandProperty Thumbprint"
+        "Import-Module PKI; Get-ChildItem Cert:\\LocalMachine\\Root | Where-Object {{ $_.Subject -eq 'CN={CA_ISSUER}' }} | Select-Object -ExpandProperty Thumbprint"
     )
 }
 
@@ -528,6 +536,17 @@ mod tests {
         ));
         assert!(!bundle_contains_ca(&bundle, ""));
         assert!(!bundle_contains_ca("", ca));
+    }
+
+    #[test]
+    fn windows_list_command_loads_pki_before_the_cert_drive() {
+        let command = windows_list_command();
+        assert!(
+            command.starts_with("Import-Module PKI; "),
+            "the Cert: drive only exists once the PKI module is loaded: {command}"
+        );
+        assert!(command.contains("CN=Herd Local CA"), "{command}");
+        assert!(command.contains("Select-Object -ExpandProperty Thumbprint"), "{command}");
     }
 
     #[test]
