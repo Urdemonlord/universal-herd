@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use universal_herd_desktop::client;
 use universal_herd_desktop::commands::{
     daemon_status, link_project, list_domains, list_projects, list_runtimes, list_services,
-    park_project, scan_projects, start_daemon, start_service, stop_service,
+    park_project, scan_projects, start_daemon, start_service, stop_daemon_if_started, stop_service,
 };
 
 fn repo_root() -> PathBuf {
@@ -78,7 +78,7 @@ async fn desktop_commands_against_real_daemon() {
     let pid = started["pid"].as_u64().expect("start_daemon returned no pid");
     let _daemon_guard = DaemonGuard { pid };
     let status = daemon_status().await.expect("daemon did not answer after start");
-    assert_eq!(status["protocol"], "1.4");
+    assert_eq!(status["protocol"], "1.5");
     assert_eq!(status["status"], "running");
 
     // Scan finds the throwaway project. A bare scan does not put the
@@ -161,12 +161,11 @@ async fn desktop_commands_against_real_daemon() {
         "demo-app still listed after unpark: {listed}"
     );
 
-    // Kill the daemon we started and prove the port is free.
-    let killed = std::process::Command::new("kill")
-        .arg(pid.to_string())
-        .status()
-        .expect("failed to run kill");
-    assert!(killed.success(), "kill {pid} failed");
+    // Stop the daemon we started through the app's exit path and
+    // prove the port is free. The drop guard stays as the safety net
+    // for the panic path, but a passing run must not need it.
+    let stopped = stop_daemon_if_started().await.expect("stop_daemon_if_started failed");
+    assert_eq!(stopped["stopped"], true, "{stopped}");
     wait_port_free().await;
-    assert!(daemon_status().await.is_err(), "daemon still answers after kill");
+    assert!(daemon_status().await.is_err(), "daemon still answers after shutdown");
 }

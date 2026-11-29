@@ -233,21 +233,53 @@ pub fn lexical_normalize(raw: &Path) -> PathBuf {
     out
 }
 
+/// Absolutize a path without touching the filesystem and without
+/// collapsing `..`: `.` segments are dropped (they never change what
+/// a path names), but `..` is left for the OS to resolve when the
+/// path is canonicalized. Collapsing `..` lexically first is wrong
+/// after a symlink: `/base/link/../proj` with `link -> /other/child`
+/// names `/other/proj`, while the lexical collapse gives `/base/proj`.
+/// See `stored_dir`.
+fn absolute_no_dot(raw: &Path) -> PathBuf {
+    let absolute = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")).join(raw)
+    };
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 /// Resolve a path naming a stored registration (unpark/unlink):
 /// canonicalize when the directory still exists, otherwise
 /// canonicalize the deepest existing ancestor and append the deleted
 /// tail lexically, so symlinks in the surviving prefix still
 /// resolve (e.g. on macOS /var is a symlink to /private/var, and a
 /// directory deleted under it must still match the canonical path
-/// stored when it was linked). Only when the symlink itself is in
-/// the deleted tail can the path no longer be resolved, and that
-/// case still reports "not parked/linked".
+/// stored when it was linked). `..` segments are left for the OS:
+/// a `..` after a symlink pops the symlink's target, which a lexical
+/// collapse would get wrong. When the prefix does not resolve either,
+/// a `..` is cancelled lexically against the next component popped
+/// off the tail. Only when the symlink itself is in the deleted tail
+/// can the path no longer be resolved, and that case still reports
+/// "not parked/linked".
 pub fn stored_dir(raw: &Path) -> PathBuf {
     if let Ok(canonical) = fs::canonicalize(raw) {
         return canonical;
     }
-    let absolute = lexical_normalize(raw);
+    let absolute = absolute_no_dot(raw);
     let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    // A `..` popped off the tail cancels the next component popped
+    // (the one it follows in the original path), so neither is
+    // appended: the `..` itself is never stored, and the cancelled
+    // component is not stored either.
+    let mut skip = 0usize;
     let mut prefix = absolute.as_path();
     loop {
         match fs::canonicalize(prefix) {
@@ -260,8 +292,13 @@ pub fn stored_dir(raw: &Path) -> PathBuf {
             }
             Err(_) => match prefix.parent() {
                 Some(parent) if !parent.as_os_str().is_empty() => {
-                    if let Some(name) = prefix.file_name() {
-                        suffix.push(name.to_os_string());
+                    match prefix.components().next_back() {
+                        Some(Component::ParentDir) => skip += 1,
+                        Some(Component::Normal(name)) if skip == 0 => {
+                            suffix.push(name.to_os_string());
+                        }
+                        Some(Component::Normal(_)) => skip -= 1,
+                        _ => {}
                     }
                     prefix = parent;
                 }
@@ -318,6 +355,20 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 "protocol": PROTOCOL_VERSION, "status": "running", "platform": std::env::consts::OS,
             }),
         ),
+        "system.shutdown" => {
+            // The desktop calls this on exit when it started the
+            // daemon, so an installer can replace herd.exe (a running
+            // executable is locked on Windows). The response is
+            // written first: exit on a thread after a short delay, so
+            // the caller sees the success instead of a dropped
+            // connection. State is already persisted atomically on
+            // every mutation, so no save is needed here.
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                std::process::exit(0);
+            });
+            Response::success(request.id, json!({"shutdown": true}))
+        }
         "projects.scan" => {
             let path = request.params.get("path").and_then(|v| v.as_str()).map(PathBuf::from);
             let Some(path) = path else {
@@ -1183,6 +1234,30 @@ mod tests {
             assert_eq!(stored_dir(&via_link), target_canonical);
         }
         let _ = fs::remove_dir_all(&link_base);
+    }
+
+    /// A `..` after a symlink pops the symlink's target, even when
+    /// the named directory is already deleted (CodeRabbit 4728466162:
+    /// `/base/link -> /other/child`, then `/base/link/../proj` names
+    /// `/other/proj`, not `/base/proj`).
+    #[test]
+    #[cfg(unix)]
+    fn stored_dir_resolves_dotdot_after_symlink_when_deleted() {
+        let base =
+            std::env::temp_dir().join(format!("herd-stored-dir-dotdot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let other = base.join("other");
+        let child = other.join("child");
+        let target = other.join("proj");
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&child, base.join("link")).unwrap();
+        // The stored spelling is the canonical path from when the
+        // directory still existed.
+        let stored = fs::canonicalize(&target).unwrap();
+        fs::remove_dir_all(&target).unwrap();
+        assert_eq!(stored_dir(&base.join("link").join("..").join("proj")), stored);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

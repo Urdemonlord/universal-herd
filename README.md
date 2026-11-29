@@ -51,7 +51,16 @@ npm install
 npm run dev
 ```
 
-For a full Tauri build, install the OS prerequisites and run the Tauri CLI from `apps/desktop/src-tauri`.
+For a full Tauri build, stage the daemon binary as a sidecar first:
+`externalBin` requires `binaries/herd-<target-triple>` to exist, and
+the Tauri build fails without it. Build the CLI, copy it into
+`apps/desktop/src-tauri/binaries/` (gitignored), then run the Tauri
+CLI from `apps/desktop/src-tauri`:
+
+```bash
+cargo build --release --bin herd
+cp target/release/herd apps/desktop/src-tauri/binaries/herd-x86_64-unknown-linux-gnu
+```
 
 ## Current limitations
 

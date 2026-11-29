@@ -82,16 +82,16 @@ mod tests {
                 let handler = handler.clone();
                 tokio::spawn(async move {
                     let mut lines = BufReader::new(stream).lines();
-                    if let Ok(Some(line)) = lines.next_line().await {
-                        if let Ok(request) = serde_json::from_str::<Request>(&line) {
-                            let response = match handler(&request) {
-                                Ok(result) => Response::success(request.id, result),
-                                Err((code, message)) => Response::error(request.id, code, message),
-                            };
-                            let mut bytes = serde_json::to_vec(&response).unwrap();
-                            bytes.push(b'\n');
-                            let _ = lines.into_inner().write_all(&bytes).await;
-                        }
+                    if let Ok(Some(line)) = lines.next_line().await
+                        && let Ok(request) = serde_json::from_str::<Request>(&line)
+                    {
+                        let response = match handler(&request) {
+                            Ok(result) => Response::success(request.id, result),
+                            Err((code, message)) => Response::error(request.id, code, message),
+                        };
+                        let mut bytes = serde_json::to_vec(&response).unwrap();
+                        bytes.push(b'\n');
+                        let _ = lines.into_inner().write_all(&bytes).await;
                     }
                 });
             }
