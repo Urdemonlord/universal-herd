@@ -90,11 +90,54 @@ pub fn find_program(name: &str, search_dirs: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
+/// Resolve a program name to an absolute path through the
+/// current search path (`path_dirs`, including the test-only
+/// prepend), so a caller can spawn it without relying on the
+/// process-wide PATH. `std::process::Command::new` resolves a
+/// bare name through the parent environment, which the tests
+/// must not mutate; resolving first keeps the shim tests
+/// hermetic.
+pub fn resolve_command(program: &str) -> Option<PathBuf> {
+    find_program(program, &path_dirs())
+}
+
 /// Directories of the current `PATH`, in order.
 pub fn path_dirs() -> Vec<PathBuf> {
-    std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).collect())
-        .unwrap_or_default()
+    let mut dirs = Vec::new();
+    #[cfg(test)]
+    dirs.extend(TEST_PATH_PREPEND.lock().unwrap().iter().cloned());
+    dirs.extend(
+        std::env::var_os("PATH")
+            .map(|paths| std::env::split_paths(&paths).collect::<Vec<PathBuf>>())
+            .unwrap_or_default(),
+    );
+    dirs
+}
+
+/// Test-only directories prepended to the real `PATH` by
+/// `path_dirs`. The resolver shim tests need fake `ip` and
+/// `resolvectl` binaries visible to the code under test. Doing
+/// that by mutating the process-wide `PATH` is not sound:
+/// `std::env::set_var` from a test thread races any other
+/// thread reading the environment (edition 2024 marks it
+/// `unsafe` for exactly this reason), and the lock only
+/// serializes the shim tests themselves. A mutex-guarded
+/// prepend is safe: no environment is mutated, the real
+/// directories still follow, so other tests keep finding their
+/// binaries, and only `ip`/`resolvectl` resolve to the fakes.
+/// The shim tests hold their lock while the prepend is set, so
+/// two shim tests never interleave overrides.
+#[cfg(test)]
+static TEST_PATH_PREPEND: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub fn set_test_path_prepend(dirs: Vec<PathBuf>) {
+    *TEST_PATH_PREPEND.lock().unwrap() = dirs;
+}
+
+#[cfg(test)]
+pub fn clear_test_path_prepend() {
+    TEST_PATH_PREPEND.lock().unwrap().clear();
 }
 
 /// Extract the first semver-looking token (`major.minor` or

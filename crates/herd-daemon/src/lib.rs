@@ -962,6 +962,24 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     }
                 },
             };
+            // A self-loop must never start: with the upstream
+            // set to 127.0.0.1 and the upstream port equal to
+            // the listener port, the forwarder sends every
+            // non-.test query to its own listener, which
+            // forwards it again. The 2s timeout ends each wait
+            // but does not stop the chain, and the daemon
+            // exhausts tasks, sockets, or ephemeral ports until
+            // dns.stop. Loopback upstreams on other ports stay
+            // valid (a fake upstream in tests, a local resolver
+            // on another port).
+            if upstream == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                && upstream_port == port
+            {
+                return internal_error(
+                    request.id,
+                    "upstream 127.0.0.1 with upstream_port equal to port points at this DNS listener; pass a different upstream or upstream_port",
+                );
+            }
             match dns::start_dns(Arc::clone(&state), port, upstream, upstream_port).await {
                 Ok(handle) => {
                     let started_at = unix_secs(handle.started_at);

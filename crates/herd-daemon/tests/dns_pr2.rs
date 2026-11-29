@@ -27,7 +27,7 @@ use hickory_proto::{
 use hickory_resolver::{
     TokioResolver,
     config::{ConnectionConfig, NameServerConfig, ResolverConfig},
-    net::runtime::TokioRuntimeProvider,
+    net::{DnsError, NetError, runtime::TokioRuntimeProvider},
 };
 use hickory_server::{
     net::runtime::Time,
@@ -261,6 +261,21 @@ async fn dns_answers_forward_and_doctor() {
     // Port 53 is the default, but tests use a free port and a fake
     // upstream on a high port.
     let dns_port = free_port().await;
+    // A self-loop must never start: an upstream of 127.0.0.1 on
+    // the listener's own port would forward every non-.test query
+    // to the listener itself, which forwards it again.
+    let (code, message) = client
+        .err(
+            "dns.start",
+            json!({
+                "port": dns_port,
+                "upstream": "127.0.0.1",
+                "upstream_port": dns_port,
+            }),
+        )
+        .await;
+    assert_eq!(code, -32010, "{message}");
+    assert!(message.contains("points at this DNS listener"), "{message}");
     let started = client
         .ok(
             "dns.start",
@@ -315,7 +330,9 @@ async fn dns_answers_forward_and_doctor() {
     // A forwarded NXDOMAIN keeps its code and its SOA record:
     // the upstream answers NXDOMAIN with an SOA, so the client
     // must see NXDOMAIN (not SERVFAIL) and the SOA must survive
-    // the forward.
+    // the forward, exactly once: hickory carries the SOA in both
+    // the negative answer's SOA slot and its authority list, so
+    // a naive forward would answer it twice.
     let error = resolver
         .lookup("unknown.example".parse::<Name>().unwrap(), RecordType::A)
         .await
@@ -324,6 +341,23 @@ async fn dns_answers_forward_and_doctor() {
     assert!(debug.contains("NXDomain"), "{debug}");
     assert!(!debug.contains("ServFail"), "{debug}");
     assert!(error.into_soa().is_some(), "upstream SOA was not preserved: {debug}");
+    let error = resolver
+        .lookup("unknown.example".parse::<Name>().unwrap(), RecordType::A)
+        .await
+        .unwrap_err();
+    match &error {
+        NetError::Dns(DnsError::NoRecordsFound(no_records)) => {
+            let soa_count = no_records
+                .authorities
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .filter(|record| record.record_type() == RecordType::SOA)
+                .count();
+            assert_eq!(soa_count, 1, "upstream SOA must appear exactly once: {error:?}");
+        }
+        _ => panic!("expected a negative answer with an SOA, got {error:?}"),
+    }
 
     // A link made after the server started is answered at once:
     // no reload step, the handler reads the store per request.
@@ -433,7 +467,7 @@ async fn dns_answers_forward_and_doctor() {
     // deliberate choice. A fully injected resolver backend, so
     // the default test could cover the success path too, is out
     // of scope for this round.
-    if std::env::var("HERD_TEST_LIVE_RESOLVER").is_ok() {
+    if std::env::var("HERD_TEST_LIVE_RESOLVER").is_ok_and(|value| value == "1") {
         live_install_uninstall(&mut client).await;
     }
 
@@ -472,9 +506,14 @@ async fn live_install_uninstall(client: &mut Client) {
 /// privilege problem on every platform: "resolvectl" on Linux,
 /// "privilege" on macOS, "elevated" on Windows (the Windows
 /// installer reports "Registration needs an elevated
-/// PowerShell").
+/// PowerShell"), and "iproute2" when `ip` is missing on Linux
+/// (the install then fails before any registration, with no
+/// resolvectl or privilege wording).
 fn install_error_matches(message: &str) -> bool {
-    message.contains("resolvectl") || message.contains("privilege") || message.contains("elevated")
+    message.contains("resolvectl")
+        || message.contains("privilege")
+        || message.contains("elevated")
+        || message.contains("iproute2")
 }
 
 #[test]
@@ -484,5 +523,6 @@ fn install_error_message_matches_every_platform() {
     assert!(install_error_matches(
         "Registration needs an elevated PowerShell: run PowerShell as Administrator"
     ));
+    assert!(install_error_matches("`ip` (iproute2) was not found on this machine"));
     assert!(!install_error_matches("something else went wrong"));
 }

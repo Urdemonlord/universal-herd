@@ -29,7 +29,9 @@ well as TCP 53, but DNS-over-UDP could not be tested in the
 sandbox (see Limits). An upstream negative answer is preserved,
 not flattened to SERVFAIL: NXDOMAIN and NOERROR-with-no-records
 keep their response code, their authority records, and their SOA
-record, so a client can tell "no such name" from "the upstream
+record (emitted exactly once), and an explicit upstream refusal
+(REFUSED, and the other response-code errors) keeps its code
+too, so a client can tell "no such name" from "the upstream
 is dead". Only a transport failure (timeout, refused connection)
 becomes SERVFAIL.
 
@@ -42,7 +44,11 @@ Protocol version is `1.4` (`system.status` reports it).
 Params: `{"port": 5353, "upstream": "127.0.0.1",
 "upstream_port": 53531}`, all optional. Defaults: port 53,
 upstream is the first nameserver in `/etc/resolv.conf`
-(Unix), upstream port 53. Listens on 127.0.0.1 only. Returns
+(Unix), upstream port 53. Discovery selects the first IPv4
+nameserver only: a `resolv.conf` with only an IPv6 nameserver
+(e.g. `::1`) yields no upstream, so pass `--upstream`
+explicitly in that case (an explicit IPv6 upstream such as
+`::1` is accepted). Listens on 127.0.0.1 only. Returns
 `{"running": true, "port": 53, "started_at": <unix>,
 "upstream": "198.19.0.1", "upstream_port": 53}`. Errors:
 
