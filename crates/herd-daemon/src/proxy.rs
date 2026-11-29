@@ -387,8 +387,14 @@ impl ProxyHandle {
         .await;
         if drained.is_err() {
             // Grace period over: cancel whatever is left (a silent
-            // TLS peer, a hung upstream) instead of waiting forever.
-            connections.abort_all();
+            // TLS peer, a hung upstream) instead of waiting forever,
+            // and wait for the cancellation itself to finish before
+            // reporting stop: `abort_all` alone only marks the
+            // tasks, the sockets close when they are next polled,
+            // so returning right after it could report success
+            // while connections were still open. `shutdown`
+            // aborts and then awaits every task in the set.
+            connections.shutdown().await;
         }
     }
 }
@@ -774,6 +780,26 @@ pub fn unknown_page(host: &str) -> String {
     )
 }
 
+/// Header names listed by a `Connection` header value: hop-by-hop
+/// fields that must not be forwarded, in either direction. Parses
+/// every `Connection` value (there can be several), comma-separated,
+/// case-insensitive; names are returned lowercased, so they compare
+/// directly against `HeaderName::as_str()`.
+fn connection_tokens(headers: &hyper::HeaderMap) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for value in headers.get_all("connection") {
+        if let Ok(text) = value.to_str() {
+            for token in text.split(',') {
+                let token = token.trim().to_ascii_lowercase();
+                if !token.is_empty() {
+                    out.insert(token);
+                }
+            }
+        }
+    }
+    out
+}
+
 async fn handle_request(
     http: Arc<HttpState>,
     req: Request<Incoming>,
@@ -820,15 +846,24 @@ async fn proxy_forward(
     let path_and_query = req.uri().path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
     let uri = format!("http://127.0.0.1:{port}{path_and_query}");
     let method = req.method().clone();
+    // Fields the `Connection` header names are hop-by-hop: a client
+    // can name any custom field there, and the fixed `HOP_HEADERS`
+    // list alone would forward it.
+    let request_hop_by_connection = connection_tokens(req.headers());
     let mut builder = Request::builder().method(method).uri(uri);
     for (name, value) in req.headers() {
         // `x-forwarded-proto` is set below from the listener's
         // scheme: copying the client's value and then setting ours
         // would append, and the upstream's `get` would return the
         // client's (spoofed) value first instead of the real one.
+        // `x-forwarded-for` is the same: the proxy sets its own
+        // value below, so the client's value must not be copied
+        // or the upstream reads the spoofed address first.
         if HOP_HEADERS.contains(&name.as_str())
+            || request_hop_by_connection.contains(name.as_str())
             || name.as_str() == "host"
             || name.as_str() == "x-forwarded-proto"
+            || name.as_str() == "x-forwarded-for"
         {
             continue;
         }
@@ -843,8 +878,11 @@ async fn proxy_forward(
     let (parts, body) = response.into_parts();
     let bytes = body.collect().await?.to_bytes();
     let mut out = Response::builder().status(parts.status);
+    let response_hop_by_connection = connection_tokens(&parts.headers);
     for (name, value) in parts.headers.iter() {
-        if HOP_HEADERS.contains(&name.as_str()) {
+        if HOP_HEADERS.contains(&name.as_str())
+            || response_hop_by_connection.contains(name.as_str())
+        {
             continue;
         }
         out = out.header(name, value);
@@ -926,12 +964,58 @@ mod tests {
     use crate::state::{Link, ServiceDef};
     use std::fs;
 
-    fn tmp_dir(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("herd-proxy-test-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    /// Exclusive temp dir: created with `create_dir` (never reused),
+    /// removed on drop, so a failing test cannot leave its fixture
+    /// behind (R3N-8). Same pattern as the `TempDirGuard` in the
+    /// integration tests. Derefs to `PathBuf`, so existing
+    /// `dir.join(...)` / `dir.to_str()` uses keep working.
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    static TEMP_DIR_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            for _ in 0..100 {
+                let n = TEMP_DIR_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let path = std::env::temp_dir()
+                    .join(format!("herd-proxy-test-{tag}-{}-{nanos}-{n}", std::process::id()));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self { path },
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("cannot create temp dir {}: {error}", path.display()),
+                }
+            }
+            panic!("cannot create an exclusive temp dir for {tag}");
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    impl std::ops::Deref for TempDirGuard {
+        type Target = PathBuf;
+        fn deref(&self) -> &PathBuf {
+            &self.path
+        }
+    }
+
+    impl AsRef<Path> for TempDirGuard {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    fn tmp_dir(tag: &str) -> TempDirGuard {
+        TempDirGuard::new(tag)
     }
 
     fn state_with(links: Vec<(&str, &str)>, services: Vec<ServiceDef>) -> State {
@@ -1283,6 +1367,26 @@ mod tests {
             resolve_route("other.app.test", "/", &routes),
             ResolvedRoute::Placeholder { domain: "app.test".into() }
         );
+    }
+
+    #[test]
+    fn connection_header_names_hop_by_hop_fields() {
+        // M-34: every `Connection` value is parsed, comma-split,
+        // and lowercased, so a custom field named there is
+        // stripped in both copy loops.
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("connection", "X-Custom-Hop, keep-alive".parse().unwrap());
+        headers.append("connection", "X-Other".parse().unwrap());
+        let tokens = connection_tokens(&headers);
+        assert!(tokens.contains("x-custom-hop"), "{tokens:?}");
+        assert!(tokens.contains("x-other"), "{tokens:?}");
+        assert!(tokens.contains("keep-alive"), "{tokens:?}");
+        assert!(!tokens.contains("content-type"), "{tokens:?}");
+        assert!(connection_tokens(&hyper::HeaderMap::new()).is_empty());
+        // A value that is only whitespace/commas names nothing.
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("connection", " , ".parse().unwrap());
+        assert!(connection_tokens(&headers).is_empty());
     }
 
     #[test]

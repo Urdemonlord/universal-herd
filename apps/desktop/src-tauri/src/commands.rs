@@ -1,7 +1,7 @@
 //! Tauri commands: thin wrappers over the daemon JSON-RPC client.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -13,14 +13,21 @@ fn err_string(error: anyhow::Error) -> String {
 }
 
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
+    // `HOME` is usually unset on Windows, where `USERPROFILE`
+    // holds the same directory; without the fallback the "empty
+    // for home" placeholder fails before reaching `projects.scan`.
+    // No `dirs` dependency: the two variables cover every platform
+    // this app runs on.
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from)
 }
 
 /// Canonicalize a user supplied directory for a clear error when it
 /// does not exist or is not a directory.
 fn canonical_dir(path: &str) -> Result<PathBuf, String> {
     let raw = if path.trim().is_empty() {
-        home_dir().ok_or_else(|| "no directory given and HOME is not set".to_string())?
+        home_dir().ok_or_else(|| {
+            "no directory given and no home directory found (HOME is not set; USERPROFILE is not set either)".to_string()
+        })?
     } else {
         PathBuf::from(path.trim())
     };
@@ -143,6 +150,53 @@ fn find_daemon_binary() -> Option<(PathBuf, Option<&'static str>)> {
 /// hand (or another app instance) keeps running.
 static DAEMON_STARTED_BY_APP: AtomicBool = AtomicBool::new(false);
 
+/// Pid of the daemon this session started, when known. The flag
+/// alone cannot tell our daemon from one the user started by hand
+/// after ours died, so shutdown verifies this pid still belongs to
+/// a herd daemon process before sending `system.shutdown` (M-39).
+static DAEMON_STARTED_PID: AtomicU64 = AtomicU64::new(0);
+
+/// True when `pid` is still a running herd daemon process: the
+/// argv names the herd binary with the `daemon` subcommand
+/// (Linux `/proc`, `ps` on macOS) or the Windows image name is a
+/// herd binary. A bare pid-liveness check would also match a
+/// recycled pid owned by an unrelated process.
+#[cfg(unix)]
+fn process_is_herd_daemon(pid: u64) -> bool {
+    if let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+        let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).filter(|part| !part.is_empty()).collect();
+        let argv0_is_herd = args.first().is_some_and(|arg| {
+            std::str::from_utf8(arg).ok().is_some_and(|text| {
+                std::path::Path::new(text)
+                    .file_name()
+                    .is_some_and(|name| name == "herd" || name == "herd-daemon")
+            })
+        });
+        return argv0_is_herd && args.iter().any(|arg| arg == b"daemon");
+    }
+    // No /proc (macOS): ask ps for the command line. A missing pid
+    // exits non-zero with empty stdout, so this is false there too.
+    std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "command="])
+        .output()
+        .map(|output| {
+            let text = String::from_utf8_lossy(&output.stdout);
+            text.contains("herd") && text.contains("daemon")
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn process_is_herd_daemon(pid: u64) -> bool {
+    // A missing pid reports "No tasks are running which match the
+    // specified criteria.", which contains no "herd".
+    std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).to_lowercase().contains("herd"))
+        .unwrap_or(false)
+}
+
 /// Stop the daemon if this app session started it, so an installer
 /// can replace herd.exe (a running executable is locked on Windows)
 /// and no orphan daemon is left behind. Best effort: a daemon that
@@ -151,7 +205,18 @@ pub async fn stop_daemon_if_started() -> Result<Value, String> {
     if !DAEMON_STARTED_BY_APP.load(Ordering::Relaxed) {
         return Ok(json!({"stopped": false, "reason": "daemon was not started by this app"}));
     }
+    let pid = DAEMON_STARTED_PID.load(Ordering::Relaxed);
     DAEMON_STARTED_BY_APP.store(false, Ordering::Relaxed);
+    DAEMON_STARTED_PID.store(0, Ordering::Relaxed);
+    if pid == 0 || !process_is_herd_daemon(pid) {
+        // Ours died and the user started another daemon by hand
+        // since (or the pid was never recorded): the daemon
+        // answering now is not ours, so leave it alone.
+        return Ok(json!({
+            "stopped": false,
+            "reason": "the daemon this app started is no longer running; a daemon answering now was started by hand and is left alone"
+        }));
+    }
     match client::call("system.shutdown", json!({})).await {
         Ok(result) => Ok(json!({"stopped": true, "result": result})),
         Err(error) => Ok(json!({"stopped": false, "reason": err_string(error)})),
@@ -162,7 +227,11 @@ pub async fn stop_daemon_if_started() -> Result<Value, String> {
 pub async fn start_daemon() -> Result<Value, String> {
     if let Ok(status) = client::call("system.status", json!({})).await {
         // The daemon answering now was not started by this call.
-        DAEMON_STARTED_BY_APP.store(false, Ordering::Relaxed);
+        // Leave the ownership flag (and pid) alone: this session
+        // may have started the daemon in an earlier call, and the
+        // answering daemon cannot be told apart from a foreign
+        // one here, so clearing the flag would lose our daemon
+        // at exit (M-38).
         return Ok(json!({"started": false, "already_running": true, "status": status}));
     }
     let (binary, arg) = find_daemon_binary().ok_or_else(|| {
@@ -188,6 +257,7 @@ pub async fn start_daemon() -> Result<Value, String> {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         if let Ok(status) = client::call("system.status", json!({})).await {
             DAEMON_STARTED_BY_APP.store(true, Ordering::Relaxed);
+            DAEMON_STARTED_PID.store(pid as u64, Ordering::Relaxed);
             return Ok(json!({"started": true, "pid": pid, "status": status}));
         }
     }

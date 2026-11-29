@@ -34,6 +34,12 @@ struct Client {
     next_id: u64,
 }
 
+/// How long one RPC may take before the test gives up instead of
+/// hanging forever on a daemon that never answers (M-35). 30s is
+/// generous for key generation and proxy starts; a silent daemon
+/// must still fail the test instead of wedging the suite.
+const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
 impl Client {
     async fn connect(port: u16) -> Self {
         let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -42,6 +48,22 @@ impl Client {
     }
 
     async fn call(&mut self, method: &str, params: Value) -> Response {
+        self.call_with_timeout(method, params, CALL_TIMEOUT).await.unwrap_or_else(|_| {
+            panic!(
+                "{method} timed out after {}s waiting for a daemon response",
+                CALL_TIMEOUT.as_secs()
+            )
+        })
+    }
+
+    /// The same exchange with an explicit deadline, returning the
+    /// timeout instead of panicking so tests can assert on it.
+    async fn call_with_timeout(
+        &mut self,
+        method: &str,
+        params: Value,
+        deadline: Duration,
+    ) -> Result<Response, tokio::time::error::Elapsed> {
         let id = self.next_id;
         self.next_id += 1;
         let request = Request {
@@ -53,10 +75,13 @@ impl Client {
         };
         let mut bytes = serde_json::to_vec(&request).unwrap();
         bytes.push(b'\n');
-        self.stream.write_all(&bytes).await.unwrap();
-        let mut line = String::new();
-        self.reader.read_line(&mut line).await.unwrap();
-        serde_json::from_str(&line).unwrap()
+        tokio::time::timeout(deadline, async {
+            self.stream.write_all(&bytes).await.unwrap();
+            let mut line = String::new();
+            self.reader.read_line(&mut line).await.unwrap();
+            serde_json::from_str(&line).unwrap()
+        })
+        .await
     }
 
     async fn ok(&mut self, method: &str, params: Value) -> Value {
@@ -499,36 +524,64 @@ async fn tls_terminates_and_trust_reports() {
     // drop, including on a mid-test panic.
 }
 
-/// True when the host trust store already holds a Herd CA before
+/// Whether the host trust store already holds a Herd CA before
 /// this test runs. Installing would overwrite a developer's own CA
 /// and uninstalling would delete it, so the live test stays out:
 /// it may only install a CA it created itself. The destination is
 /// the one `install_ca_trust` / `uninstall_ca_trust` use per OS.
-fn live_trust_dest_preexists() -> bool {
+///
+/// Returns `Some(true)` when a Herd CA is confirmed present,
+/// `Some(false)` only on a confirmed absence, and `None` when the
+/// store could not be queried at all (R3N-19). A failed query must
+/// never collapse into "absent": on Windows the test would then
+/// install and uninstall by subject, deleting the developer's own
+/// Herd CA. The caller skips the test on `None`.
+fn live_trust_dest_preexists() -> Option<bool> {
     #[cfg(target_os = "linux")]
     {
-        std::path::Path::new("/usr/local/share/ca-certificates/herd-ca.crt").is_file()
+        // `is_file` has no query-failure mode: a missing anchor
+        // file is a confirmed absence.
+        Some(std::path::Path::new("/usr/local/share/ca-certificates/herd-ca.crt").is_file())
     }
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("security")
+        let output = std::process::Command::new("security")
             .args(["find-certificate", "-c", "Herd Local CA", "/Library/Keychains/System.keychain"])
-            .output()
-            .is_ok_and(|output| output.status.success())
+            .output();
+        match output {
+            Err(_) => None,
+            Ok(output) if output.status.success() => Some(true),
+            // `security find-certificate` exits non-zero when no
+            // matching certificate exists; that, and only that,
+            // is a confirmed absence. Any other failure (locked
+            // keychain, bad path, ...) leaves the store unknown.
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if stderr.contains("could not be found") { Some(false) } else { None }
+            }
+        }
     }
     #[cfg(target_os = "windows")]
     {
         // Any Herd CA in the Local Machine Root store counts: the
         // test cannot tell whose it is, so it stays out.
         let list = "$ErrorActionPreference = 'Stop'; $store = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root','LocalMachine'); $store.Open('ReadOnly'); $store.Certificates | Where-Object { $_.Subject -eq 'CN=Herd Local CA' } | Select-Object -ExpandProperty Thumbprint";
-        std::process::Command::new("powershell")
+        match std::process::Command::new("powershell")
             .args(["-NoProfile", "-Command", list])
             .output()
-            .is_ok_and(|output| output.status.success() && !output.stdout.is_empty())
+        {
+            // No match prints nothing and still exits 0: that is
+            // the only confirmed absence. A spawn failure or a
+            // non-zero exit is an unanswered query, not an empty
+            // store.
+            Err(_) => None,
+            Ok(output) if !output.status.success() => None,
+            Ok(output) => Some(!output.stdout.is_empty()),
+        }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
-        false
+        Some(false)
     }
 }
 
@@ -557,16 +610,65 @@ async fn check_live_trust_after_install(client: &mut Client) -> Result<(), Strin
 async fn live_trust_install_uninstall(client: &mut Client) {
     // Never touch a store that already holds a Herd CA: that CA
     // belongs to the developer's own daemon, and this test would
-    // overwrite it on install and delete it on uninstall.
-    if live_trust_dest_preexists() {
-        eprintln!("skipping live trust test: a Herd CA is already in the host trust store");
-        return;
+    // overwrite it on install and delete it on uninstall. And
+    // never touch a store whose contents could not be confirmed:
+    // an unanswered query is not an empty store (R3N-19).
+    match live_trust_dest_preexists() {
+        Some(true) => {
+            eprintln!("skipping live trust test: a Herd CA is already in the host trust store");
+            return;
+        }
+        Some(false) => {}
+        None => {
+            eprintln!(
+                "skipping live trust test: could not query the host trust store, refusing to guess it is empty"
+            );
+            return;
+        }
     }
     let install = client.call("trust.install", json!({})).await;
     match install.error {
         Some(error) => {
             assert_eq!(error.code, -32010, "{}", error.message);
-            assert!(trust_install_error_matches(&error.message), "{}", error.message);
+            if !trust_install_error_matches(&error.message) {
+                // An unexpected failure: the anchor may already
+                // have been copied before the updater failed, so
+                // try to remove whatever the install left behind
+                // before failing, instead of leaving a test CA in
+                // the host store (M-37).
+                let cleanup = client.call("trust.uninstall", json!({})).await;
+                panic!(
+                    "unexpected trust.install failure: {}. Cleanup uninstall: {}",
+                    error.message,
+                    cleanup.error.map_or("ok".to_string(), |e| format!("{e:?}")),
+                );
+            }
+            // A confirmed pre-mutation failure (no privilege, or
+            // an unsupported store): install refused before
+            // copying or registering anything, so there is
+            // nothing to uninstall. Do NOT assert uninstall
+            // idempotence here: since R2B-10 uninstall always
+            // refreshes the bundle, and without privilege that
+            // refresh fails (R3N-20).
+            //
+            // One exception: when the failure came from the
+            // updater step itself, the anchor may already have
+            // been copied before the updater ran, so try the
+            // cleanup and report its outcome instead of silently
+            // accepting the failure. The cleanup is best-effort:
+            // it refreshes the bundle too, so without privilege
+            // it fails the same way, and that is reported, not
+            // asserted.
+            if trust_install_may_have_mutated(&error.message) {
+                let cleanup = client.call("trust.uninstall", json!({})).await;
+                eprintln!(
+                    "live trust install failed after a possible copy; cleanup uninstall: {}",
+                    cleanup.error.map_or("ok".to_string(), |e| format!("{e:?}")),
+                );
+            } else {
+                eprintln!("live trust install refused as expected: {}", error.message);
+            }
+            return;
         }
         None => {
             assert_eq!(install.result.unwrap()["installed"], true);
@@ -575,7 +677,18 @@ async fn live_trust_install_uninstall(client: &mut Client) {
             // error, and that panic would skip the uninstall and
             // leave the test CA in the host store.
             let checks = check_live_trust_after_install(client).await;
-            let uninstall = client.call("trust.uninstall", json!({})).await;
+            // C-5: same pattern as the doctor check above: do not
+            // assert the first uninstall and panic with the CA
+            // still installed. Retry the cleanup first (uninstall
+            // is idempotent), and only report failure once the
+            // retries are exhausted.
+            let mut uninstall = client.call("trust.uninstall", json!({})).await;
+            for _ in 0..2 {
+                if uninstall.error.is_none() {
+                    break;
+                }
+                uninstall = client.call("trust.uninstall", json!({})).await;
+            }
             assert!(uninstall.error.is_none(), "trust.uninstall failed: {:?}", uninstall.error);
             assert_eq!(uninstall.result.unwrap()["installed"], false);
             checks.unwrap();
@@ -583,21 +696,45 @@ async fn live_trust_install_uninstall(client: &mut Client) {
             assert_eq!(doctor["ca"]["trusted"], "no", "{doctor}");
         }
     }
-    // Uninstall is idempotent: a second call after either path
-    // above reports not installed instead of failing.
+    // Uninstall is idempotent, but only on this path: install
+    // really ran and its uninstall really succeeded, so a second
+    // call reports not installed instead of failing.
     let removed = client.ok("trust.uninstall", json!({})).await;
     assert_eq!(removed["installed"], false);
 }
 
 /// True when a trust install/uninstall error is the expected
 /// no-privilege (or unsupported-store) shape, rather than an
-/// unexpected failure. Pure over the message so it is
-/// unit-testable without a trust store.
+/// unexpected failure. Only the part of the message before the
+/// appended "Trust install needs ..." advice is matched: that
+/// advice always mentions privilege/elevation, so matching the
+/// whole message would accept any updater failure, including a
+/// copy that succeeded followed by a broken updater (M-37).
+/// Pure over the message so it is unit-testable without a trust
+/// store.
 fn trust_install_error_matches(message: &str) -> bool {
-    message.contains("update-ca-certificates")
-        || message.contains("privilege")
-        || message.contains("elevated")
-        || message.contains("not implemented")
+    let head = message.split("Trust install needs").next().unwrap_or(message);
+    let lower = head.to_ascii_lowercase();
+    ["denied", "not permitted", "user interaction is not allowed", "not found", "not implemented"]
+        .iter()
+        .any(|pattern| lower.contains(pattern))
+}
+
+/// True when an install error may have left the anchor behind:
+/// the failure came from the updater step, which runs after the
+/// copy (Linux `update-ca-certificates`, macOS
+/// `add-trusted-cert`, Windows `Import-Certificate`). A missing
+/// updater is a pre-flight refusal before any copy, so it is not
+/// a mutation even though it names the updater.
+fn trust_install_may_have_mutated(message: &str) -> bool {
+    let head = message.split("Trust install needs").next().unwrap_or(message);
+    let lower = head.to_ascii_lowercase();
+    if lower.contains("not found") {
+        return false;
+    }
+    lower.contains("update-ca-certificates")
+        || lower.contains("add-trusted-cert")
+        || lower.contains("import-certificate")
 }
 
 /// A silent TLS peer must not wedge `proxy.stop`: a handshake
@@ -736,9 +873,66 @@ fn trust_install_error_message_matches_every_platform() {
     assert!(trust_install_error_matches(
         "update-ca-certificates was not found; this machine does not use the Debian CA store"
     ));
+    // The Windows advice alone is not evidence: the underlying
+    // error must name the denial. A real import failure carries
+    // it before the advice.
     assert!(trust_install_error_matches(
-        "Trust install needs an elevated PowerShell: run PowerShell as Administrator"
+        "powershell -NoProfile -Command Import-Certificate failed: Access is denied. Trust install needs an elevated PowerShell: run PowerShell as Administrator"
     ));
     assert!(trust_install_error_matches("CA trust install is not implemented for this OS yet"));
     assert!(!trust_install_error_matches("something else went wrong"));
+    // M-37: an updater failure for a non-privilege reason must
+    // NOT match, even though the appended advice mentions
+    // privilege and update-ca-certificates. The old matcher
+    // accepted this and the test passed with no install verified.
+    assert!(!trust_install_error_matches(
+        "update-ca-certificates failed: exit status 1. Trust install needs privilege: run `sudo update-ca-certificates` yourself"
+    ));
+    assert!(!trust_install_error_matches(
+        "security add-trusted-cert failed: CSSMERR_TP_INVALID_CERTIFICATE. Trust install needs privilege: run as root"
+    ));
+}
+
+#[test]
+fn trust_install_may_have_mutated_marks_only_post_copy_failures() {
+    // Copy failure: nothing was written yet.
+    assert!(!trust_install_may_have_mutated(
+        "cannot copy the Herd CA: Permission denied. Trust install needs privilege: run as root"
+    ));
+    // Missing updater: a pre-flight refusal before any copy.
+    assert!(!trust_install_may_have_mutated(
+        "update-ca-certificates was not found; this machine does not use the Debian CA store"
+    ));
+    // Updater ran after the copy: the anchor may be in place.
+    assert!(trust_install_may_have_mutated(
+        "update-ca-certificates failed: Permission denied. Trust install needs privilege: run `sudo update-ca-certificates` yourself"
+    ));
+    assert!(trust_install_may_have_mutated(
+        "security add-trusted-cert failed: User interaction is not allowed. Trust install needs privilege: run as root"
+    ));
+}
+
+/// M-35: a daemon that accepts the connection but never answers
+/// must surface as a timeout, not hang the test forever. The
+/// production `call` panics on timeout, so the test exercises
+/// `call_with_timeout` with a short deadline against a blackhole
+/// listener.
+#[tokio::test]
+async fn client_call_times_out_on_a_silent_daemon() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // Accept and hold the connection open without ever replying,
+    // like a wedged daemon. (Dropping the accepted stream would
+    // reset the connection instead, and the write would fail
+    // before any timeout could fire.)
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(stream);
+        }
+    });
+    let mut client = Client::connect(port).await;
+    let result =
+        client.call_with_timeout("system.status", json!({}), Duration::from_millis(200)).await;
+    assert!(result.is_err(), "a silent daemon must time out, got {result:?}");
 }

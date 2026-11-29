@@ -58,6 +58,48 @@ impl Client {
     }
 }
 
+/// A temp dir that is removed on drop, including when a test
+/// panics: the PID-based dirs this replaces were only removed on
+/// the happy path, so a mid-test panic left a workspace holding
+/// private keys behind. Same exclusive-name pattern as
+/// `tls_pr3.rs` (each integration test is its own crate, so the
+/// guard is duplicated per file).
+struct TempDirGuard {
+    path: std::path::PathBuf,
+}
+
+static TEMP_DIR_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        for _ in 0..100 {
+            let n = TEMP_DIR_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path =
+                std::env::temp_dir().join(format!("{prefix}-{}-{nanos}-{n}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self { path },
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("cannot create temp dir {}: {error}", path.display()),
+            }
+        }
+        panic!("cannot create an exclusive temp dir for {prefix}");
+    }
+
+    fn path(&self) -> &std::path::PathBuf {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
 fn openssl_present() -> bool {
     std::process::Command::new("openssl").arg("version").output().is_ok()
 }
@@ -102,8 +144,8 @@ impl Drop for FakeRuntimes {
 
 #[tokio::test]
 async fn g2_runtime_pin_and_g3_local_https() {
-    let base = std::env::temp_dir().join(format!("herd-g2g3-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
+    let dir_guard = TempDirGuard::new("herd-g2g3-test");
+    let base = dir_guard.path().clone();
     let config_dir = base.join("config");
     fs::create_dir_all(&config_dir).unwrap();
     let web = base.join("web");
@@ -231,7 +273,8 @@ async fn g2_runtime_pin_and_g3_local_https() {
             client.err_code("domains.secure", json!({"domain": "myapp.test"})).await,
             -32010
         );
-        fs::remove_dir_all(&base).unwrap();
+        // The guard removes `base` on drop, including on this
+        // early return.
         return;
     }
 
@@ -245,15 +288,19 @@ async fn g2_runtime_pin_and_g3_local_https() {
     assert!(expires_at <= now + 825 * 86400 + 300, "{expires_at} vs {now}");
 
     // Cert files live in the config dir, keys restricted to 0600.
+    // Leaf names come from the daemon's helpers: since M-7 they
+    // are the SHA-256 of the domain, not `{domain}.key`/`.crt`.
     let certs = config_dir.join("certs");
+    let leaf_key = herd_daemon::certs::leaf_key_path(&certs, "myapp.test");
+    let leaf_crt = herd_daemon::certs::leaf_crt_path(&certs, "myapp.test");
     assert!(certs.join("ca.crt").is_file());
     assert!(certs.join("ca.key").is_file());
-    assert!(certs.join("myapp.test.crt").is_file());
-    assert!(certs.join("myapp.test.key").is_file());
+    assert!(leaf_crt.is_file());
+    assert!(leaf_key.is_file());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(certs.join("myapp.test.key")).unwrap().permissions().mode() & 0o777;
+        let mode = fs::metadata(&leaf_key).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }
 
@@ -273,19 +320,25 @@ async fn g2_runtime_pin_and_g3_local_https() {
     // re-secure generated the pair in temp files and installed it
     // whole, instead of overwriting the live key before signing.
     let key_modulus = std::process::Command::new("openssl")
-        .args(["rsa", "-in", certs.join("myapp.test.key").to_str().unwrap(), "-noout", "-modulus"])
+        .args(["rsa", "-in", leaf_key.to_str().unwrap(), "-noout", "-modulus"])
         .output()
         .unwrap();
     let crt_modulus = std::process::Command::new("openssl")
-        .args(["x509", "-in", certs.join("myapp.test.crt").to_str().unwrap(), "-noout", "-modulus"])
+        .args(["x509", "-in", leaf_crt.to_str().unwrap(), "-noout", "-modulus"])
         .output()
         .unwrap();
     assert!(key_modulus.status.success(), "{}", String::from_utf8_lossy(&key_modulus.stderr));
     assert_eq!(key_modulus.stdout, crt_modulus.stdout);
-    let reloaded = DaemonState::load(&config_dir).unwrap();
+    let reloaded = herd_daemon::state::StateStore::load(&config_dir).unwrap();
+    // Assert on the reloaded state itself, not on the raw file
+    // text: "myapp.test" also appears in `links`, so a text search
+    // passes even when the certificate record in `domains` is
+    // gone (M-12). The expiry must match the second secure.
+    let record =
+        reloaded.domain_cert("myapp.test").expect("certificate record must survive a state reload");
+    assert_eq!(record.expires_at, secured2["expires_at"].as_u64().unwrap());
     drop(reloaded);
     let text = fs::read_to_string(config_dir.join("state.json")).unwrap();
-    assert!(text.contains("myapp.test"));
     assert!(text.contains("Herd Local CA"));
 
     // Unsecure removes the record and the files.
@@ -293,14 +346,15 @@ async fn g2_runtime_pin_and_g3_local_https() {
         client.ok("domains.unsecure", json!({"domain": "myapp.test"})).await["secured"],
         false
     );
-    assert!(!certs.join("myapp.test.crt").exists());
-    assert!(!certs.join("myapp.test.key").exists());
+    assert!(!leaf_crt.exists());
+    assert!(!leaf_key.exists());
     let listed = client.ok("domains.list", json!({})).await;
     assert_eq!(listed["domains"][0]["secured"], false);
     assert_eq!(client.err_code("domains.unsecure", json!({"domain": "myapp.test"})).await, -32602);
 
     client.ok("projects.unlink", json!({"path": web})).await;
-    fs::remove_dir_all(&base).unwrap();
+    // The guard removes `base` on drop, including on a mid-test
+    // panic, so no private key is left behind.
 }
 
 /// A pin can be cleared after its project directory is deleted:
@@ -308,8 +362,8 @@ async fn g2_runtime_pin_and_g3_local_https() {
 /// directory to exist.
 #[tokio::test]
 async fn clear_runtime_after_directory_deleted() {
-    let base = std::env::temp_dir().join(format!("herd-clear-pin-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
+    let dir_guard = TempDirGuard::new("herd-clear-pin-test");
+    let base = dir_guard.path().clone();
     let config_dir = base.join("config");
     fs::create_dir_all(&config_dir).unwrap();
     let web = base.join("web");
@@ -339,7 +393,7 @@ async fn clear_runtime_after_directory_deleted() {
     assert!(listed["projects"][0]["runtime"].is_null());
     // Clearing again now fails: no pin left.
     assert_eq!(client.err_code("projects.clear_runtime", json!({"path": web})).await, -32602);
-    fs::remove_dir_all(&base).unwrap();
+    // The guard removes `base` on drop.
 }
 
 /// A failed save must not leave the pin in memory: with the config
@@ -347,8 +401,8 @@ async fn clear_runtime_after_directory_deleted() {
 /// once the dir is back, pinning works again.
 #[tokio::test]
 async fn failed_save_does_not_leave_pin_in_memory() {
-    let base = std::env::temp_dir().join(format!("herd-save-fail-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
+    let dir_guard = TempDirGuard::new("herd-save-fail-test");
+    let base = dir_guard.path().clone();
     let config_dir = base.join("config");
     fs::create_dir_all(&config_dir).unwrap();
     let web = base.join("web");
@@ -378,7 +432,7 @@ async fn failed_save_does_not_leave_pin_in_memory() {
     client.ok("projects.set_runtime", json!({"path": web, "runtime": "node"})).await;
     let listed = client.ok("projects.list", json!({})).await;
     assert_eq!(listed["projects"][0]["runtime"]["runtime"], "node");
-    fs::remove_dir_all(&base).unwrap();
+    // The guard removes `base` on drop.
 }
 
 /// When the certificate files cannot be deleted, unsecure fails and
@@ -388,8 +442,8 @@ async fn unsecure_failure_keeps_the_record() {
     if !openssl_present() {
         return;
     }
-    let base = std::env::temp_dir().join(format!("herd-unsecure-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
+    let dir_guard = TempDirGuard::new("herd-unsecure-test");
+    let base = dir_guard.path().clone();
     let config_dir = base.join("config");
     fs::create_dir_all(&config_dir).unwrap();
     let web = base.join("web");
@@ -410,17 +464,18 @@ async fn unsecure_failure_keeps_the_record() {
     // Replace the key file with a directory: remove_file on it fails,
     // which is how an undeletable file is simulated.
     let certs = config_dir.join("certs");
-    fs::remove_file(certs.join("myapp.test.key")).unwrap();
-    fs::create_dir(certs.join("myapp.test.key")).unwrap();
+    let leaf_key = herd_daemon::certs::leaf_key_path(&certs, "myapp.test");
+    fs::remove_file(&leaf_key).unwrap();
+    fs::create_dir(&leaf_key).unwrap();
     assert_eq!(client.err_code("domains.unsecure", json!({"domain": "myapp.test"})).await, -32010);
     // The record is still in the state file...
     let text = fs::read_to_string(config_dir.join("state.json")).unwrap();
     assert!(text.contains("myapp.test"));
     // ...and the retry works once the blocker is gone.
-    fs::remove_dir(certs.join("myapp.test.key")).unwrap();
+    fs::remove_dir(&leaf_key).unwrap();
     assert_eq!(
         client.ok("domains.unsecure", json!({"domain": "myapp.test"})).await["secured"],
         false
     );
-    fs::remove_dir_all(&base).unwrap();
+    // The guard removes `base` (and the test CA key) on drop.
 }

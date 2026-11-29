@@ -10,12 +10,18 @@
 //! automatic renewal. See `docs/daemon-g2-g3.md`.
 //!
 //! Layout under the config dir:
-//!   certs/ca.key, certs/ca.crt, certs/<domain>.key, certs/<domain>.crt
+//!   certs/ca.key, certs/ca.crt, certs/<sha256(domain)>.key, certs/<sha256(domain)>.crt
+//! The leaf file name is the SHA-256 hex of the full domain, not
+//! the domain itself: a 253-character domain would make
+//! `{domain}.key` 257 characters, over the NTFS 255 limit (M-7).
+//! The full domain is still carried in the certificate SAN (and
+//! the truncated CN), so the file name is only an identifier.
 //! Private keys are written mode 0600. Nothing under `certs/` is ever
 //! written into the repository; it lives only in the runtime config
 //! dir (and in temp dirs during tests).
 
 use std::{
+    ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
     process::Command,
@@ -61,12 +67,110 @@ pub fn ca_crt_path(certs: &Path) -> PathBuf {
     certs.join("ca.crt")
 }
 
+/// SHA-256 digest of `data`, as lowercase hex. Implemented here
+/// (stdlib only) because the daemon has no hash dependency. Used
+/// for leaf file names, never for a security decision.
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[4 * i],
+                chunk[4 * i + 1],
+                chunk[4 * i + 2],
+                chunk[4 * i + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    h.iter().map(|word| format!("{word:08x}")).collect()
+}
+
+/// File-name stem for a domain's leaf pair: the SHA-256 hex of
+/// the full domain. A 253-character domain would make
+/// `{domain}.key` 257 characters, over the NTFS 255 limit; the
+/// 64-hex stem keeps every leaf name at 68 characters (M-7).
+/// The stem is stable per domain, so create/lookup/remove/stash
+/// all agree, and the full domain is still carried in the
+/// certificate SAN. Note: pairs written by older builds under
+/// `{domain}.key`/`.crt` are not read by the new names; they
+/// are orphaned, not deleted, and a re-secure regenerates the
+/// pair under the hashed name.
+pub fn leaf_file_stem(domain: &str) -> String {
+    sha256_hex(domain.as_bytes())
+}
+
+/// File name of a domain's leaf key, for callers that store the
+/// name (e.g. the domain record) instead of the full path.
+pub fn leaf_key_file_name(domain: &str) -> String {
+    format!("{}.key", leaf_file_stem(domain))
+}
+
+/// File name of a domain's leaf certificate, for callers that
+/// store the name instead of the full path.
+pub fn leaf_crt_file_name(domain: &str) -> String {
+    format!("{}.crt", leaf_file_stem(domain))
+}
+
 pub fn leaf_key_path(certs: &Path, domain: &str) -> PathBuf {
-    certs.join(format!("{domain}.key"))
+    certs.join(leaf_key_file_name(domain))
 }
 
 pub fn leaf_crt_path(certs: &Path, domain: &str) -> PathBuf {
-    certs.join(format!("{domain}.crt"))
+    certs.join(leaf_crt_file_name(domain))
 }
 
 pub fn leaf_exists(certs: &Path, domain: &str) -> bool {
@@ -78,8 +182,10 @@ fn unix_now() -> u64 {
 }
 
 /// Run a command, returning stdout on success or a one-line error
-/// carrying the tail of stderr on failure.
-fn run(program: &Path, args: &[&str]) -> Result<String, String> {
+/// carrying the tail of stderr on failure. Arguments are
+/// `OsStr`, so a non-UTF-8 path is passed through to the child
+/// instead of panicking on a lossy conversion (M-5).
+fn run(program: &Path, args: &[&OsStr]) -> Result<String, String> {
     let output = Command::new(program)
         .args(args)
         .output()
@@ -187,15 +293,90 @@ fn icacls_principals(output: &str, path: &Path) -> Vec<String> {
 
 /// True when `principal` (as printed by icacls, usually
 /// `DOMAIN\user`) is the owning `user` (from `USERNAME` or
-/// `whoami`, bare or domain-qualified). The bare name after the
-/// last backslash is compared case-insensitively, so both
-/// spellings of the same account match.
+/// `whoami`). Only the full `DOMAIN\user` name is compared,
+/// case-insensitively: two accounts in different domains can
+/// share a bare name, so `OTHER\arya` is NOT the same account
+/// as `CORP\arya` (R3N-2). A bare user only matches a bare
+/// principal; linking a bare user to a domain-qualified
+/// principal is what SID resolution is for, see
+/// `principal_is_owner_with_sid`.
 #[cfg(any(windows, test))]
 fn principal_is_owner(principal: &str, user: &str) -> bool {
-    fn bare(name: &str) -> &str {
-        name.rsplit('\\').next().unwrap_or(name)
+    principal.eq_ignore_ascii_case(user)
+}
+
+/// First whitespace-separated token that looks like a SID
+/// (`S-1-...`): the `whoami /user` table prints the SID in its
+/// own column, and the NTAccount translate command prints the
+/// SID alone. Pure so it can be unit-tested on any platform.
+#[cfg(any(windows, test))]
+fn parse_sid_token(output: &str) -> Option<String> {
+    output.split_whitespace().find_map(|token| {
+        let rest = token.strip_prefix("S-1-")?;
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+            Some(token.to_string())
+        } else {
+            None
+        }
+    })
+}
+
+/// PowerShell that prints the SID of one `NTAccount` name (or
+/// fails when the account cannot be resolved). The name goes
+/// into a single-quoted literal, so a `'` in it is doubled,
+/// the same escaping as the Windows trust commands use for
+/// paths.
+#[cfg(any(windows, test))]
+fn ntaccount_sid_command(principal: &str) -> String {
+    let escaped = principal.replace('\'', "''");
+    format!(
+        "$ErrorActionPreference = 'Stop'; (New-Object System.Security.Principal.NTAccount('{escaped}')).Translate([System.Security.Principal.SecurityIdentifier]).Value"
+    )
+}
+
+/// Pure owner decision for one principal, given the owner's SID
+/// (when it could be resolved) and the principal's SID (when it
+/// could be resolved). When the owner's SID is known, only a
+/// SID match proves ownership: a principal whose SID cannot be
+/// resolved is NOT the owner (fail-closed), even when its name
+/// matches, because two domains can share a bare account name.
+/// When the owner's SID is unknown, the full `DOMAIN\user`
+/// name is the only evidence, compared case-insensitively.
+#[cfg(any(windows, test))]
+fn principal_is_owner_with_sid(
+    principal: &str,
+    user: &str,
+    owner_sid: Option<&str>,
+    principal_sid: Option<&str>,
+) -> bool {
+    match owner_sid {
+        Some(owner) => principal_sid.is_some_and(|sid| sid.eq_ignore_ascii_case(owner)),
+        None => principal_is_owner(principal, user),
     }
-    bare(principal).eq_ignore_ascii_case(bare(user)) || principal.eq_ignore_ascii_case(user)
+}
+
+/// Explicit ACE holders other than the owner, with one resolved
+/// SID per principal (`principal_sids[i]` is the SID of
+/// `principals[i]`, `None` when it could not be resolved). A
+/// `Mandatory Label` entry is not an account grant (it is the
+/// integrity label), so it is not treated as another account.
+#[cfg(any(windows, test))]
+fn other_principals_with_sids<'a>(
+    principals: &'a [String],
+    principal_sids: &[Option<String>],
+    user: &str,
+    owner_sid: Option<&str>,
+) -> Vec<&'a str> {
+    principals
+        .iter()
+        .enumerate()
+        .filter(|(index, principal)| {
+            let sid = principal_sids.get(*index).and_then(Option::as_deref);
+            !principal_is_owner_with_sid(principal, user, owner_sid, sid)
+                && !principal.to_ascii_lowercase().starts_with("mandatory label\\")
+        })
+        .map(|(_, principal)| principal.as_str())
+        .collect()
 }
 
 /// Explicit ACE holders other than the owner. A `Mandatory Label`
@@ -225,6 +406,16 @@ fn other_principals<'a>(principals: &'a [String], user: &str) -> Vec<&'a str> {
 /// inheritance off, every other explicit principal removed, the
 /// owner granted, then the ACL is read back and the call fails
 /// if any other account is still listed.
+///
+/// R3N-2: ownership is decided by SID when one can be resolved.
+/// The owner's SID is resolved once (`whoami /user`) and every
+/// listed principal is resolved through its NTAccount; only a
+/// SID match proves the same account, so an explicit grant to
+/// `OTHER\arya` no longer passes as the owner `CORP\arya`. A
+/// principal whose SID cannot be resolved counts as another
+/// account (fail-closed). Only when the owner's SID itself
+/// cannot be resolved does the check fall back to comparing
+/// the full `DOMAIN\user` name.
 #[cfg(windows)]
 fn restrict_key_windows(path: &Path) -> io::Result<()> {
     let user = match std::env::var("USERNAME") {
@@ -242,15 +433,26 @@ fn restrict_key_windows(path: &Path) -> io::Result<()> {
             }
         }
     };
+    let owner_sid = owner_sid();
     run_icacls(&icacls_inheritance_args(path), path)?;
     let listed = run_icacls(&icacls_list_args(path), path)?;
-    for principal in other_principals(&icacls_principals(&listed, path), &user) {
+    let listed_principals = icacls_principals(&listed, path);
+    let listed_sids = resolve_principal_sids(&listed_principals, owner_sid.as_deref());
+    for principal in
+        other_principals_with_sids(&listed_principals, &listed_sids, &user, owner_sid.as_deref())
+    {
         run_icacls(&icacls_remove_args(path, principal), path)?;
     }
     run_icacls(&icacls_restrict_args(path, &user), path)?;
     let verified = run_icacls(&icacls_list_args(path), path)?;
     let verified_principals = icacls_principals(&verified, path);
-    let others = other_principals(&verified_principals, &user);
+    let verified_sids = resolve_principal_sids(&verified_principals, owner_sid.as_deref());
+    let others = other_principals_with_sids(
+        &verified_principals,
+        &verified_sids,
+        &user,
+        owner_sid.as_deref(),
+    );
     if !others.is_empty() {
         return Err(io::Error::other(format!(
             "icacls could not restrict {} to the owner only; other accounts remain: {}",
@@ -259,6 +461,44 @@ fn restrict_key_windows(path: &Path) -> io::Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Resolve the current user's SID once via `whoami /user`.
+/// `None` when whoami fails or its output has no SID: the
+/// caller falls back to full-name comparison.
+#[cfg(windows)]
+fn owner_sid() -> Option<String> {
+    let output = Command::new("whoami").arg("/user").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_sid_token(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Resolve one icacls principal to its SID via PowerShell.
+/// `None` on any failure: the principal is treated as NOT the
+/// owner (fail-closed) by `principal_is_owner_with_sid`.
+#[cfg(windows)]
+fn resolve_one_principal_sid(principal: &str) -> Option<String> {
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &ntaccount_sid_command(principal)])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_sid_token(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// One resolved SID per principal. When the owner's SID is
+/// unknown the SIDs are never consulted (the name fallback
+/// applies), so no PowerShell is spawned at all.
+#[cfg(windows)]
+fn resolve_principal_sids(principals: &[String], owner_sid: Option<&str>) -> Vec<Option<String>> {
+    if owner_sid.is_none() {
+        return vec![None; principals.len()];
+    }
+    principals.iter().map(|principal| resolve_one_principal_sid(principal)).collect()
 }
 
 /// Run one icacls invocation, returning stdout on success or an
@@ -300,30 +540,32 @@ pub fn ensure_ca(certs: &Path, openssl: &Path) -> Result<(), String> {
         fs::OpenOptions::new()
             .write(true)
             .create(true)
+            .truncate(true)
             .open(&key)
             .map_err(|e| format!("cannot create {}: {e}", key.display()))?;
         restrict_key_file(&key).map_err(|e| format!("cannot restrict {}: {e}", key.display()))?;
     }
+    let days = CA_DAYS.to_string();
     run(
         openssl,
         &[
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-keyout",
-            key.to_str().unwrap(),
-            "-out",
-            crt.to_str().unwrap(),
-            "-days",
-            &CA_DAYS.to_string(),
-            "-nodes",
-            "-subj",
-            CA_SUBJECT,
-            "-addext",
-            "basicConstraints=critical,CA:TRUE",
-            "-addext",
-            "keyUsage=critical,keyCertSign,cRLSign",
+            OsStr::new("req"),
+            OsStr::new("-x509"),
+            OsStr::new("-newkey"),
+            OsStr::new("rsa:2048"),
+            OsStr::new("-keyout"),
+            key.as_os_str(),
+            OsStr::new("-out"),
+            crt.as_os_str(),
+            OsStr::new("-days"),
+            OsStr::new(&days),
+            OsStr::new("-nodes"),
+            OsStr::new("-subj"),
+            OsStr::new(CA_SUBJECT),
+            OsStr::new("-addext"),
+            OsStr::new("basicConstraints=critical,CA:TRUE"),
+            OsStr::new("-addext"),
+            OsStr::new("keyUsage=critical,keyCertSign,cRLSign"),
         ],
     )?;
     // Re-applied after openssl runs, in case it recreated the file
@@ -343,8 +585,13 @@ pub fn create_leaf(certs: &Path, domain: &str, openssl: &Path) -> Result<u64, St
     ensure_ca(certs, openssl)?;
     let key = leaf_key_path(certs, domain);
     let crt = leaf_crt_path(certs, domain);
-    let csr = certs.join(format!("{domain}.csr"));
-    let ext = certs.join(format!("{domain}.ext"));
+    // Temp, CSR, and extension files share the hashed stem, so a
+    // 253-character domain never produces an over-long file name
+    // (M-7); only the SAN/extension content carries the full
+    // domain.
+    let stem = leaf_file_stem(domain);
+    let csr = certs.join(format!("{stem}.csr"));
+    let ext = certs.join(format!("{stem}.ext"));
     let serial = certs.join("ca.srl");
     // The SAN cannot be passed with `-addext` to `x509 -req`
     // (`-addext` is an option of `req`, not `x509`), so it goes
@@ -352,46 +599,69 @@ pub fn create_leaf(certs: &Path, domain: &str, openssl: &Path) -> Result<u64, St
     fs::write(&ext, format!("[v3_req]\nsubjectAltName=DNS:{domain}\n"))
         .map_err(|e| format!("cannot write {}: {e}", ext.display()))?;
     let suffix = unique_suffix();
-    let key_tmp = certs.join(format!("{domain}.key.tmp-{suffix}"));
-    let crt_tmp = certs.join(format!("{domain}.crt.tmp-{suffix}"));
-    let key_bak = certs.join(format!("{domain}.key.bak-{suffix}"));
-    let crt_bak = certs.join(format!("{domain}.crt.bak-{suffix}"));
+    let key_tmp = certs.join(format!("{stem}.key.tmp-{suffix}"));
+    let crt_tmp = certs.join(format!("{stem}.crt.tmp-{suffix}"));
+    let key_bak = certs.join(format!("{stem}.key.bak-{suffix}"));
+    let crt_bak = certs.join(format!("{stem}.crt.bak-{suffix}"));
+    let days = LEAF_DAYS.to_string();
+    let subject = format!("/CN={}", leaf_cn(domain));
+    let ca_crt = ca_crt_path(certs);
+    let ca_key = ca_key_path(certs);
+    #[cfg(windows)]
+    {
+        // C-7: same pre-create + restrict as ensure_ca: openssl
+        // writes the key with the parent directory's inherited ACL
+        // unless the file already exists with a restricted ACL, so
+        // creating it here closes the window where a fresh key is
+        // readable by other local users. openssl truncates in
+        // place, so the restricted ACL survives the write; the
+        // restrict after the signing run below still re-applies it
+        // in case openssl recreated the file.
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&key_tmp)
+            .map_err(|e| format!("cannot create {}: {e}", key_tmp.display()))?;
+        restrict_key_file(&key_tmp)
+            .map_err(|e| format!("cannot restrict {}: {e}", key_tmp.display()))?;
+    }
     let result = (|| {
         run(
             openssl,
             &[
-                "req",
-                "-newkey",
-                "rsa:2048",
-                "-keyout",
-                key_tmp.to_str().unwrap(),
-                "-out",
-                csr.to_str().unwrap(),
-                "-nodes",
-                "-subj",
-                &format!("/CN={}", leaf_cn(domain)),
+                OsStr::new("req"),
+                OsStr::new("-newkey"),
+                OsStr::new("rsa:2048"),
+                OsStr::new("-keyout"),
+                key_tmp.as_os_str(),
+                OsStr::new("-out"),
+                csr.as_os_str(),
+                OsStr::new("-nodes"),
+                OsStr::new("-subj"),
+                OsStr::new(&subject),
             ],
         )?;
         run(
             openssl,
             &[
-                "x509",
-                "-req",
-                "-in",
-                csr.to_str().unwrap(),
-                "-CA",
-                ca_crt_path(certs).to_str().unwrap(),
-                "-CAkey",
-                ca_key_path(certs).to_str().unwrap(),
-                "-CAcreateserial",
-                "-out",
-                crt_tmp.to_str().unwrap(),
-                "-days",
-                &LEAF_DAYS.to_string(),
-                "-extfile",
-                ext.to_str().unwrap(),
-                "-extensions",
-                "v3_req",
+                OsStr::new("x509"),
+                OsStr::new("-req"),
+                OsStr::new("-in"),
+                csr.as_os_str(),
+                OsStr::new("-CA"),
+                ca_crt.as_os_str(),
+                OsStr::new("-CAkey"),
+                ca_key.as_os_str(),
+                OsStr::new("-CAcreateserial"),
+                OsStr::new("-out"),
+                crt_tmp.as_os_str(),
+                OsStr::new("-days"),
+                OsStr::new(&days),
+                OsStr::new("-extfile"),
+                ext.as_os_str(),
+                OsStr::new("-extensions"),
+                OsStr::new("v3_req"),
             ],
         )?;
         restrict_key_file(&key_tmp)
@@ -548,9 +818,10 @@ impl StashedLeaf {
 pub fn stash_leaf(certs: &Path, domain: &str) -> io::Result<StashedLeaf> {
     let suffix = unique_suffix();
     let mut stash = StashedLeaf { key_stash: None, crt_stash: None };
+    let stem = leaf_file_stem(domain);
     let key = leaf_key_path(certs, domain);
     if key.is_file() {
-        let staged = certs.join(format!("{domain}.key.keep-{suffix}"));
+        let staged = certs.join(format!("{stem}.key.keep-{suffix}"));
         if let Err(error) = stage_file(&key, &staged, true) {
             // R2A-19: a failed staging must not leave a partial
             // staged copy behind; the stash only exists when the
@@ -562,7 +833,7 @@ pub fn stash_leaf(certs: &Path, domain: &str) -> io::Result<StashedLeaf> {
     }
     let crt = leaf_crt_path(certs, domain);
     if crt.is_file() {
-        let staged = certs.join(format!("{domain}.crt.keep-{suffix}"));
+        let staged = certs.join(format!("{stem}.crt.keep-{suffix}"));
         if let Err(error) = stage_file(&crt, &staged, false) {
             stash.discard();
             return Err(error);
@@ -695,14 +966,15 @@ mod tests {
         assert!(expires > before_now + LEAF_DAYS * 86400 - 60);
         assert!(leaf_exists(&dir, "myapp.test"));
         // The leaf carries the domain as a SAN and is signed by our CA.
+        let leaf_crt = leaf_crt_path(&dir, "myapp.test");
         let text = run(
             &openssl,
             &[
-                "x509",
-                "-in",
-                leaf_crt_path(&dir, "myapp.test").to_str().unwrap(),
-                "-noout",
-                "-text",
+                OsStr::new("x509"),
+                OsStr::new("-in"),
+                leaf_crt.as_os_str(),
+                OsStr::new("-noout"),
+                OsStr::new("-text"),
             ],
         )
         .unwrap();
@@ -713,22 +985,23 @@ mod tests {
         let issuer = run(
             &openssl,
             &[
-                "x509",
-                "-in",
-                leaf_crt_path(&dir, "myapp.test").to_str().unwrap(),
-                "-noout",
-                "-issuer",
+                OsStr::new("x509"),
+                OsStr::new("-in"),
+                leaf_crt.as_os_str(),
+                OsStr::new("-noout"),
+                OsStr::new("-issuer"),
             ],
         )
         .unwrap();
         assert_eq!(cn_of_dn(&issuer).as_deref(), Some(CA_ISSUER), "{issuer}");
+        let ca_crt = ca_crt_path(&dir);
         let verify = run(
             &openssl,
             &[
-                "verify",
-                "-CAfile",
-                ca_crt_path(&dir).to_str().unwrap(),
-                leaf_crt_path(&dir, "myapp.test").to_str().unwrap(),
+                OsStr::new("verify"),
+                OsStr::new("-CAfile"),
+                ca_crt.as_os_str(),
+                leaf_crt.as_os_str(),
             ],
         )
         .unwrap();
@@ -776,7 +1049,17 @@ mod tests {
     /// The modulus of a key and its certificate must match; comparing
     /// them is how a mismatched pair (the old re-secure bug) is caught.
     fn modulus(openssl: &Path, kind: &str, path: &Path) -> String {
-        run(openssl, &[kind, "-in", path.to_str().unwrap(), "-noout", "-modulus"]).unwrap()
+        run(
+            openssl,
+            &[
+                OsStr::new(kind),
+                OsStr::new("-in"),
+                path.as_os_str(),
+                OsStr::new("-noout"),
+                OsStr::new("-modulus"),
+            ],
+        )
+        .unwrap()
     }
 
     fn no_temp_files_left(dir: &Path) {
@@ -811,10 +1094,10 @@ mod tests {
         let verify = run(
             &openssl,
             &[
-                "verify",
-                "-CAfile",
-                ca_crt_path(&dir).to_str().unwrap(),
-                leaf_crt_path(&dir, "myapp.test").to_str().unwrap(),
+                OsStr::new("verify"),
+                OsStr::new("-CAfile"),
+                ca_crt_path(&dir).as_os_str(),
+                leaf_crt_path(&dir, "myapp.test").as_os_str(),
             ],
         )
         .unwrap();
@@ -830,16 +1113,29 @@ mod tests {
         let domain = format!("{}.test", "a".repeat(60));
         create_leaf(&dir, &domain, &openssl).unwrap();
         assert!(leaf_exists(&dir, &domain));
+        let leaf_crt = leaf_crt_path(&dir, &domain);
         let text = run(
             &openssl,
-            &["x509", "-in", leaf_crt_path(&dir, &domain).to_str().unwrap(), "-noout", "-text"],
+            &[
+                OsStr::new("x509"),
+                OsStr::new("-in"),
+                leaf_crt.as_os_str(),
+                OsStr::new("-noout"),
+                OsStr::new("-text"),
+            ],
         )
         .unwrap();
         assert!(text.contains(&format!("DNS:{domain}")), "{text}");
         // The full domain is in the SAN; the CN is truncated to 64.
         let subject = run(
             &openssl,
-            &["x509", "-in", leaf_crt_path(&dir, &domain).to_str().unwrap(), "-noout", "-subject"],
+            &[
+                OsStr::new("x509"),
+                OsStr::new("-in"),
+                leaf_crt.as_os_str(),
+                OsStr::new("-noout"),
+                OsStr::new("-subject"),
+            ],
         )
         .unwrap();
         let expected_cn = format!("{}...", "a".repeat(60));
@@ -981,23 +1277,104 @@ mod tests {
     }
 
     #[test]
-    fn principal_matching_tolerates_domain_spelling() {
-        assert!(principal_is_owner("CORP\\arya", "arya"));
-        assert!(principal_is_owner("arya", "CORP\\arya"));
+    fn principal_matching_compares_the_full_domain_name() {
+        // R3N-2: only the full DOMAIN\user name matches,
+        // case-insensitively. A bare name is a different spelling,
+        // not the same account, and two domains sharing a bare name
+        // are different accounts.
+        assert!(principal_is_owner("CORP\\arya", "CORP\\arya"));
         assert!(principal_is_owner("CORP\\Arya", "corp\\arya"));
-        assert!(!principal_is_owner("CORP\\budi", "arya"));
-        assert!(!principal_is_owner("BUILTIN\\Users", "arya"));
+        assert!(principal_is_owner("arya", "arya"));
+        assert!(!principal_is_owner("CORP\\arya", "arya"));
+        assert!(!principal_is_owner("arya", "CORP\\arya"));
+        assert!(!principal_is_owner("OTHER\\arya", "CORP\\arya"));
+        assert!(!principal_is_owner("CORP\\budi", "CORP\\arya"));
+        assert!(!principal_is_owner("BUILTIN\\Users", "CORP\\arya"));
+    }
+
+    #[test]
+    fn parse_sid_token_finds_the_sid_column() {
+        assert_eq!(
+            parse_sid_token("CORP\\arya S-1-5-21-111-222-333-1001"),
+            Some("S-1-5-21-111-222-333-1001".to_string())
+        );
+        // `whoami /user` prints a header plus the user line.
+        let whoami = "USER INFORMATION\n----------------\nUser Name SID\n========= ===\ncorp\\arya S-1-5-21-1-2-3-1001\n";
+        assert_eq!(parse_sid_token(whoami), Some("S-1-5-21-1-2-3-1001".to_string()));
+        assert_eq!(parse_sid_token("no sid here"), None);
+        assert_eq!(parse_sid_token("S-1-"), None);
+        assert_eq!(parse_sid_token("S-1-5-21-abc"), None);
+    }
+
+    #[test]
+    fn principal_is_owner_with_sid_is_fail_closed() {
+        let owner_sid = "S-1-5-21-1-2-3-1001";
+        // The same SID proves ownership even when the spelling differs.
+        assert!(principal_is_owner_with_sid(
+            "CORP\\arya",
+            "CORP\\arya",
+            Some(owner_sid),
+            Some(owner_sid)
+        ));
+        // Same name, unresolvable principal SID: NOT the owner.
+        assert!(!principal_is_owner_with_sid("CORP\\arya", "CORP\\arya", Some(owner_sid), None));
+        // Same bare name in another domain, unresolvable: NOT the owner.
+        assert!(!principal_is_owner_with_sid("OTHER\\arya", "CORP\\arya", Some(owner_sid), None));
+        // A different SID is a different account even with a matching name.
+        assert!(!principal_is_owner_with_sid(
+            "CORP\\arya",
+            "CORP\\arya",
+            Some(owner_sid),
+            Some("S-1-5-21-9-9-9-1002")
+        ));
+        // Owner SID unknown: fall back to the full name, case-insensitively.
+        assert!(principal_is_owner_with_sid("CORP\\Arya", "corp\\arya", None, None));
+        assert!(!principal_is_owner_with_sid("OTHER\\arya", "CORP\\arya", None, None));
+    }
+
+    #[test]
+    fn other_principals_with_sids_keeps_unresolved_principals() {
+        let principals = vec![
+            "CORP\\arya".to_string(),
+            "OTHER\\arya".to_string(),
+            "NT AUTHORITY\\SYSTEM".to_string(),
+            "Mandatory Label\\High Mandatory Level".to_string(),
+        ];
+        let owner_sid = "S-1-5-21-1-2-3-1001";
+        let sids = vec![
+            Some(owner_sid.to_string()),
+            None, // OTHER\arya could not be resolved: fail-closed, kept.
+            Some("S-1-5-18".to_string()),
+            None,
+        ];
+        assert_eq!(
+            other_principals_with_sids(&principals, &sids, "CORP\\arya", Some(owner_sid)),
+            vec!["OTHER\\arya", "NT AUTHORITY\\SYSTEM"]
+        );
+    }
+
+    #[test]
+    fn ntaccount_sid_command_doubles_single_quotes() {
+        let command = ntaccount_sid_command("CORP\\o'brien");
+        assert!(command.contains("NTAccount('CORP\\o''brien')"), "{command}");
+        assert!(command.contains("SecurityIdentifier"), "{command}");
     }
 
     #[test]
     fn other_principals_keeps_only_non_owner_accounts() {
         let principals = vec![
             "CORP\\arya".to_string(),
+            "OTHER\\arya".to_string(),
             "NT AUTHORITY\\SYSTEM".to_string(),
             "Everyone".to_string(),
             "Mandatory Label\\High Mandatory Level".to_string(),
         ];
-        assert_eq!(other_principals(&principals, "arya"), vec!["NT AUTHORITY\\SYSTEM", "Everyone"]);
+        // R3N-2: OTHER\arya shares only a bare name with the owner
+        // CORP\arya, so it is another account and must be kept.
+        assert_eq!(
+            other_principals(&principals, "CORP\\arya"),
+            vec!["OTHER\\arya", "NT AUTHORITY\\SYSTEM", "Everyone"]
+        );
     }
 
     #[test]
@@ -1055,8 +1432,60 @@ mod tests {
     #[test]
     fn leaf_paths_are_deterministic() {
         let dir = PathBuf::from("/cfg/certs");
-        assert_eq!(leaf_crt_path(&dir, "api.test"), PathBuf::from("/cfg/certs/api.test.crt"));
-        assert_eq!(leaf_key_path(&dir, "api.test"), PathBuf::from("/cfg/certs/api.test.key"));
+        // M-7: the file name is the SHA-256 hex of the domain, not
+        // the domain itself, so it stays short for any domain length.
+        let stem = leaf_file_stem("api.test");
+        assert_eq!(stem.len(), 64);
+        assert_eq!(leaf_crt_path(&dir, "api.test"), dir.join(format!("{stem}.crt")));
+        assert_eq!(leaf_key_path(&dir, "api.test"), dir.join(format!("{stem}.key")));
+        assert_ne!(leaf_file_stem("api.test"), leaf_file_stem("other.test"));
         assert!(!leaf_exists(&dir, "api.test"));
+    }
+
+    #[test]
+    fn sha256_hex_matches_known_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(sha256_hex(b"api.test").len(), 64);
+    }
+
+    #[test]
+    fn longest_domain_uses_short_hashed_file_names() {
+        // M-7: a 253-character domain must still create, look up,
+        // and remove its pair: every leaf file name is the 64-hex
+        // stem plus a short suffix, never the domain itself.
+        let Some(openssl) = openssl_or_skip() else { return };
+        let dir = tmp_certs("long-domain");
+        let domain =
+            format!("{}.{}.{}.{}", "a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(61));
+        assert_eq!(domain.len(), 253);
+        create_leaf(&dir, &domain, &openssl).unwrap();
+        assert!(leaf_exists(&dir, &domain));
+        for path in [leaf_key_path(&dir, &domain), leaf_crt_path(&dir, &domain)] {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert_eq!(name.len(), 68, "{name}");
+        }
+        // The full domain is still carried in the SAN.
+        let text = run(
+            &openssl,
+            &[
+                OsStr::new("x509"),
+                OsStr::new("-in"),
+                leaf_crt_path(&dir, &domain).as_os_str(),
+                OsStr::new("-noout"),
+                OsStr::new("-text"),
+            ],
+        )
+        .unwrap();
+        assert!(text.contains(&format!("DNS:{domain}")), "{text}");
+        remove_leaf(&dir, &domain).unwrap();
+        assert!(!leaf_exists(&dir, &domain));
+        no_temp_files_left(&dir);
     }
 }

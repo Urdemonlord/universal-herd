@@ -1,6 +1,6 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { LOGOS } from './logos';
 
   interface Project {
@@ -16,6 +16,9 @@
     name: string;
     display: string;
     binary: string;
+    // Absolute path of the resolved binary, from the daemon
+    // (M-46). Optional: an older daemon sends only `binary`.
+    path?: string | null;
     version: string;
   }
   interface Service {
@@ -30,7 +33,14 @@
     domain: string;
     project: string;
     secured: boolean;
-    expires_at: string | null;
+    // Unix seconds from the daemon, not a date string (M-52).
+    expires_at: number | null;
+  }
+
+  // Unix seconds to a short date; '-' when there is no expiry.
+  function formatExpiry(expires_at: number | null): string {
+    if (expires_at == null) return '-';
+    return new Date(expires_at * 1000).toLocaleDateString();
   }
 
   let active = $state('Overview');
@@ -56,6 +66,15 @@
   let parkPath = $state('');
   let linkPath = $state('');
   let linkDomain = $state('');
+  // Results of the last scan, kept in local state only: the daemon
+  // does not store scan results (M-48).
+  let scanResults = $state<Project[]>([]);
+  // Configured parked roots, straight from `projects.list` when
+  // the daemon sends them (M-49). `hasParkedPaths` distinguishes
+  // "the daemon sent an empty list" from "an older daemon sent
+  // no field at all", which keeps the legacy derivation below.
+  let parkedRoots = $state<string[]>([]);
+  let hasParkedPaths = $state(false);
   let showProjectForms = $state(false);
   let projectFilter = $state('All');
   let projectSearch = $state('');
@@ -163,7 +182,11 @@
     let cargo = 0;
     let path = 0;
     for (const r of runtimes) {
-      if (r.binary.includes('.cargo/bin')) cargo += 1;
+      // The source is in the resolved path, never in the binary
+      // name: `r.binary` is just "rustc", while `r.path` is the
+      // absolute path the daemon resolved (M-46).
+      const location = r.path ?? r.binary;
+      if (location.includes('.cargo/bin') || location.includes('.cargo\\bin')) cargo += 1;
       else path += 1;
     }
     return { path, cargo };
@@ -183,6 +206,23 @@
   }
 
   function parkedPaths(): { dir: string; count: number }[] {
+    if (hasParkedPaths) {
+      // Render the configured roots as the daemon reports them:
+      // the old derivation (strip the last segment of each parked
+      // project) misread a parked project as its parent and hid
+      // empty roots entirely (M-49).
+      return parkedRoots
+        .map((dir) => ({
+          dir,
+          count: projects.filter(
+            (p) =>
+              p.source === 'Parked' &&
+              (p.path === dir || p.path.startsWith(`${dir}/`) || p.path.startsWith(`${dir}\\`)),
+          ).length,
+        }))
+        .sort((a, b) => a.dir.localeCompare(b.dir));
+    }
+    // Fallback for a daemon that does not send `parked_paths` yet.
     const counts = new Map<string, number>();
     for (const p of projects) {
       if (p.source !== 'Parked') continue;
@@ -256,15 +296,20 @@
   // data and records its error for the retry banner.
   async function loadLists(gen: number) {
     const [p, r, s, d] = await Promise.all([
-      loadList<{ projects: Project[] }>('list_projects'),
+      loadList<{ projects: Project[]; parked_paths?: string[] }>('list_projects'),
       loadList<{ runtimes: Runtime[] }>('list_runtimes'),
       loadList<{ services: Service[] }>('list_services'),
       loadList<{ domains: Domain[] }>('list_domains'),
     ]);
     if (gen !== refreshGen) return;
     const next: Record<string, string> = {};
-    if (p.ok) projects = p.value.projects;
-    else next.projects = p.error;
+    if (p.ok) {
+      projects = p.value.projects;
+      if (Array.isArray(p.value.parked_paths)) {
+        parkedRoots = p.value.parked_paths;
+        hasParkedPaths = true;
+      }
+    } else next.projects = p.error;
     if (r.ok) runtimes = r.value.runtimes;
     else next.runtimes = r.error;
     if (s.ok) services = s.value.services;
@@ -316,6 +361,10 @@
     notice = '';
     try {
       const res = await invoke<{ projects: Project[] }>('scan_projects', { path: scanPath });
+      // Keep the results in local state and show them below: a
+      // bare notice count leaves unscanned projects nowhere to be
+      // seen until they are parked (M-48).
+      scanResults = res.projects;
       notice = `Scan found ${res.projects.length} project${res.projects.length === 1 ? '' : 's'}.`;
       await refreshLists();
     } catch (e) {
@@ -350,10 +399,33 @@
     busy = 'park';
     error = '';
     notice = '';
+    // Snapshot what this request submits: the draft is shared
+    // state, and clearing it blindly on success would also clear
+    // a newer draft typed or prefilled while this request was in
+    // flight (M-54).
+    const submittedPath = parkPath;
     try {
-      await invoke('park_project', { path: parkPath });
+      await invoke('park_project', { path: submittedPath });
       notice = 'Project parked.';
-      parkPath = '';
+      if (parkPath === submittedPath) parkPath = '';
+      await refreshLists();
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  // Park one row of the scan results without touching the shared
+  // park draft (M-48).
+  async function doParkPath(path: string) {
+    if (busy) return;
+    busy = 'park-scan';
+    error = '';
+    notice = '';
+    try {
+      await invoke('park_project', { path });
+      notice = 'Project parked.';
       await refreshLists();
     } catch (e) {
       error = fail(e);
@@ -368,16 +440,38 @@
     busy = 'link';
     error = '';
     notice = '';
+    // Snapshot what this request submits (M-54, see doPark).
+    const submittedPath = linkPath;
+    const submittedDomain = linkDomain;
     try {
-      await invoke('link_project', { path: linkPath, domain: linkDomain });
+      await invoke('link_project', { path: submittedPath, domain: submittedDomain });
       notice = 'Project linked.';
-      linkPath = '';
-      linkDomain = '';
+      if (linkPath === submittedPath) linkPath = '';
+      if (linkDomain === submittedDomain) linkDomain = '';
       await refreshLists();
     } catch (e) {
       error = fail(e);
     } finally {
       busy = '';
+    }
+  }
+
+  // Reload just the services list after a Start/Stop, so the new
+  // status shows without waiting on the runtime probe that the
+  // full refresh waits for (M-43).
+  async function refreshServicesOnly() {
+    const gen = ++refreshGen;
+    const s = await loadList<{ services: Service[] }>('list_services');
+    if (gen !== refreshGen) return;
+    if (s.ok) {
+      services = s.value.services;
+      if ('services' in listErrors) {
+        const next = { ...listErrors };
+        delete next.services;
+        listErrors = next;
+      }
+    } else {
+      listErrors = { ...listErrors, services: s.error };
     }
   }
 
@@ -393,7 +487,7 @@
     try {
       await invoke(action, { name: s.name });
       notice = `Service ${s.name} ${action === 'start_service' ? 'started' : 'stopped'}.`;
-      await refreshLists();
+      await refreshServicesOnly();
     } catch (e) {
       error = fail(e);
     } finally {
@@ -412,6 +506,14 @@
       await invoke('secure_domain', { domain: d.domain });
       notice = `Domain ${d.domain} secured.`;
       await refreshLists();
+      await tick();
+      // The Secure button is gone once the row shows Secured, so
+      // move focus to the domain cell in the same row instead of
+      // dropping it to <body> (M-45). On failure the button stays,
+      // so focus is left on it for a retry.
+      document
+        .querySelector<HTMLElement>(`[data-domain-cell="${CSS.escape(d.domain)}"]`)
+        ?.focus();
     } catch (e) {
       error = fail(e);
     } finally {
@@ -537,7 +639,7 @@
               <span class="banner-icon">✓</span>
               <div>
                 <strong>Connected · Local machine</strong>
-                <span>Daemon running on 127.0.0.1:47831 · protocol {daemonProtocol} · token mode 0600</span>
+                <span>Daemon running on 127.0.0.1:47831 · protocol {daemonProtocol}</span>
               </div>
             </div>
             <div class="banner-actions">
@@ -623,8 +725,8 @@
               <div class="panel-head"><h3>Environment</h3></div>
               <div class="env-row"><span class="env-num">1</span><strong>Machine</strong><small>Local machine</small></div>
               <div class="env-row"><span class="env-num">2</span><strong>Daemon</strong><small>Not running</small></div>
-              <div class="env-row"><span class="env-num">3</span><strong>Protocol</strong><small>JSON-RPC 2.0 · version 1.2</small></div>
-              <div class="env-row"><span class="env-num">4</span><strong>Token</strong><small>daemon.token · mode 0600</small></div>
+              <div class="env-row"><span class="env-num">3</span><strong>Protocol</strong><small>Not connected</small></div>
+              <div class="env-row"><span class="env-num">4</span><strong>Token</strong><small>daemon.token</small></div>
             </div>
           {/if}
         </div>
@@ -659,14 +761,41 @@
             </div>
           </div>
         {/if}
+        {#if scanResults.length > 0}
+          <div class="panel">
+            <div class="panel-head"><h3>Scan results</h3><span class="panel-side">{scanResults.length} FOUND · NOT STORED</span></div>
+            <p class="panel-sub">Found by the last scan. Park a project to keep it in the table below.</p>
+            {#each scanResults as found (found.path)}
+              <div class="kv-row">
+                <span class="kv-key">{found.name}</span>
+                <span class="kv-val mono">{found.path}</span>
+                <button class="text-action" onclick={() => doParkPath(found.path)}>Park</button>
+                <button class="text-action" onclick={() => prefillLink(found.path)}>Link</button>
+              </div>
+            {/each}
+            <div style="margin-top: 12px;"><button class="btn-small" onclick={() => { scanResults = []; }}>Dismiss</button></div>
+          </div>
+        {/if}
         {#if loading}
           <div class="skeleton"><i style="width: 40%;"></i><i style="width: 85%;"></i><i style="width: 70%;"></i><i style="width: 90%;"></i></div>
         {:else if connected && filteredProjects().length === 0}
           <div class="empty-state">
             <div class="empty-icon">▦</div>
-            <h2>No projects yet.</h2>
-            <p>Scan a directory above, or park a project to see it here.</p>
-            <button class="btn-secondary" onclick={() => { showProjectForms = true; }}>Add a project</button>
+            {#if projects.length > 0}
+              <h2>No matching projects.</h2>
+              <p>The search or filter hides every project. Clear it to see the full list.</p>
+              <button
+                class="btn-secondary"
+                onclick={() => {
+                  projectSearch = '';
+                  projectFilter = 'All';
+                }}>Clear search and filter</button
+              >
+            {:else}
+              <h2>No projects yet.</h2>
+              <p>Scan a directory above, or park a project to see it here.</p>
+              <button class="btn-secondary" onclick={() => { showProjectForms = true; }}>Add a project</button>
+            {/if}
           </div>
         {:else if connected}
           <div class="table-wrap">
@@ -740,29 +869,15 @@
                   <tr>
                     <td><strong>{r.display}</strong></td>
                     <td>{r.version}</td>
-                    <td class="mono-cell">{r.binary}</td>
+                    <td class="mono-cell">{r.path ?? r.binary}</td>
                     <td><span class="status-cell"><span class="dot green"></span>Installed</span></td>
                     <td>-</td>
                   </tr>
                 {/each}
-                <tr>
-                  <td><strong>PHP</strong></td>
-                  <td>8.3</td>
-                  <td class="mono-cell">-</td>
-                  <td><span class="status-cell"><span class="dot gray"></span>Not installed</span></td>
-                  <td><button class="text-action" disabled title="Install from the CLI.">Install</button></td>
-                </tr>
-                <tr>
-                  <td><strong>Go</strong></td>
-                  <td>1.23</td>
-                  <td class="mono-cell">-</td>
-                  <td><span class="status-cell"><span class="dot gray"></span>Not installed</span></td>
-                  <td><button class="text-action" disabled title="Install from the CLI.">Install</button></td>
-                </tr>
               </tbody>
             </table>
           </div>
-          <div class="note-panel info">Runtimes are detected by scanning PATH and ~/.cargo/bin. PHP 8.3 and Go 1.23 are examples of versions you can install; they are not installed yet.</div>
+          <div class="note-panel info">Runtimes are detected by scanning PATH and ~/.cargo/bin.</div>
         {/if}
       {:else if active === 'Services'}
         {#if connected && services.length === 0}
@@ -816,13 +931,13 @@
               <tbody>
                 {#each domains as d (`${d.domain} ${d.project}`)}
                   <tr>
-                    <td><strong>{d.domain}</strong></td>
+                    <td data-domain-cell={d.domain} tabindex="-1"><strong>{d.domain}</strong></td>
                     <td class="mono-cell">{d.project}</td>
                     <td>
                       {#if d.secured}<span class="status-cell"><span class="dot green"></span>Secured</span>
                       {:else}<span class="status-cell"><span class="dot amber"></span>Not secured</span>{/if}
                     </td>
-                    <td>{d.expires_at ?? '-'}</td>
+                    <td>{formatExpiry(d.expires_at)}</td>
                     <td>{#if d.secured}-{:else}<button
                       class="text-action"
                       onclick={() => doSecure(d)}
@@ -838,7 +953,7 @@
           <div class="panel-head"><h3>How local HTTPS works</h3></div>
           <div class="env-row"><span class="env-num">1</span><strong>Link a project</strong><small>Map a folder to a name like app.test.</small></div>
           <div class="env-row"><span class="env-num">2</span><strong>Secure the domain</strong><small>Click Secure next to the domain, or run herd domains secure name.test in a terminal, to create a local certificate.</small></div>
-          <div class="env-row"><span class="env-num">3</span><strong>Open https://name.test</strong><small>Trust the local CA once with herd trust install, then no warning.</small></div>
+          <div class="env-row"><span class="env-num">3</span><strong>Open https://name.test</strong><small>Install the resolver and start the TLS proxy first (herd dns install, herd proxy start), then trust the local CA once with herd trust install. Browsers using the system trust store then open it without a warning; Firefox keeps its own store and may still warn.</small></div>
         </div>
         <div class="note-panel info" style="margin-top: 16px;">Certificates are created locally with the daemon's own CA (OpenSSL). No data leaves this machine.</div>
       {:else if active === 'Containers'}
@@ -888,7 +1003,7 @@
                 <div class="panel-head"><h3>Daemon</h3></div>
                 <div class="kv-row"><span class="kv-key">Status</span><span class="kv-val">{connected ? 'Connected' : 'Not connected'}</span></div>
                 <div class="kv-row"><span class="kv-key">Address</span><span class="kv-val mono">127.0.0.1:47831</span></div>
-                <div class="kv-row"><span class="kv-key">Token</span><span class="kv-val mono">daemon.token · mode 0600</span></div>
+                <div class="kv-row"><span class="kv-key">Token</span><span class="kv-val mono">daemon.token</span></div>
                 {#if !connected}
                   <div style="margin-top: 16px;"><button class="btn-primary" onclick={startDaemon} disabled={starting}>{starting ? 'Starting...' : 'Start daemon'}</button></div>
                 {/if}

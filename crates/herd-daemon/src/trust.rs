@@ -77,6 +77,68 @@ fn bundle_contains_ca(bundle: &str, ca: &str) -> bool {
     !ca.is_empty() && bundle.contains(ca)
 }
 
+/// Quote one argument for a POSIX shell command printed in a
+/// recovery message (M-30): single-quote the whole argument and
+/// escape an embedded `'` as `'\''`, so a CA path with spaces or
+/// an apostrophe does not split the printed command. The RPC path
+/// itself passes arguments separately and needs no quoting.
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+fn shell_quote(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+/// Fail-closed guard for the shared Linux anchor path (R3N-12).
+/// Returns `Ok` only when writing/removing the anchor is safe:
+/// the anchor is absent, or it holds exactly the CA being
+/// installed/uninstalled. Every other state refuses: a different
+/// certificate there, an anchor that cannot be read, a CA that
+/// cannot be read, or no local CA at all to compare against.
+/// `verb` is "overwrite" (install) or "remove" (uninstall);
+/// `manual` names what the operator should run instead.
+#[cfg(any(test, target_os = "linux"))]
+fn linux_anchor_guard(
+    dest: &Path,
+    ca: Option<&Path>,
+    verb: &str,
+    manual: &str,
+) -> Result<(), String> {
+    if !dest.is_file() {
+        return Ok(());
+    }
+    let Some(ca_path) = ca else {
+        return Err(format!(
+            "{} exists but there is no local Herd CA to compare it against; refusing to {verb} it. {manual}",
+            dest.display()
+        ));
+    };
+    let dest_bytes = match fs::read(dest) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return Err(format!(
+                "cannot read {}: {error}; refusing to {verb} it without knowing what it holds. {manual}",
+                dest.display()
+            ));
+        }
+    };
+    let ca_bytes = match fs::read(ca_path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return Err(format!(
+                "cannot read the Herd CA at {}: {error}; refusing to {verb} {} without comparing. {manual}",
+                ca_path.display(),
+                dest.display()
+            ));
+        }
+    };
+    if !same_ca_bytes(&dest_bytes, &ca_bytes) {
+        return Err(format!(
+            "{} contains a different certificate than the Herd CA; refusing to {verb} it. {manual}",
+            dest.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Install the Herd CA into the OS trust store. Returns the
 /// method used and what was done (or that it was already
 /// trusted).
@@ -103,27 +165,25 @@ pub fn install_ca_trust(config_dir: &Path) -> Result<(TrustMethod, String), Stri
             );
         }
         let dest = Path::new("/usr/local/share/ca-certificates/herd-ca.crt");
-        // R2A-10 (code part): refuse to overwrite a dest file
-        // that holds a different certificate. The shared anchor
-        // path may already belong to another Herd CA (or another
-        // CA entirely); silently replacing it would break the
-        // HTTPS that trusts it.
-        if dest.is_file()
-            && let (Ok(dest_bytes), Ok(ca_bytes)) = (fs::read(dest), fs::read(&ca))
-            && !same_ca_bytes(&dest_bytes, &ca_bytes)
-        {
-            return Err(format!(
-                "{} already contains a different certificate than the Herd CA; refusing to overwrite it. \
-                Remove it by hand if it really is a stale Herd CA, then run `herd trust install` again",
-                dest.display()
-            ));
-        }
+        // R2A-10 / R3N-12 (code part): refuse to overwrite a dest
+        // file that holds a different certificate. The shared
+        // anchor path may already belong to another Herd CA (or
+        // another CA entirely); silently replacing it would break
+        // the HTTPS that trusts it. The guard is fail-closed: an
+        // unreadable anchor or CA refuses too, instead of falling
+        // through to the copy.
+        linux_anchor_guard(
+            dest,
+            Some(&ca),
+            "overwrite",
+            "Remove it by hand if it really is a stale Herd CA, then run `herd trust install` again",
+        )?;
         fs::copy(&ca, dest).map_err(|error| {
             format!(
                 "cannot copy the Herd CA to {}: {error}. Trust install needs privilege: run as root, \
                 or run `sudo cp {} /usr/local/share/ca-certificates/herd-ca.crt && sudo update-ca-certificates` yourself",
                 dest.display(),
-                ca.display(),
+                shell_quote(&ca.to_string_lossy()),
             )
         })?;
         run_command("update-ca-certificates", &[]).map_err(|error| {
@@ -189,7 +249,8 @@ pub fn install_ca_trust(config_dir: &Path) -> Result<(TrustMethod, String), Stri
         .map_err(|error| {
             format!(
                 "{error}. Trust install needs privilege: run as root, or run \
-                `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain {ca_str}` yourself"
+                `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain {}` yourself",
+                shell_quote(&ca_str)
             )
         })?;
         Ok((
@@ -254,12 +315,15 @@ pub fn uninstall_ca_trust(config_dir: &Path) -> Result<(TrustMethod, String), St
         // The Linux store path does not depend on the daemon
         // config dir; the other platforms read the CA from it.
         // The CA file is only used to compare the anchor's
-        // contents (R2A-10): uninstall still works after the
-        // config dir was deleted, it just cannot tell a foreign
-        // anchor from a Herd one.
+        // contents (R2A-10 / R3N-12): without it, uninstall
+        // refuses to remove the anchor rather than deleting a
+        // possibly foreign certificate blind.
         let dest = Path::new("/usr/local/share/ca-certificates/herd-ca.crt");
         let ca = ca_path_or_error(config_dir).ok();
-        uninstall_ca_trust_linux(dest, ca.as_deref(), || run_command("update-ca-certificates", &[]))
+        let bundle = Path::new("/etc/ssl/certs/ca-certificates.crt");
+        uninstall_ca_trust_linux(dest, ca.as_deref(), Some(bundle), || {
+            run_command("update-ca-certificates", &[])
+        })
     }
     #[cfg(target_os = "macos")]
     {
@@ -284,24 +348,58 @@ pub fn uninstall_ca_trust(config_dir: &Path) -> Result<(TrustMethod, String), St
             ],
         )
         .map_err(|error| format!("cannot query the System keychain: {error}"))?;
-        let hashes = parse_keychain_hashes(&hashes_output);
-        if hashes.is_empty() {
+        let entries = parse_keychain_entries(&hashes_output);
+        if entries.is_empty() {
             return Ok((
                 TrustMethod::MacOsKeychain,
                 "Herd CA is not in the System keychain; nothing to uninstall".into(),
             ));
         }
-        // R2B-12: `remove-trusted-cert -d` needs a certificate
-        // file, but the CA file may be gone (config dir deleted,
-        // CA regenerated). Export each matching keychain
-        // certificate to a temp file and remove the trust
-        // settings from that, instead of skipping the step when
-        // the CA file is missing. Best effort, as before: if the
-        // settings were already removed by hand this fails, but
-        // the cert deletion below is the authoritative cleanup.
-        // The CA file is kept only as a fallback when the
-        // keychain export itself fails.
-        match run_command(
+        // R3N-10: `-c` is a substring match, so the enumeration
+        // can return certificates that merely contain "Herd Local
+        // CA" in their name. Delete only entries whose SHA-1
+        // matches the current CA; when there is no current CA,
+        // only entries whose CN is exactly the Herd CA name. When
+        // the current CA exists but cannot be parsed, nothing is
+        // deleted: identity cannot be verified, so refusing is the
+        // only safe choice. Anything skipped is reported, never
+        // deleted.
+        let current_thumbprint = match ca_path_or_error(config_dir) {
+            Ok(ca) => {
+                match fs::read_to_string(&ca).ok().and_then(|ca_pem| ca_thumbprint(&ca_pem)) {
+                    Some(thumbprint) => Some(thumbprint),
+                    None => {
+                        return Err(
+                        "cannot parse the Herd CA certificate, so keychain entries cannot be identified; refusing to delete any. Remove the Herd CA from the System keychain by hand with `sudo security delete-certificate -c 'Herd Local CA' /Library/Keychains/System.keychain`"
+                            .into(),
+                    );
+                    }
+                }
+            }
+            Err(_) => None,
+        };
+        let (to_delete, skipped) = macos_hashes_to_delete(&entries, current_thumbprint.as_deref());
+        if to_delete.is_empty() {
+            return Ok((
+                TrustMethod::MacOsKeychain,
+                format!(
+                    "found {} certificate(s) in the System keychain whose name contains \"Herd Local CA\", but none matched the current CA; nothing removed (skipped: {})",
+                    entries.len(),
+                    skipped.join(", ")
+                ),
+            ));
+        }
+        // R2B-12 / R3N-11: `remove-trusted-cert -d` needs a
+        // certificate file, but the CA file may be gone (config dir
+        // deleted, CA regenerated). Export each matching keychain
+        // certificate to a temp file and remove the trust settings
+        // from that, instead of skipping the step when the CA file
+        // is missing. A failed cleanup keeps the item: deleting it
+        // would orphan the trust settings with their only source
+        // gone, unless verification proves the settings are
+        // already absent. The CA file is kept only as a fallback
+        // when no exported block matches the hash.
+        let exported = run_command(
             "security",
             &[
                 "find-certificate",
@@ -311,42 +409,75 @@ pub fn uninstall_ca_trust(config_dir: &Path) -> Result<(TrustMethod, String), St
                 "-a",
                 "/Library/Keychains/System.keychain",
             ],
-        ) {
-            Ok(found_pem) => {
-                for pem in split_pem_blocks(&found_pem) {
+        )
+        .ok()
+        .map(|found_pem| split_pem_blocks(&found_pem))
+        .unwrap_or_default();
+        let ca_fallback = ca_path_or_error(config_dir).ok();
+        let mut retained: Vec<String> = Vec::new();
+        let mut removed: Vec<String> = Vec::new();
+        for hash in &to_delete {
+            let mut cleanup: Option<(bool, Option<bool>)> = None;
+            if let Some(pem) = macos_pem_for_hash(&exported, hash) {
+                // C-14: exclusive creation, retried with a fresh
+                // name on collision, so a planted symlink at the
+                // predictable temp path cannot redirect this write.
+                for _ in 0..10 {
                     let tmp = temp_pem_path();
-                    if fs::write(&tmp, &pem).is_ok() {
-                        let tmp_str = tmp.to_string_lossy().into_owned();
-                        let _ = run_command("security", &["remove-trusted-cert", "-d", &tmp_str]);
-                        let _ = fs::remove_file(&tmp);
+                    match write_exclusive(&tmp, pem.as_bytes()) {
+                        Ok(()) => {
+                            let tmp_str = tmp.to_string_lossy().into_owned();
+                            cleanup = Some(macos_remove_trusted_cert(&tmp_str));
+                            let _ = fs::remove_file(&tmp);
+                            break;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                            continue;
+                        }
+                        Err(_) => break,
                     }
                 }
             }
-            Err(_) => {
-                if let Ok(ca) = ca_path_or_error(config_dir) {
+            if cleanup.is_none() {
+                if let Some(ca) = &ca_fallback {
                     let ca_str = ca.to_string_lossy().into_owned();
-                    let _ = run_command("security", &["remove-trusted-cert", "-d", &ca_str]);
+                    cleanup = Some(macos_remove_trusted_cert(&ca_str));
                 }
             }
-        }
-        // R2B-6: delete by fingerprint, not by name. A
-        // `delete-certificate -c` match is ambiguous once two
-        // generations of the CA share the issuer name, and on
-        // some macOS versions it deletes only the first match,
-        // leaving the uninstall half-done.
-        for hash in &hashes {
-            run_command(
+            let may_delete =
+                cleanup.is_some_and(|(ok, verified)| macos_may_delete_after_cleanup(ok, verified));
+            if !may_delete {
+                retained.push(hash.clone());
+                continue;
+            }
+            // R2B-6: delete by fingerprint, not by name. A
+            // `delete-certificate -c` match is ambiguous once two
+            // generations of the CA share the issuer name, and on
+            // some macOS versions it deletes only the first match,
+            // leaving the uninstall half-done.
+            match run_command(
                 "security",
                 &["delete-certificate", "-Z", hash, "/Library/Keychains/System.keychain"],
-            )
-            .map_err(|error| {
-                format!(
-                    "{error}. Trust uninstall needs privilege: run as root, or run \
-                    `sudo security delete-certificate -c '{CA_ISSUER}' /Library/Keychains/System.keychain` yourself"
-                )
-            })?;
+            ) {
+                Ok(_) => removed.push(hash.clone()),
+                Err(error) => retained.push(format!("{hash} ({error})")),
+            }
         }
-        Ok((TrustMethod::MacOsKeychain, "removed the Herd CA from the System keychain".into()))
+        if !retained.is_empty() {
+            let ca_arg = ca_fallback
+                .as_ref()
+                .map(|ca| shell_quote(&ca.to_string_lossy()))
+                .unwrap_or_else(|| "'<path to the Herd CA certificate>'".to_string());
+            return Err(format!(
+                "could not remove the trust settings for {} keychain certificate(s), so they were kept (hashes: {}). Trust uninstall needs privilege: run as root, or run `sudo security remove-trusted-cert -d {ca_arg}` for each, then `sudo security delete-certificate -Z <hash> /Library/Keychains/System.keychain` yourself",
+                retained.len(),
+                retained.join(", ")
+            ));
+        }
+        Ok((
+            TrustMethod::MacOsKeychain,
+            format!("removed {} Herd CA certificate(s) from the System keychain", removed.len()),
+        ))
     }
     #[cfg(target_os = "windows")]
     {
@@ -393,13 +524,16 @@ pub fn uninstall_ca_trust(config_dir: &Path) -> Result<(TrustMethod, String), St
 /// real installed Herd CA when one is present.
 ///
 /// `ca` is the CA being uninstalled, when the config dir still
-/// has one; `refresh` runs `update-ca-certificates` and is a
-/// parameter so tests can stub it (the real command needs
-/// privilege and rewrites the system bundle).
+/// has one; `bundle` is the system bundle path, read back after
+/// the refresh to verify the CA is really gone (R3N-13); `refresh`
+/// runs `update-ca-certificates` and is a parameter so tests can
+/// stub it (the real command needs privilege and rewrites the
+/// system bundle).
 #[cfg(any(test, target_os = "linux"))]
 fn uninstall_ca_trust_linux<F>(
     dest: &Path,
     ca: Option<&Path>,
+    bundle: Option<&Path>,
     refresh: F,
 ) -> Result<(TrustMethod, String), String>
 where
@@ -412,16 +546,18 @@ where
         // at the shared path must never be deleted by a Herd
         // uninstall. When the CA file is gone there is nothing
         // to compare against, so the anchor is removed as before.
-        if let Some(ca_path) = ca
-            && let (Ok(dest_bytes), Ok(ca_bytes)) = (fs::read(dest), fs::read(ca_path))
-            && !same_ca_bytes(&dest_bytes, &ca_bytes)
-        {
-            return Err(format!(
-                "{} contains a different certificate than the Herd CA being uninstalled; refusing to remove it. \
-                Remove it by hand if it really is a stale Herd CA, then run `sudo update-ca-certificates` yourself",
-                dest.display()
-            ));
-        }
+        // R2A-10 / R3N-12 (code part): only remove the anchor when
+        // it holds the CA being uninstalled. A foreign certificate
+        // at the shared path must never be deleted by a Herd
+        // uninstall. The guard is fail-closed: when the CA file is
+        // gone, or either file cannot be read, refuse rather than
+        // deleting blind.
+        linux_anchor_guard(
+            dest,
+            ca,
+            "remove",
+            "Remove it by hand if it really is a stale Herd CA, then run `sudo update-ca-certificates` yourself",
+        )?;
         fs::remove_file(dest).map_err(|error| {
             format!(
                 "cannot remove {}: {error}. Trust uninstall needs privilege: run as root, \
@@ -446,6 +582,30 @@ where
             )
         }
     })?;
+    // R3N-13: verify the refresh actually dropped the CA from the
+    // bundle. Another anchor can carry the same CA, in which case
+    // install reports trusted and this uninstall must not report
+    // success while TLS still trusts it.
+    if let (Some(bundle_path), Some(ca_path)) = (bundle, ca) {
+        let bundle_text = fs::read_to_string(bundle_path).map_err(|error| {
+            format!(
+                "removed the anchor and refreshed the bundle, but the system bundle at {} could not be read back to verify: {error}. Run `sudo update-ca-certificates` yourself and check the CA is gone",
+                bundle_path.display()
+            )
+        })?;
+        let ca_text = fs::read_to_string(ca_path).map_err(|error| {
+            format!(
+                "removed the anchor and refreshed the bundle, but the Herd CA at {} could not be read back to verify: {error}. Run `sudo update-ca-certificates` yourself and check the CA is gone",
+                ca_path.display()
+            )
+        })?;
+        if bundle_contains_ca(&bundle_text, &ca_text) {
+            return Err(
+                "the Herd CA is still in the system bundle after the refresh, so another anchor still provides it; remove that anchor separately (see /usr/local/share/ca-certificates/ and /etc/ca-certificates.conf), then run `sudo update-ca-certificates` yourself"
+                    .into(),
+            );
+        }
+    }
     Ok((
         TrustMethod::DebianCaCertificates,
         if present {
@@ -458,10 +618,14 @@ where
     ))
 }
 
-/// True when two PEM byte strings hold the same certificate,
-/// ignoring leading/trailing whitespace (a trailing newline is
-/// not part of the certificate). Pure over bytes so it is
-/// unit-testable without a trust store.
+/// True when two PEM byte strings hold the same certificate.
+/// The comparison is over the normalized PEM body (C-18), so the
+/// same certificate re-wrapped at a different line width, or with
+/// CRLF instead of LF endings, still compares equal; a trailing
+/// newline was never part of the certificate either. Pure over
+/// bytes so it is unit-testable without a trust store. Anything
+/// that is not a PEM block falls back to the old
+/// whitespace-trimmed byte comparison.
 #[cfg(any(test, target_os = "linux"))]
 fn same_ca_bytes(a: &[u8], b: &[u8]) -> bool {
     fn trim(bytes: &[u8]) -> &[u8] {
@@ -475,7 +639,17 @@ fn same_ca_bytes(a: &[u8], b: &[u8]) -> bool {
         }
         &bytes[start..end]
     }
-    trim(a) == trim(b)
+    fn pem_normalized(bytes: &[u8]) -> Option<String> {
+        let text = std::str::from_utf8(bytes).ok()?;
+        if !text.contains("-----BEGIN CERTIFICATE-----") {
+            return None;
+        }
+        Some(pem_body(text))
+    }
+    match (pem_normalized(a), pem_normalized(b)) {
+        (Some(left), Some(right)) => !left.is_empty() && left == right,
+        _ => trim(a) == trim(b),
+    }
 }
 
 /// PowerShell that prints the thumbprint of every Herd CA in the
@@ -533,7 +707,7 @@ fn windows_remove_command() -> String {
 /// Normalized body of a PEM certificate (the base64 payload,
 /// no header, footer, or whitespace), so the same certificate
 /// compares equal regardless of line wrapping.
-#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn pem_body(pem: &str) -> String {
     pem.lines()
         .map(str::trim)
@@ -557,16 +731,34 @@ fn keychain_has_current_ca(ca_pem: &str, keychain_pem: &str) -> bool {
     })
 }
 
+/// One certificate from `security find-certificate -Z` output:
+/// its SHA-1 hash and the common name from the `alis` attribute
+/// when the dump carries one. Entries are parsed in order, so the
+/// name belongs to the hash that follows it (R3N-10).
+#[cfg(any(test, target_os = "macos"))]
+struct KeychainEntry {
+    hash: String,
+    cn: Option<String>,
+}
+
 /// SHA-1 hashes printed by `security find-certificate -Z`, one
 /// per matching certificate. The line is matched tolerantly
 /// (`SHA-1 hash:` may be quoted in the attribute dump);
 /// anything that is not a hash line is ignored.
 #[cfg(any(test, target_os = "macos"))]
 fn parse_keychain_hashes(output: &str) -> Vec<String> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let (_, rest) = line.split_once("SHA-1 hash:")?;
+    parse_keychain_entries(output).into_iter().map(|entry| entry.hash).collect()
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn parse_keychain_entries(output: &str) -> Vec<KeychainEntry> {
+    let mut entries = Vec::new();
+    let mut cn: Option<String> = None;
+    for line in output.lines() {
+        if let Some((_, rest)) = line.split_once("<blob>=") {
+            cn = Some(rest.trim().trim_matches('"').to_string());
+        }
+        if let Some((_, rest)) = line.split_once("SHA-1 hash:") {
             let hash = rest
                 .trim()
                 .trim_matches('"')
@@ -574,9 +766,78 @@ fn parse_keychain_hashes(output: &str) -> Vec<String> {
                 .next()
                 .unwrap_or("")
                 .trim_matches('"');
-            if hash.is_empty() { None } else { Some(hash.to_string()) }
+            if !hash.is_empty() {
+                entries.push(KeychainEntry { hash: hash.to_string(), cn: cn.take() });
+            }
+        }
+    }
+    entries
+}
+
+/// Which keychain entries uninstall may delete (R3N-10). When the
+/// current CA's thumbprint is known, only an entry with that
+/// thumbprint is deleted: a substring `-c` match can return other
+/// certificates whose CN merely contains "Herd Local CA". When
+/// there is no current CA, only entries whose CN is exactly the
+/// Herd CA name are deleted. The rest are reported back as
+/// skipped, never deleted; a verified no-match is a no-op success.
+#[cfg(any(test, target_os = "macos"))]
+fn macos_hashes_to_delete(
+    entries: &[KeychainEntry],
+    current_thumbprint: Option<&str>,
+) -> (Vec<String>, Vec<String>) {
+    let mut delete = Vec::new();
+    let mut skipped = Vec::new();
+    for entry in entries {
+        let matches = match current_thumbprint {
+            Some(thumbprint) => entry.hash.eq_ignore_ascii_case(thumbprint),
+            None => entry.cn.as_deref() == Some(CA_ISSUER),
+        };
+        if matches {
+            delete.push(entry.hash.clone());
+        } else {
+            skipped.push(entry.hash.clone());
+        }
+    }
+    (delete, skipped)
+}
+
+/// The exported PEM block whose SHA-1 thumbprint is `hash`, so
+/// `remove-trusted-cert` runs against the exact certificate being
+/// deleted (R3N-11). `None` when no exported block matches.
+#[cfg(any(test, target_os = "macos"))]
+fn macos_pem_for_hash(pem_blocks: &[String], hash: &str) -> Option<String> {
+    pem_blocks
+        .iter()
+        .find(|block| {
+            ca_thumbprint(block).is_some_and(|thumbprint| thumbprint.eq_ignore_ascii_case(hash))
         })
-        .collect()
+        .cloned()
+}
+
+/// Whether a keychain item may be deleted after its trust-settings
+/// cleanup (R3N-11). A successful cleanup always allows the
+/// delete. A failed cleanup allows it only when verification
+/// proves the settings are already gone (`Some(false)`); a cert
+/// still trusted, or a verification that could not run, keeps the
+/// item so the settings are not orphaned with their source gone.
+#[cfg(any(test, target_os = "macos"))]
+fn macos_may_delete_after_cleanup(cleanup_ok: bool, verify_trusted: Option<bool>) -> bool {
+    cleanup_ok || verify_trusted == Some(false)
+}
+
+/// Map a `verify-cert` outcome to the probe's trust verdict
+/// (R3N-14). A run that succeeded means the CA is trusted for
+/// SSL; a run that failed means the settings are absent
+/// (untrusted), unless the `security` tool itself could not run,
+/// which is unknown, not a no.
+#[cfg(any(test, target_os = "macos"))]
+fn macos_verify_outcome(outcome: &Result<String, String>) -> Check {
+    match outcome {
+        Ok(_) => Check::Yes,
+        Err(error) if error.starts_with("cannot run ") => Check::Unknown,
+        Err(_) => Check::No,
+    }
 }
 
 /// The individual PEM blocks in `find-certificate -p` output,
@@ -590,6 +851,23 @@ fn split_pem_blocks(pem: &str) -> Vec<String> {
             Some(format!("-----BEGIN CERTIFICATE-----{}-----END CERTIFICATE-----\n", &block[..end]))
         })
         .collect()
+}
+
+/// Remove the trust settings for the certificate at `pem_path`
+/// (R3N-11). Returns `(cleanup_ok, verify_trusted)`: on failure,
+/// `verify-cert` is run to check whether the settings are already
+/// gone (`Some(false)`), still present (`Some(true)`), or could
+/// not be checked (`None`, e.g. the `security` tool itself failed).
+#[cfg(target_os = "macos")]
+fn macos_remove_trusted_cert(pem_path: &str) -> (bool, Option<bool>) {
+    if run_command("security", &["remove-trusted-cert", "-d", pem_path]).is_ok() {
+        return (true, None);
+    }
+    match run_command("security", &macos_verify_cert_args(pem_path)) {
+        Ok(_) => (false, Some(true)),
+        Err(error) if error.starts_with("cannot run ") => (false, None),
+        Err(_) => (false, Some(false)),
+    }
 }
 
 /// Arguments for `security verify-cert -c <ca> -p ssl`: checks
@@ -612,10 +890,21 @@ fn temp_pem_path() -> PathBuf {
     std::env::temp_dir().join(format!("herd-remove-trusted-{}-{nanos}.pem", std::process::id()))
 }
 
+/// Write `contents` to `path`, creating it exclusively (C-14):
+/// `create_new` fails when the path already exists (or is a
+/// symlink to something that does), so a planted symlink can
+/// never redirect a privileged write. The caller retries with a
+/// fresh temp path on `AlreadyExists`.
+#[cfg(any(test, target_os = "macos"))]
+fn write_exclusive(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    std::io::Write::write_all(&mut file, contents)
+}
+
 /// SHA-1 digest of `data`, as lowercase hex. Implemented here
 /// (stdlib only) because the daemon has no hash dependency and
 /// the Windows store reports thumbprints as SHA-1.
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(any(test, target_os = "macos", target_os = "windows"))]
 fn sha1_hex(data: &[u8]) -> String {
     let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
     let bit_len = (data.len() as u64).wrapping_mul(8);
@@ -665,7 +954,7 @@ fn sha1_hex(data: &[u8]) -> String {
 
 /// Decode standard base64 (whitespace ignored, padding
 /// tolerated). `None` on any character outside the alphabet.
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(any(test, target_os = "macos", target_os = "windows"))]
 fn base64_decode(input: &str) -> Option<Vec<u8>> {
     fn value(byte: u8) -> Option<u32> {
         match byte {
@@ -700,7 +989,7 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
 /// SHA-1 thumbprint of a PEM certificate (the form PowerShell's
 /// `X509Certificate2.Thumbprint` reports: uppercase hex without
 /// separators). `None` when the PEM is not decodable.
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(any(test, target_os = "macos", target_os = "windows"))]
 fn ca_thumbprint(ca_pem: &str) -> Option<String> {
     let der = base64_decode(&pem_body(ca_pem))?;
     if der.is_empty() {
@@ -789,7 +1078,34 @@ pub fn probe_ca_trust(config_dir: &Path) -> (bool, Check, String) {
                     )
                 }
                 Ok(found_pem) if keychain_has_current_ca(&ca_pem, &found_pem) => {
-                    (true, Check::Yes, "Herd CA is in the System keychain".into())
+                    // R3N-14: presence in the keychain is not root
+                    // trust. Verify the SSL trust settings the same
+                    // way install does; a cert that sits in the
+                    // keychain with no settings is untrusted, and a
+                    // verification that could not run is unknown.
+                    let ca_str = ca.to_string_lossy().into_owned();
+                    let outcome = run_command("security", &macos_verify_cert_args(&ca_str));
+                    match macos_verify_outcome(&outcome) {
+                        Check::Yes => (
+                            true,
+                            Check::Yes,
+                            "Herd CA is in the System keychain and trusted for SSL".into(),
+                        ),
+                        Check::No => (
+                            true,
+                            Check::No,
+                            "Herd CA is in the System keychain but is not trusted for SSL; run `herd trust install`"
+                                .into(),
+                        ),
+                        Check::Unknown => (
+                            true,
+                            Check::Unknown,
+                            format!(
+                                "Herd CA is in the System keychain, but its trust could not be verified: {}",
+                                outcome.unwrap_err()
+                            ),
+                        ),
+                    }
                 }
                 Ok(_) => (
                     true,
@@ -938,31 +1254,62 @@ mod tests {
 
     #[test]
     fn install_without_a_ca_reports_the_missing_ca() {
-        let config_dir =
-            std::env::temp_dir().join(format!("herd-trust-test-noca-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&config_dir);
-        fs::create_dir_all(&config_dir).unwrap();
-        let error = install_ca_trust(&config_dir).unwrap_err();
+        let guard = TrustTempDir::new("noca");
+        let error = install_ca_trust(guard.path()).unwrap_err();
         assert!(error.contains("no Herd CA yet"), "{error}");
-        let _ = fs::remove_dir_all(&config_dir);
     }
 
-    fn trust_tmp_dir(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("herd-trust-test-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    /// Exclusive temp dir for trust tests, removed on drop
+    /// (R3N-15): the old `trust_tmp_dir` helper reused a PID-based
+    /// path and only cleaned up on the happy path, so a panicking
+    /// assert left a directory of certificates behind. Same
+    /// pattern as `TempDirGuard` in tests/tls_pr3.rs.
+    struct TrustTempDir {
+        path: PathBuf,
+    }
+
+    static TRUST_TMP_DIR_COUNTER: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    impl TrustTempDir {
+        fn new(tag: &str) -> Self {
+            for _ in 0..100 {
+                let n = TRUST_TMP_DIR_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let path = std::env::temp_dir()
+                    .join(format!("herd-trust-test-{tag}-{}-{nanos}-{n}", std::process::id()));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self { path },
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("cannot create temp dir {}: {error}", path.display()),
+                }
+            }
+            panic!("cannot create an exclusive temp dir for herd-trust-test-{tag}");
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TrustTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 
     #[test]
     fn linux_uninstall_noop_when_dest_absent() {
         // R2B-10: the no-op path now refreshes the bundle too;
         // the refresh is stubbed so no system store is touched.
-        let dir = trust_tmp_dir("noop");
+        let dir_guard = TrustTempDir::new("noop");
+        let dir = dir_guard.path();
         let dest = dir.join("herd-ca.crt");
         let refreshed = std::cell::Cell::new(false);
-        let (method, detail) = uninstall_ca_trust_linux(&dest, None, || {
+        let (method, detail) = uninstall_ca_trust_linux(&dest, None, None, || {
             refreshed.set(true);
             Ok("refreshed".to_string())
         })
@@ -971,28 +1318,28 @@ mod tests {
         assert_eq!(method, TrustMethod::DebianCaCertificates);
         assert!(detail.contains("nothing to uninstall"), "{detail}");
         assert!(!dest.exists());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn linux_uninstall_propagates_a_failed_refresh_when_dest_absent() {
         // R2B-10: a failed refresh is an error, not a silent
         // no-op, even when there was nothing to remove.
-        let dir = trust_tmp_dir("refresh-fail");
+        let dir_guard = TrustTempDir::new("refresh-fail");
+        let dir = dir_guard.path();
         let dest = dir.join("herd-ca.crt");
-        let error = uninstall_ca_trust_linux(&dest, None, || {
+        let error = uninstall_ca_trust_linux(&dest, None, None, || {
             Err("update-ca-certificates failed: boom".to_string())
         })
         .unwrap_err();
         assert!(error.contains("not refreshed"), "{error}");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn linux_uninstall_refuses_a_foreign_anchor() {
         // R2A-10 (code part): uninstall must not delete an
         // anchor that holds a different certificate.
-        let dir = trust_tmp_dir("foreign");
+        let dir_guard = TrustTempDir::new("foreign");
+        let dir = dir_guard.path();
         let dest = dir.join("herd-ca.crt");
         let ca = dir.join("current-ca.crt");
         fs::write(&dest, "-----BEGIN CERTIFICATE-----\nFOREIGN\n-----END CERTIFICATE-----\n")
@@ -1000,7 +1347,7 @@ mod tests {
         fs::write(&ca, "-----BEGIN CERTIFICATE-----\nCURRENT\n-----END CERTIFICATE-----\n")
             .unwrap();
         let refreshed = std::cell::Cell::new(false);
-        let error = uninstall_ca_trust_linux(&dest, Some(&ca), || {
+        let error = uninstall_ca_trust_linux(&dest, Some(&ca), None, || {
             refreshed.set(true);
             Ok("refreshed".to_string())
         })
@@ -1008,12 +1355,12 @@ mod tests {
         assert!(error.contains("different certificate"), "{error}");
         assert!(dest.is_file(), "foreign anchor must survive the uninstall");
         assert!(!refreshed.get(), "nothing changed, so no refresh is needed");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn linux_uninstall_removes_a_matching_anchor_and_refreshes() {
-        let dir = trust_tmp_dir("matching");
+        let dir_guard = TrustTempDir::new("matching");
+        let dir = dir_guard.path();
         let dest = dir.join("herd-ca.crt");
         let ca = dir.join("current-ca.crt");
         // Same certificate, different trailing newline: the
@@ -1022,8 +1369,12 @@ mod tests {
             .unwrap();
         fs::write(&ca, "-----BEGIN CERTIFICATE-----\nCURRENT\n-----END CERTIFICATE-----\n")
             .unwrap();
+        // A bundle that does not contain the CA: the post-refresh
+        // read-back (R3N-13) passes and the uninstall succeeds.
+        let bundle = dir.join("ca-certificates.crt");
+        fs::write(&bundle, "other certificates\n").unwrap();
         let refreshed = std::cell::Cell::new(false);
-        let (method, detail) = uninstall_ca_trust_linux(&dest, Some(&ca), || {
+        let (method, detail) = uninstall_ca_trust_linux(&dest, Some(&ca), Some(&bundle), || {
             refreshed.set(true);
             Ok("refreshed".to_string())
         })
@@ -1032,7 +1383,6 @@ mod tests {
         assert!(detail.contains("removed"), "{detail}");
         assert!(!dest.exists());
         assert!(refreshed.get());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1041,6 +1391,49 @@ mod tests {
         assert!(same_ca_bytes(b"  ABC  \n", b"ABC"));
         assert!(!same_ca_bytes(b"ABC", b"ABD"));
         assert!(!same_ca_bytes(b"", b"ABC"));
+    }
+
+    #[test]
+    fn same_ca_bytes_ignores_pem_wrapping_and_line_endings() {
+        // C-18: the same certificate re-wrapped, with CRLF instead
+        // of LF, is the same certificate; a different body is not.
+        let wrapped =
+            b"-----BEGIN CERTIFICATE-----\r\nAAAABBBB\r\nCCCC\r\n-----END CERTIFICATE-----\r\n";
+        let rewrapped = b"-----BEGIN CERTIFICATE-----\nAAAA\nBBBBCCCC\n-----END CERTIFICATE-----\n";
+        assert!(same_ca_bytes(wrapped, rewrapped));
+        assert!(same_ca_bytes(rewrapped, wrapped));
+        let other = b"-----BEGIN CERTIFICATE-----\nXXXXYYYY\n-----END CERTIFICATE-----\n";
+        assert!(!same_ca_bytes(wrapped, other));
+        assert!(!same_ca_bytes(wrapped, b""));
+    }
+
+    #[test]
+    fn write_exclusive_refuses_to_overwrite() {
+        // C-14: the second write to the same path fails and the
+        // first contents survive untouched.
+        let guard = TrustTempDir::new("exclusive");
+        let path = guard.path().join("cert.pem");
+        let pem = b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        write_exclusive(&path, pem).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), pem);
+        let error = write_exclusive(&path, b"other").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), pem);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn write_exclusive_refuses_a_symlink() {
+        // C-14: a symlink at the temp path must not redirect the
+        // privileged write to its target.
+        let guard = TrustTempDir::new("exclusive-link");
+        let victim = guard.path().join("victim.pem");
+        fs::write(&victim, b"original").unwrap();
+        let link = guard.path().join("link.pem");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let error = write_exclusive(&link, b"replacement").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&victim).unwrap(), b"original");
     }
 
     #[test]
@@ -1125,5 +1518,207 @@ mod tests {
         // single-quoted PowerShell literal.
         let command = windows_install_command("C:\\herd\\o'brien\\ca.crt");
         assert!(command.contains("X509Certificate2('C:\\herd\\o''brien\\ca.crt')"), "{command}");
+    }
+    #[test]
+    fn shell_quote_quotes_paths_with_spaces_and_quotes() {
+        assert_eq!(shell_quote("/tmp/herd/ca.crt"), "'/tmp/herd/ca.crt'");
+        assert_eq!(shell_quote("/tmp/herd dir/ca.crt"), "'/tmp/herd dir/ca.crt'");
+        let quoted = shell_quote("/tmp/o'brien/ca.crt");
+        assert!(quoted.starts_with('\''), "{quoted}");
+        assert!(quoted.ends_with('\''), "{quoted}");
+        assert!(quoted.contains("o'\\''brien"), "{quoted}");
+        assert_eq!(shell_quote(""), "''");
+    }
+
+    #[test]
+    fn linux_anchor_guard_allows_a_missing_anchor() {
+        let guard = TrustTempDir::new("guard-missing");
+        let dest = guard.path().join("herd-ca.crt");
+        let ca = guard.path().join("current-ca.crt");
+        assert!(linux_anchor_guard(&dest, Some(&ca), "remove", "manual").is_ok());
+        assert!(linux_anchor_guard(&dest, None, "remove", "manual").is_ok());
+    }
+
+    #[test]
+    fn linux_anchor_guard_refuses_without_a_local_ca() {
+        let guard = TrustTempDir::new("guard-noca");
+        let dest = guard.path().join("herd-ca.crt");
+        fs::write(&dest, "-----BEGIN CERTIFICATE-----\nCURRENT\n-----END CERTIFICATE-----\n")
+            .unwrap();
+        let error = linux_anchor_guard(&dest, None, "remove", "run manual").unwrap_err();
+        assert!(error.contains("no local Herd CA"), "{error}");
+        assert!(error.contains("refusing to remove"), "{error}");
+    }
+
+    #[test]
+    fn linux_anchor_guard_refuses_an_unreadable_ca() {
+        let guard = TrustTempDir::new("guard-badca");
+        let dest = guard.path().join("herd-ca.crt");
+        fs::write(&dest, "-----BEGIN CERTIFICATE-----\nCURRENT\n-----END CERTIFICATE-----\n")
+            .unwrap();
+        let missing = guard.path().join("missing-ca.crt");
+        let error =
+            linux_anchor_guard(&dest, Some(&missing), "overwrite", "run manual").unwrap_err();
+        assert!(error.contains("cannot read the Herd CA"), "{error}");
+    }
+
+    #[test]
+    fn linux_anchor_guard_accepts_a_matching_anchor() {
+        let guard = TrustTempDir::new("guard-matching");
+        let dest = guard.path().join("herd-ca.crt");
+        let ca = guard.path().join("current-ca.crt");
+        fs::write(&dest, "-----BEGIN CERTIFICATE-----\nCURRENT\n-----END CERTIFICATE-----")
+            .unwrap();
+        fs::write(&ca, "-----BEGIN CERTIFICATE-----\nCURRENT\n-----END CERTIFICATE-----\n")
+            .unwrap();
+        assert!(linux_anchor_guard(&dest, Some(&ca), "remove", "manual").is_ok());
+        fs::write(&ca, "-----BEGIN CERTIFICATE-----\nOTHER\n-----END CERTIFICATE-----\n").unwrap();
+        let error = linux_anchor_guard(&dest, Some(&ca), "remove", "manual").unwrap_err();
+        assert!(error.contains("different certificate"), "{error}");
+    }
+
+    #[test]
+    fn linux_uninstall_refuses_when_the_ca_is_gone() {
+        // R3N-12: no local CA means no proof the anchor is ours.
+        let guard = TrustTempDir::new("uninstall-noca");
+        let dest = guard.path().join("herd-ca.crt");
+        fs::write(&dest, "-----BEGIN CERTIFICATE-----\nCURRENT\n-----END CERTIFICATE-----\n")
+            .unwrap();
+        let refreshed = std::cell::Cell::new(false);
+        let error = uninstall_ca_trust_linux(&dest, None, None, || {
+            refreshed.set(true);
+            Ok("refreshed".to_string())
+        })
+        .unwrap_err();
+        assert!(error.contains("no local Herd CA"), "{error}");
+        assert!(dest.is_file(), "anchor must survive the refusal");
+        assert!(!refreshed.get(), "nothing changed, so no refresh is needed");
+    }
+
+    #[test]
+    fn linux_uninstall_refuses_when_the_ca_cannot_be_read() {
+        let guard = TrustTempDir::new("uninstall-badca");
+        let dest = guard.path().join("herd-ca.crt");
+        fs::write(&dest, "-----BEGIN CERTIFICATE-----\nCURRENT\n-----END CERTIFICATE-----\n")
+            .unwrap();
+        let missing = guard.path().join("missing-ca.crt");
+        let error =
+            uninstall_ca_trust_linux(&dest, Some(&missing), None, || Ok("refreshed".to_string()))
+                .unwrap_err();
+        assert!(error.contains("cannot read the Herd CA"), "{error}");
+        assert!(dest.is_file(), "anchor must survive the refusal");
+    }
+
+    #[test]
+    fn linux_uninstall_fails_when_another_anchor_still_provides_the_ca() {
+        // R3N-13: the anchor is gone but the bundle still trusts
+        // the CA, so the uninstall must fail instead of reporting
+        // installed:false.
+        let guard = TrustTempDir::new("uninstall-other-anchor");
+        let dest = guard.path().join("herd-ca.crt");
+        let ca = guard.path().join("current-ca.crt");
+        let bundle = guard.path().join("ca-certificates.crt");
+        let pem = "-----BEGIN CERTIFICATE-----\nCURRENT\n-----END CERTIFICATE-----\n";
+        fs::write(&dest, pem).unwrap();
+        fs::write(&ca, pem).unwrap();
+        fs::write(&bundle, format!("other cert\n{pem}")).unwrap();
+        let error = uninstall_ca_trust_linux(&dest, Some(&ca), Some(&bundle), || {
+            Ok("refreshed".to_string())
+        })
+        .unwrap_err();
+        assert!(error.contains("still in the system bundle"), "{error}");
+        assert!(!dest.exists(), "the anchor itself was removed");
+    }
+
+    #[test]
+    fn parse_keychain_entries_pairs_hashes_with_names() {
+        let output = "keychain: \"/Library/Keychains/System.keychain\"\nclass: \"certificate\"\nattributes:\n    \"alis\"<blob>=\"My Herd Local CA\"\n    SHA-1 hash: 1111111111111111111111111111111111111111\n    \"alis\"<blob>=\"Herd Local CA\"\n    SHA-1 hash: 2222222222222222222222222222222222222222\n";
+        let entries = parse_keychain_entries(output);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].hash, "1111111111111111111111111111111111111111");
+        assert_eq!(entries[0].cn.as_deref(), Some("My Herd Local CA"));
+        assert_eq!(entries[1].hash, "2222222222222222222222222222222222222222");
+        assert_eq!(entries[1].cn.as_deref(), Some("Herd Local CA"));
+        assert!(parse_keychain_entries("nothing here\n").is_empty());
+    }
+
+    #[test]
+    fn macos_hashes_to_delete_matches_only_the_current_ca() {
+        // R3N-10: a substring `-c` match returns the lookalike
+        // "My Herd Local CA" too; only the thumbprint match is deleted.
+        let entries = vec![
+            KeychainEntry {
+                hash: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+                cn: Some("Herd Local CA".to_string()),
+            },
+            KeychainEntry {
+                hash: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".to_string(),
+                cn: Some("My Herd Local CA".to_string()),
+            },
+            KeychainEntry {
+                hash: "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC".to_string(),
+                cn: None,
+            },
+        ];
+        let (delete, skipped) =
+            macos_hashes_to_delete(&entries, Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        assert_eq!(delete, vec!["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"]);
+        assert_eq!(
+            skipped,
+            vec![
+                "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+            ]
+        );
+        // No current CA: only the exact-CN entry is deleted.
+        let (delete, skipped) = macos_hashes_to_delete(&entries, None);
+        assert_eq!(delete, vec!["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"]);
+        assert_eq!(skipped.len(), 2);
+    }
+
+    #[test]
+    fn macos_pem_for_hash_finds_the_matching_block() {
+        // DER bytes "abc" thumbprint to A9993E36... (see
+        // ca_thumbprint_is_the_sha1_of_the_der).
+        let a = "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n";
+        let b = "-----BEGIN CERTIFICATE-----\nYWJjZA==\n-----END CERTIFICATE-----\n";
+        let blocks = vec![a.to_string(), b.to_string()];
+        assert_eq!(
+            macos_pem_for_hash(&blocks, "A9993E364706816ABA3E25717850C26C9CD0D89D").as_deref(),
+            Some(a)
+        );
+        assert_eq!(
+            macos_pem_for_hash(&blocks, "a9993e364706816aba3e25717850c26c9cd0d89d").as_deref(),
+            Some(a)
+        );
+        assert_eq!(macos_pem_for_hash(&blocks, "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"), None);
+    }
+
+    #[test]
+    fn macos_may_delete_after_cleanup_needs_proof_when_cleanup_fails() {
+        assert!(macos_may_delete_after_cleanup(true, None));
+        assert!(macos_may_delete_after_cleanup(true, Some(true)));
+        // Cleanup failed but verification proved the settings are gone.
+        assert!(macos_may_delete_after_cleanup(false, Some(false)));
+        // Cleanup failed and the cert is still trusted: keep the item.
+        assert!(!macos_may_delete_after_cleanup(false, Some(true)));
+        // Cleanup failed and verification could not run: keep the item.
+        assert!(!macos_may_delete_after_cleanup(false, None));
+    }
+
+    #[test]
+    fn macos_verify_outcome_distinguishes_untrusted_from_unknown() {
+        assert_eq!(macos_verify_outcome(&Ok(String::new())), Check::Yes);
+        assert_eq!(
+            macos_verify_outcome(&Err(
+                "security verify-cert -c /tmp/ca.crt -p ssl failed with status exit status: 1"
+                    .to_string()
+            )),
+            Check::No
+        );
+        assert_eq!(
+            macos_verify_outcome(&Err("cannot run security: not found in PATH".to_string())),
+            Check::Unknown
+        );
     }
 }

@@ -59,7 +59,16 @@ CLI from `apps/desktop/src-tauri`:
 
 ```bash
 cargo build --release --bin herd
-cp target/release/herd apps/desktop/src-tauri/binaries/herd-x86_64-unknown-linux-gnu
+mkdir -p apps/desktop/src-tauri/binaries
+cp target/release/herd "apps/desktop/src-tauri/binaries/herd-$(rustc --print host-tuple)"
+```
+
+On Windows the sidecar needs the `.exe` suffix (PowerShell):
+
+```powershell
+cargo build --release --bin herd
+New-Item -ItemType Directory -Force apps/desktop/src-tauri/binaries | Out-Null
+Copy-Item target/release/herd.exe "apps/desktop/src-tauri/binaries/herd-$(rustc --print host-tuple).exe"
 ```
 
 ## Current limitations

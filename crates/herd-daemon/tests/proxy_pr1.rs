@@ -54,9 +54,22 @@ impl Client {
         };
         let mut bytes = serde_json::to_vec(&request).unwrap();
         bytes.push(b'\n');
-        self.stream.write_all(&bytes).await.unwrap();
-        let mut line = String::new();
-        self.reader.read_line(&mut line).await.unwrap();
+        // M-35: `write_all` + `read_line` without a deadline hang
+        // the test forever when the daemon never answers (e.g. a
+        // `proxy.stop` that wedges). 30 s is far above any healthy
+        // RPC here (stop's own grace is 5 s) but still bounds the
+        // hang, and the panic names the method that wedged.
+        let line = match tokio::time::timeout(Duration::from_secs(30), async {
+            self.stream.write_all(&bytes).await.unwrap();
+            let mut line = String::new();
+            self.reader.read_line(&mut line).await.unwrap();
+            line
+        })
+        .await
+        {
+            Ok(line) => line,
+            Err(_) => panic!("RPC call {method} timed out after 30s"),
+        };
         serde_json::from_str(&line).unwrap()
     }
 
@@ -88,6 +101,47 @@ async fn free_port() -> u16 {
 /// them immediately before `proxy.start` binds them.
 async fn reserve_port() -> TcpListener {
     TcpListener::bind("127.0.0.1:0").await.unwrap()
+}
+
+/// Exclusive temp dir, removed on drop (R3N-18): the PID-based
+/// dirs this file used before were reused, not acquired, and a
+/// panicking test left them behind with CA + leaf keys inside.
+/// Duplicated per file because each integration test is its own
+/// crate (precedent R2A-17).
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+static TEMP_DIR_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        for _ in 0..100 {
+            let n = TEMP_DIR_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path =
+                std::env::temp_dir().join(format!("{prefix}-{}-{nanos}-{n}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self { path },
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("cannot create temp dir {}: {error}", path.display()),
+            }
+        }
+        panic!("cannot create an exclusive temp dir for {prefix}");
+    }
+
+    fn path(&self) -> &PathBuf {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
 }
 
 /// Wait until something accepts TCP on `port` (an upstream that is
@@ -155,7 +209,37 @@ async fn http_get_headers(port: u16, host: &str, path: &str) -> (u16, String, St
     (status, content_type, body.to_string())
 }
 
-/// A rustls client that trusts only the daemon's CA.
+/// One raw HTTP GET through the proxy with extra request headers.
+/// Returns (status, response headers as lowercase `(name, value)`
+/// pairs, body). Used by the hop-by-hop test, which must inspect
+/// response headers, not just the body.
+async fn http_get_full(
+    port: u16,
+    host: &str,
+    path: &str,
+    extra_headers: &[&str],
+) -> (u16, Vec<(String, String)>, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n");
+    for header in extra_headers {
+        request.push_str(header);
+        request.push_str("\r\n");
+    }
+    request.push_str("Connection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let text = String::from_utf8_lossy(&buf).to_string();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text.as_str(), ""));
+    let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let headers = head
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
+        .collect();
+    (status, headers, body.to_string())
+}
 fn tls_client_config(ca_crt: &PathBuf) -> Arc<ClientConfig> {
     let mut roots = RootCertStore::empty();
     let certs: Vec<CertificateDer<'static>> =
@@ -260,16 +344,19 @@ class H(BaseHTTPRequestHandler):
 HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 "#;
 
-/// Same tiny server, but it echoes the `X-Forwarded-Proto` header
-/// it received, so a proxied response proves which scheme the
-/// proxy told the upstream about (R2B-2).
+/// Same tiny server, but it echoes every `X-Forwarded-Proto`
+/// value it received (R3N-17: `headers.get` returns only the first
+/// value, so a duplicated header with the right scheme first would
+/// pass the old test). The body is the comma-joined list, so the
+/// test asserting exactly `https` (or `http`) proves the proxy sent
+/// one value, the listener's scheme.
 const ECHO_PROTO_PY: &str = r#"
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 class H(BaseHTTPRequestHandler):
     def do_GET(self):
-        body = self.headers.get("X-Forwarded-Proto", "missing").encode()
+        body = ",".join(self.headers.get_all("X-Forwarded-Proto", [])).encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
         self.send_header("Content-Length", str(len(body)))
@@ -282,10 +369,79 @@ class H(BaseHTTPRequestHandler):
 HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 "#;
 
+/// Same idea for `X-Forwarded-For` (M-33): echoes every value, so
+/// the test proves the proxy replaced the client's value instead of
+/// appending its own after it.
+const ECHO_XFF_PY: &str = r#"
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = ",".join(self.headers.get_all("X-Forwarded-For", [])).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+"#;
+
+/// Echo server for the `Connection` hop-by-hop test (M-34). The
+/// body reports whether the upstream received `X-Client-Hop`
+/// (named by the client's `Connection` header), and the response
+/// itself carries `Connection: X-Upstream-Hop` plus that header, so
+/// the test proves the proxy strips the named field in both
+/// directions.
+const ECHO_HOP_PY: &str = r#"
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        seen = ",".join(self.headers.get_all("X-Client-Hop", []))
+        body = ("x-client-hop:" + seen).encode() if seen else b"x-client-hop:absent"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "X-Upstream-Hop")
+        self.send_header("X-Upstream-Hop", "upstream-secret")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+"#;
+
+/// Upstream that accepts a request and never answers (R3N-7): it
+/// reads the request line and headers, then sleeps, so a proxied
+/// request is still in flight when `proxy.stop` runs and the stop
+/// must cancel it instead of reporting success with the socket
+/// still open.
+const HANG_PY: &str = r#"
+import sys, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        time.sleep(30)
+
+    def log_message(self, *a):
+        pass
+
+HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+"#;
+
 #[tokio::test]
 async fn proxy_http_routes_start_stop_and_serve() {
-    let base = std::env::temp_dir().join(format!("herd-proxy-pr1-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
+    let guard = TempDirGuard::new("herd-proxy-pr1-test");
+    let base = guard.path();
     let config_dir = base.join("config");
     fs::create_dir_all(&config_dir).unwrap();
 
@@ -521,7 +677,6 @@ async fn proxy_http_routes_start_stop_and_serve() {
     client.ok("services.remove", json!({"name": "dotsvc"})).await;
 
     client.ok("services.stop", json!({"name": "api"})).await;
-    fs::remove_dir_all(base).unwrap();
 }
 
 /// R2B-2: the proxy replaces `X-Forwarded-Proto`, it does not
@@ -531,8 +686,8 @@ async fn proxy_http_routes_start_stop_and_serve() {
 /// `get` returned the client's value first.
 #[tokio::test]
 async fn x_forwarded_proto_is_replaced_not_appended() {
-    let base = std::env::temp_dir().join(format!("herd-proxy-pr1-xfp-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
+    let guard = TempDirGuard::new("herd-proxy-pr1-xfp-test");
+    let base = guard.path();
     let config_dir = base.join("config");
     fs::create_dir_all(&config_dir).unwrap();
     let api = fs::canonicalize({
@@ -559,7 +714,6 @@ async fn x_forwarded_proto_is_replaced_not_appended() {
     if herd_daemon::runtimes::find_program("openssl", &herd_daemon::runtimes::path_dirs()).is_none()
     {
         eprintln!("skipping x-forwarded-proto test: openssl not found");
-        let _ = fs::remove_dir_all(&base);
         return;
     }
 
@@ -597,7 +751,9 @@ async fn x_forwarded_proto_is_replaced_not_appended() {
     let tls_config = tls_client_config(&config_dir.join("certs").join("ca.crt"));
 
     // Spoofed `http` on the TLS listener: the upstream must see
-    // the listener's `https`, not the client's value.
+    // the listener's `https`, not the client's value. The echo
+    // server joins *all* values, so exactly one value is proven,
+    // not just that the first one is right (R3N-17).
     let (code, body) =
         https_get_with_header(&tls_config, tls_port, "api.test", "/", "X-Forwarded-Proto: http")
             .await;
@@ -611,5 +767,156 @@ async fn x_forwarded_proto_is_replaced_not_appended() {
 
     client.ok("proxy.stop", json!({})).await;
     client.ok("services.stop", json!({"name": "api"})).await;
-    fs::remove_dir_all(base).unwrap();
+}
+
+/// Start a daemon with one linked `api` project whose upstream runs
+/// `upstream_py`, and a proxy on reserved ports. Returns the
+/// temp-dir guard (the caller keeps it alive for the test), the RPC
+/// client, and the HTTP/TLS proxy ports. The caller stops the proxy
+/// and the service at the end, like the tests above.
+async fn start_proxy_with_upstream(upstream_py: &str) -> (TempDirGuard, Client, u16, u16) {
+    let guard = TempDirGuard::new("herd-proxy-pr1-echo-test");
+    let base = guard.path();
+    let config_dir = base.join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    let api = fs::canonicalize({
+        fs::create_dir_all(base.join("api")).unwrap();
+        fs::write(base.join("api").join("package.json"), "{}").unwrap();
+        base.join("api")
+    })
+    .unwrap();
+    fs::write(api.join("upstream.py"), upstream_py).unwrap();
+
+    let state = DaemonState::load(&config_dir).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let serve_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        serve(listener, serve_state, "test-token".to_string()).await.unwrap();
+    });
+    let mut client = Client::connect(port).await;
+    client.ok("projects.link", json!({"path": api, "domain": "api"})).await;
+
+    let upstream_port = free_port().await;
+    client
+        .ok(
+            "services.create",
+            json!({
+                "name": "api",
+                "command": PYTHON,
+                "args": ["upstream.py", upstream_port.to_string()],
+                "port": upstream_port,
+                "workdir": api,
+            }),
+        )
+        .await;
+    let started = client.ok("services.start", json!({"name": "api"})).await;
+    assert_eq!(started["status"], "running");
+    wait_for_tcp(upstream_port).await;
+
+    let proxy_reservation = reserve_port().await;
+    let tls_reservation = reserve_port().await;
+    let proxy_port = proxy_reservation.local_addr().unwrap().port();
+    let tls_port = tls_reservation.local_addr().unwrap().port();
+    assert_ne!(proxy_port, tls_port, "reserved HTTP and TLS ports must differ");
+    drop(proxy_reservation);
+    drop(tls_reservation);
+    let started = client.ok("proxy.start", json!({"port": proxy_port, "tls_port": tls_port})).await;
+    assert_eq!(started["running"], true);
+    (guard, client, proxy_port, tls_port)
+}
+
+/// M-33: the proxy replaces `X-Forwarded-For`, it does not append
+/// to the client's value. A client that sends a spoofed address
+/// must still see the upstream report exactly `127.0.0.1`; before
+/// the fix the upstream's `get_all` returned the client's value
+/// first (`203.0.113.7,127.0.0.1`).
+#[tokio::test]
+async fn x_forwarded_for_is_replaced_not_appended() {
+    let (_guard, mut client, proxy_port, _tls_port) = start_proxy_with_upstream(ECHO_XFF_PY).await;
+    let (code, body) =
+        http_get_with_header(proxy_port, "api.test", "/", "X-Forwarded-For: 203.0.113.7").await;
+    assert_eq!(code, 200);
+    assert_eq!(
+        body, "127.0.0.1",
+        "upstream should see exactly one x-forwarded-for: 127.0.0.1, got {body}"
+    );
+    // No client value either: the proxy still sets exactly one.
+    let (code, body) = http_get(proxy_port, "api.test", "/").await;
+    assert_eq!(code, 200);
+    assert_eq!(
+        body, "127.0.0.1",
+        "upstream should see exactly one x-forwarded-for: 127.0.0.1, got {body}"
+    );
+    client.ok("proxy.stop", json!({})).await;
+    client.ok("services.stop", json!({"name": "api"})).await;
+}
+
+/// M-34: fields named by a `Connection` header are hop-by-hop and
+/// must be stripped in both directions. The client names
+/// `X-Client-Hop` in its `Connection` header, so the upstream must
+/// never receive it; the upstream names `X-Upstream-Hop` in its
+/// `Connection` header, so the client must never receive it.
+#[tokio::test]
+async fn connection_named_fields_are_stripped_both_ways() {
+    let (_guard, mut client, proxy_port, _tls_port) = start_proxy_with_upstream(ECHO_HOP_PY).await;
+    let (code, headers, body) = http_get_full(
+        proxy_port,
+        "api.test",
+        "/",
+        &["Connection: X-Client-Hop", "X-Client-Hop: client-secret"],
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(
+        body, "x-client-hop:absent",
+        "upstream received the hop-by-hop request field: {body}"
+    );
+    assert!(
+        !headers.iter().any(|(name, _)| name == "x-upstream-hop"),
+        "response leaked the hop-by-hop field: {headers:?}"
+    );
+    // A normal (non-hop-by-hop) response header still passes.
+    assert!(
+        headers
+            .iter()
+            .any(|(name, value)| name == "content-type" && value.starts_with("text/plain")),
+        "expected content-type in response headers: {headers:?}"
+    );
+    client.ok("proxy.stop", json!({})).await;
+    client.ok("services.stop", json!({"name": "api"})).await;
+}
+
+/// R3N-7: `proxy.stop` waits for a hung upstream connection to be
+/// cancelled instead of reporting success while its socket is still
+/// open. The upstream never answers, so the request is still in
+/// flight when stop runs: stop takes the 5 s grace, then the
+/// connection must be closed by the time it returns.
+#[tokio::test]
+async fn proxy_stop_waits_for_hung_upstream_connection() {
+    let (_guard, mut client, proxy_port, _tls_port) = start_proxy_with_upstream(HANG_PY).await;
+    // One request that never gets an answer, on its own task so the
+    // test can keep driving the RPC client while it is in flight.
+    // Reads one byte: EOF (Ok(0)) is the socket closing.
+    let hung = tokio::spawn(async move {
+        let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: api.test\r\nConnection: keep-alive\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 1];
+        stream.read(&mut buf).await
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let start = std::time::Instant::now();
+    let stopped = client.ok("proxy.stop", json!({})).await;
+    assert_eq!(stopped["running"], false);
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(15), "proxy.stop took {elapsed:?} with a hung upstream");
+    let closed = tokio::time::timeout(Duration::from_secs(2), hung).await;
+    assert!(
+        matches!(closed, Ok(Ok(Ok(0)))),
+        "in-flight request was still open 2s after proxy.stop returned: {closed:?}"
+    );
+    client.ok("services.stop", json!({"name": "api"})).await;
 }

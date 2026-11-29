@@ -73,11 +73,6 @@ async fn desktop_commands_against_real_daemon() {
     std::fs::write(demo.join("Cargo.toml"), "[package]\nname = \"demo-app\"\n").unwrap();
     let demo_str = demo.to_string_lossy().to_string();
 
-    // Best-effort cleanup of leftovers from an earlier aborted run.
-    let _ = client::call("projects.unlink", json!({"path": demo_str})).await;
-    let _ = client::call("projects.unpark", json!({"path": demo_str})).await;
-    let _ = client::call("services.remove", json!({"name": "smoke-sleep"})).await;
-
     // Start the daemon through the Tauri command under test.
     // The guard kills the daemon if any later assertion panics,
     // so a failed run never leaves a daemon behind on port 47831.
@@ -88,6 +83,19 @@ async fn desktop_commands_against_real_daemon() {
     let status = daemon_status().await.expect("daemon did not answer after start");
     assert_eq!(status["protocol"], "1.6");
     assert_eq!(status["status"], "running");
+
+    // Best-effort cleanup of leftovers from an earlier aborted run.
+    // This must run AFTER start_daemon: before it, no daemon is
+    // listening (the assert at the top of the test proves it), so
+    // these calls could never reach one and their errors were
+    // discarded while the leftovers stayed behind; a parked
+    // demo-app then made the next run fail at park_project with
+    // "already parked". Stop the sleeper first: services.remove
+    // refuses a running service.
+    let _ = client::call("services.stop", json!({"name": "smoke-sleep"})).await;
+    let _ = client::call("services.remove", json!({"name": "smoke-sleep"})).await;
+    let _ = client::call("projects.unlink", json!({"path": demo_str})).await;
+    let _ = client::call("projects.unpark", json!({"path": demo_str})).await;
 
     // Scan finds the throwaway project. A bare scan does not put the
     // project in projects.list: the daemon only lists projects under

@@ -240,13 +240,13 @@ h1 { font-size: 30px; font-weight: 800; letter-spacing: -0.5px; margin: 0; }
 .env-row small { font-size: 12px; color: var(--ink-muted); }
 
 /* ---------- tables ---------- */
-.table-wrap { border: 2px solid var(--ink); border-radius: 4px; background: var(--surface); overflow: hidden; margin-bottom: 16px; }
+.table-wrap { border: 2px solid var(--ink); border-radius: 4px; background: var(--surface); overflow-x: auto; margin-bottom: 16px; }
 .data-table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .data-table th {
   text-align: left; font: 500 11px 'IBM Plex Mono', monospace; letter-spacing: 0.08em;
   color: var(--ink-muted); padding: 11px 16px; border-bottom: 2px solid var(--ink);
 }
-.data-table td { padding: 12px 16px; border-bottom: 1px solid var(--row-line); vertical-align: middle; }
+.data-table td { padding: 12px 16px; border-bottom: 1px solid var(--row-line); vertical-align: middle; overflow-wrap: anywhere; }
 .data-table tr:last-child td { border-bottom: 0; }
 .data-table td strong { font-weight: 700; }
 .mono-cell { font: 400 12px 'IBM Plex Mono', monospace; color: var(--ink-muted); word-break: break-all; }

@@ -26,7 +26,7 @@ use hickory_proto::{
 };
 use hickory_resolver::{
     TokioResolver,
-    config::{ConnectionConfig, NameServerConfig, ResolverConfig},
+    config::{ConnectionConfig, NameServerConfig, ResolveHosts, ResolverConfig},
     net::{DnsError, NetError, runtime::TokioRuntimeProvider},
 };
 use hickory_server::{
@@ -101,6 +101,9 @@ async fn free_port() -> u16 {
 
 /// A DNS client pointed at 127.0.0.1:`port`, TCP only: the sandbox
 /// blocks UDP sendto, so a UDP client would always time out here.
+/// The hosts file is never consulted: a hosts entry for a test
+/// name would make a positive assertion pass without ever
+/// querying the daemon's listener.
 fn dns_client(port: u16) -> TokioResolver {
     let mut connection = ConnectionConfig::tcp();
     connection.port = port;
@@ -109,7 +112,9 @@ fn dns_client(port: u16) -> TokioResolver {
         true,
         vec![connection],
     )]);
-    TokioResolver::builder_with_config(config, TokioRuntimeProvider::default()).build().unwrap()
+    let mut builder = TokioResolver::builder_with_config(config, TokioRuntimeProvider::default());
+    builder.options_mut().use_hosts_file = ResolveHosts::Never;
+    builder.build().unwrap()
 }
 
 /// The fake upstream: answers `example.com` A with a fixed IP,
@@ -519,15 +524,31 @@ async fn live_install_uninstall(client: &mut Client) {
 
 /// Whether a failed `dns.install` still mutated the host resolver.
 /// On Linux the registration (`resolvectl dns` + `resolvectl
-/// domain`) runs before `verify_resolver_registration`, so only a
+/// domain`) runs before `verify_resolver_registration`, so a
 /// verification failure proves a mutation happened after the
-/// install reported an error: every earlier failure (missing
-/// resolvectl/`ip`, no privilege, unwritable /etc/resolver)
-/// happens before any registration. A successful install always
-/// mutated; the caller records that separately.
+/// install reported an error, and so does a failure at the
+/// `resolvectl domain` step: the `resolvectl dns` step already
+/// ran and changed the link settings. Every earlier failure
+/// (missing resolvectl/`ip`, no privilege, unwritable
+/// /etc/resolver, or a failure at the `resolvectl dns` step
+/// itself) happens before any registration. A successful install
+/// always mutated; the caller records that separately.
 fn install_error_after_mutation(message: &str) -> bool {
     message.contains("cannot verify the resolver registration")
         || message.contains("did not report the registration back")
+        || domain_step_failed_after_dns_step(message)
+}
+
+/// True when a failed install got past `resolvectl dns` and
+/// failed at `resolvectl domain`: the dns step already mutated
+/// the link settings, so the resolver may be registered. The
+/// domain-step error names only the domain command; the
+/// dns-step error names the dns command too (in its own
+/// failure text and in the combined recovery command), so a
+/// message naming the dns command is a pre-mutation failure.
+fn domain_step_failed_after_dns_step(message: &str) -> bool {
+    message.contains("resolvectl domain herd-dns ~test")
+        && !message.contains("resolvectl dns herd-dns 127.0.0.1")
 }
 
 /// Whether a live install outcome means the resolver may be
@@ -608,6 +629,19 @@ fn install_error_after_mutation_only_matches_verification_failures() {
     assert!(install_error_after_mutation(
         "resolvectl did not report the registration back (dns: \"Link 2 (herd-dns):\", domain: \"\"); inspect it with `resolvectl dns herd-dns`"
     ));
+    // A failure at the `resolvectl domain` step also means the
+    // `resolvectl dns` step already ran and mutated the link.
+    assert!(install_error_after_mutation(
+        "resolvectl domain herd-dns ~test failed: exit status 1. Registration needs privilege: run as root, or run `sudo resolvectl domain herd-dns ~test` yourself"
+    ));
+    // A failure at the `resolvectl dns` step itself is still
+    // pre-mutation: nothing was registered yet. The dns-step
+    // error names the dns command (in its failure text and in
+    // the combined recovery command), which is what keeps it
+    // out of the domain-step match.
+    assert!(!install_error_after_mutation(
+        "resolvectl dns herd-dns 127.0.0.1 failed: exit status 1. Registration needs privilege: run as root, or run `sudo resolvectl dns herd-dns 127.0.0.1 && sudo resolvectl domain herd-dns ~test` yourself"
+    ));
     // Every earlier failure happens before any registration.
     assert!(!install_error_after_mutation("systemd-resolved (resolvectl) was not found"));
     assert!(!install_error_after_mutation("`ip` (iproute2) was not found on this machine"));
@@ -618,6 +652,33 @@ fn install_error_after_mutation_only_matches_verification_failures() {
         "Registration needs an elevated PowerShell: run PowerShell as Administrator"
     ));
     assert!(!install_error_after_mutation("something else went wrong"));
+}
+
+#[test]
+fn install_failed_at_domain_step_still_requires_uninstall() {
+    // A failure at the domain step means the dns step already
+    // mutated the host resolver, so an uninstall error after it
+    // must fail the test instead of being accepted as "nothing
+    // was ever registered".
+    let mutated = live_install_mutated(
+        false,
+        Some(
+            "resolvectl domain herd-dns ~test failed: exit status 1. Registration needs privilege: run as root, or run `sudo resolvectl domain herd-dns ~test` yourself",
+        ),
+    );
+    assert!(mutated, "a domain-step failure means the dns step already ran");
+    let err = check_live_uninstall(mutated, Some("resolvectl revert failed")).unwrap_err();
+    assert!(err.contains("left behind"), "{err}");
+    // The same uninstall error after a dns-step failure is
+    // still fine: nothing was registered yet.
+    let mutated = live_install_mutated(
+        false,
+        Some(
+            "resolvectl dns herd-dns 127.0.0.1 failed: exit status 1. Registration needs privilege: run as root, or run `sudo resolvectl dns herd-dns 127.0.0.1 && sudo resolvectl domain herd-dns ~test` yourself",
+        ),
+    );
+    assert!(!mutated);
+    assert!(check_live_uninstall(mutated, Some("resolvectl was not found")).is_ok());
 }
 
 #[test]

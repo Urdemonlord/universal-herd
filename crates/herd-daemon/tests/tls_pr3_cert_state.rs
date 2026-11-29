@@ -8,7 +8,11 @@
 //! under `certs/`) keeps working. The in-memory state rolls back via
 //! `StateStore::apply`, so the file pair is what decides the verdict.
 
-use herd_daemon::{DaemonState, serve};
+use herd_daemon::{
+    DaemonState,
+    certs::{leaf_crt_path, leaf_key_path},
+    serve,
+};
 use herd_protocol::{Request, Response};
 use serde_json::{Value, json};
 use std::{fs, sync::Arc};
@@ -190,8 +194,8 @@ async fn unsecure_failure_preserves_certificate_files() {
     }
     let mut fx = Fixture::start("unsecure").await;
     let certs = fx.config_dir.join("certs");
-    let key_before = fs::read(certs.join("myapp.test.key")).unwrap();
-    let crt_before = fs::read(certs.join("myapp.test.crt")).unwrap();
+    let key_before = fs::read(leaf_key_path(&certs, "myapp.test")).unwrap();
+    let crt_before = fs::read(leaf_crt_path(&certs, "myapp.test")).unwrap();
 
     let saved = fx.break_state_save();
     assert_eq!(
@@ -200,8 +204,8 @@ async fn unsecure_failure_preserves_certificate_files() {
     );
     // The files must survive the failed save: the record is still
     // there, so `domains.list` must still report the domain secured.
-    assert_eq!(fs::read(certs.join("myapp.test.key")).unwrap(), key_before);
-    assert_eq!(fs::read(certs.join("myapp.test.crt")).unwrap(), crt_before);
+    assert_eq!(fs::read(leaf_key_path(&certs, "myapp.test")).unwrap(), key_before);
+    assert_eq!(fs::read(leaf_crt_path(&certs, "myapp.test")).unwrap(), crt_before);
     let listed = fx.client.ok("domains.list", json!({})).await;
     let domain =
         listed["domains"].as_array().unwrap().iter().find(|d| d["domain"] == "myapp.test").unwrap();
@@ -213,8 +217,8 @@ async fn unsecure_failure_preserves_certificate_files() {
         fx.client.ok("domains.unsecure", json!({"domain": "myapp.test"})).await["secured"],
         false
     );
-    assert!(!certs.join("myapp.test.key").exists());
-    assert!(!certs.join("myapp.test.crt").exists());
+    assert!(!leaf_key_path(&certs, "myapp.test").exists());
+    assert!(!leaf_crt_path(&certs, "myapp.test").exists());
 }
 
 /// #2: a re-secure whose record save fails must leave the previous
@@ -226,15 +230,15 @@ async fn resecure_failure_preserves_previous_certificate() {
     }
     let mut fx = Fixture::start("resecure").await;
     let certs = fx.config_dir.join("certs");
-    let key_before = fs::read(certs.join("myapp.test.key")).unwrap();
-    let crt_before = fs::read(certs.join("myapp.test.crt")).unwrap();
+    let key_before = fs::read(leaf_key_path(&certs, "myapp.test")).unwrap();
+    let crt_before = fs::read(leaf_crt_path(&certs, "myapp.test")).unwrap();
 
     let saved = fx.break_state_save();
     assert_eq!(fx.client.err_code("domains.secure", json!({"domain": "myapp.test"})).await, -32010);
     // The previous pair must be byte-identical: it was working before
     // the call, and the failed re-secure must not destroy it.
-    assert_eq!(fs::read(certs.join("myapp.test.key")).unwrap(), key_before);
-    assert_eq!(fs::read(certs.join("myapp.test.crt")).unwrap(), crt_before);
+    assert_eq!(fs::read(leaf_key_path(&certs, "myapp.test")).unwrap(), key_before);
+    assert_eq!(fs::read(leaf_crt_path(&certs, "myapp.test")).unwrap(), crt_before);
     let listed = fx.client.ok("domains.list", json!({})).await;
     let domain =
         listed["domains"].as_array().unwrap().iter().find(|d| d["domain"] == "myapp.test").unwrap();
@@ -243,6 +247,6 @@ async fn resecure_failure_preserves_previous_certificate() {
     // Repair the state file: the retry now succeeds with a fresh pair.
     fx.repair_state_save(&saved);
     fx.client.ok("domains.secure", json!({"domain": "myapp.test"})).await;
-    assert_ne!(fs::read(certs.join("myapp.test.key")).unwrap(), key_before);
-    assert_ne!(fs::read(certs.join("myapp.test.crt")).unwrap(), crt_before);
+    assert_ne!(fs::read(leaf_key_path(&certs, "myapp.test")).unwrap(), key_before);
+    assert_ne!(fs::read(leaf_crt_path(&certs, "myapp.test")).unwrap(), crt_before);
 }

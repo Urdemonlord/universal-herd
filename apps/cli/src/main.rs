@@ -151,8 +151,12 @@ enum ProxyCommand {
 enum TrustCommand {
     /// Install the Herd local CA into the system trust store, so
     /// browsers accept https://name.test without a warning. Asks
-    /// for confirmation first; --yes skips the prompt. Needs
-    /// privilege (root/sudo, or an elevated shell on Windows).
+    /// for confirmation first; --yes skips the prompt. This only
+    /// sends an RPC to the running daemon: it is the daemon that
+    /// needs privilege (root/sudo, or an elevated shell on
+    /// Windows), and running this command with sudo does not
+    /// elevate it. If the daemon lacks privilege it fails with
+    /// the exact privileged command to run instead.
     Install {
         /// Skip the confirmation prompt.
         #[arg(long)]
@@ -414,7 +418,6 @@ fn confirm_trust(action: &str, yes: bool) -> Result<bool> {
         return Ok(true);
     }
     let config_dir = herd_daemon::config_dir()?;
-    let ca = herd_daemon::certs::ca_crt_path(&herd_daemon::certs::certs_dir(&config_dir));
     let store = if cfg!(target_os = "linux") {
         "/usr/local/share/ca-certificates/herd-ca.crt (Debian/Ubuntu CA store)"
     } else if cfg!(target_os = "macos") {
@@ -426,7 +429,20 @@ fn confirm_trust(action: &str, yes: bool) -> Result<bool> {
     };
     let (verb, direction) =
         if action == "install" { ("Install", "into") } else { ("Remove", "from") };
-    println!("{verb} the Herd local CA ({}) {direction} {store}?", ca.display());
+    if action == "install" {
+        let ca = herd_daemon::certs::ca_crt_path(&herd_daemon::certs::certs_dir(&config_dir));
+        println!("{verb} the Herd local CA ({}) {direction} {store}?", ca.display());
+    } else {
+        // No CA path here: uninstall removes whatever Herd CA the
+        // store holds, selected by the store itself (by subject on
+        // Windows, which ignores the config dir entirely). The CA
+        // file in the current config dir may be a newer one, so
+        // naming it would promise the wrong certificate.
+        println!("{verb} the Herd local CA {direction} {store}?");
+        println!(
+            "The entry removed is the Herd CA the store holds, not necessarily the CA file in the current config dir."
+        );
+    }
     println!(
         "This changes what your system and browsers trust. Type y to continue, anything else aborts."
     );

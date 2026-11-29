@@ -39,7 +39,7 @@ use hickory_proto::{
 };
 use hickory_resolver::{
     TokioResolver,
-    config::{ConnectionConfig, NameServerConfig, ResolverConfig},
+    config::{ConnectionConfig, NameServerConfig, ResolveHosts, ResolverConfig},
     net::{DnsError, NetError, runtime::TokioRuntimeProvider},
 };
 use hickory_server::{
@@ -141,7 +141,11 @@ pub fn system_upstream() -> Option<IpAddr> {
 
 /// Build the upstream forwarder: TCP only, 2s timeout, 1 attempt.
 /// The port is carried on the connection config, so a test can
-/// point the forwarder at a fake upstream on a high port.
+/// point the forwarder at a fake upstream on a high port. The
+/// hosts file is never consulted: a hosts entry for a forwarded
+/// name would otherwise override the upstream answer, and the
+/// doctor's direct probe (which uses this forwarder) could
+/// report `ok` without ever querying the Herd server.
 pub fn build_forwarder(upstream: IpAddr, upstream_port: u16) -> Result<TokioResolver, String> {
     let mut connection = ConnectionConfig::tcp();
     connection.port = upstream_port;
@@ -153,6 +157,7 @@ pub fn build_forwarder(upstream: IpAddr, upstream_port: u16) -> Result<TokioReso
     let mut builder = TokioResolver::builder_with_config(config, TokioRuntimeProvider::default());
     builder.options_mut().timeout = UPSTREAM_TIMEOUT;
     builder.options_mut().attempts = UPSTREAM_ATTEMPTS;
+    builder.options_mut().use_hosts_file = ResolveHosts::Never;
     builder.build().map_err(|error| format!("cannot build DNS forwarder: {error}"))
 }
 
@@ -164,6 +169,7 @@ pub fn build_forwarder(upstream: IpAddr, upstream_port: u16) -> Result<TokioReso
 pub struct HerdDnsHandler {
     daemon: Arc<DaemonState>,
     resolver: Arc<TokioResolver>,
+    inflight: Arc<InflightTracker>,
 }
 
 #[async_trait]
@@ -173,6 +179,10 @@ impl RequestHandler for HerdDnsHandler {
         request: &Request,
         response_handler: R,
     ) -> ResponseInfo {
+        // Counted from entry to exit, so `DnsHandle::stop`
+        // can drain queries already accepted (see
+        // `InflightTracker`).
+        let _inflight = self.inflight.enter();
         let builder = MessageResponseBuilder::from_message_request(request);
         let metadata = Metadata::response_from_request(&request.metadata);
         let Some(query) = request.queries.queries().first() else {
@@ -306,6 +316,66 @@ async fn send<'a, R: ResponseHandler>(
     }
 }
 
+/// How long `DnsHandle::stop` waits for queries already
+/// accepted before giving up and letting the server task end.
+/// The forwarder upstream timeout is 2s, so a forwarded query
+/// in flight should finish inside this window; a query still
+/// running after it is cut off by the shutdown anyway (see
+/// `DnsHandle::stop`).
+pub const DNS_STOP_DRAIN: Duration = Duration::from_secs(2);
+
+/// In-flight DNS queries accepted by the handler. The handler
+/// increments the count on entry and decrements it on exit, so
+/// `DnsHandle::stop` can wait for queries it already accepted
+/// instead of reporting stopped while one is still being
+/// answered.
+struct InflightTracker {
+    count: std::sync::Mutex<usize>,
+    empty: tokio::sync::Notify,
+}
+
+impl InflightTracker {
+    fn new() -> Self {
+        Self { count: std::sync::Mutex::new(0), empty: tokio::sync::Notify::new() }
+    }
+
+    fn enter(self: &Arc<Self>) -> InflightGuard {
+        *self.count.lock().unwrap() += 1;
+        InflightGuard { tracker: Arc::clone(self) }
+    }
+
+    async fn wait_empty(&self, deadline: Duration) {
+        let start = std::time::Instant::now();
+        loop {
+            if *self.count.lock().unwrap() == 0 {
+                return;
+            }
+            let remaining = deadline.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return;
+            }
+            tokio::select! {
+                () = self.empty.notified() => {}
+                () = tokio::time::sleep(remaining) => return,
+            }
+        }
+    }
+}
+
+struct InflightGuard {
+    tracker: Arc<InflightTracker>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        let mut count = self.tracker.count.lock().unwrap();
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.tracker.empty.notify_waiters();
+        }
+    }
+}
+
 /// A running DNS server: its port, start time, upstream, the
 /// shutdown token, and the server task. Stopping cancels the
 /// token and waits for `block_until_done` to finish, so no query
@@ -315,6 +385,7 @@ pub struct DnsHandle {
     pub started_at: SystemTime,
     pub upstream: IpAddr,
     pub upstream_port: u16,
+    inflight: Arc<InflightTracker>,
     shutdown: CancellationToken,
     task: JoinHandle<()>,
 }
@@ -328,8 +399,21 @@ impl DnsHandle {
         self.task.is_finished()
     }
 
+    /// Stop the server: cancel the shutdown token (no new
+    /// accepts), wait up to `DNS_STOP_DRAIN` for queries already
+    /// accepted to finish, then wait for the server task. The
+    /// drain is best-effort, not a guarantee: hickory 0.26.3
+    /// drops its per-socket `JoinSet` when the accept loop exits
+    /// on shutdown, which aborts a forwarded query still
+    /// waiting on its upstream at that moment, so a slow
+    /// upstream can still lose its answer even inside the
+    /// deadline. What the drain does buy is the window itself:
+    /// a query that completes inside it is answered before the
+    /// task is awaited, and `stop` never returns early while
+    /// one is still running.
     pub async fn stop(self) {
         self.shutdown.cancel();
+        self.inflight.wait_empty(DNS_STOP_DRAIN).await;
         let _ = self.task.await;
     }
 }
@@ -353,7 +437,9 @@ pub async fn start_dns(
     upstream_port: u16,
 ) -> Result<DnsHandle, String> {
     let resolver = Arc::new(build_forwarder(upstream, upstream_port)?);
-    let handler = HerdDnsHandler { daemon: Arc::clone(&state), resolver };
+    let inflight = Arc::new(InflightTracker::new());
+    let handler =
+        HerdDnsHandler { daemon: Arc::clone(&state), resolver, inflight: Arc::clone(&inflight) };
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), port);
     let udp = UdpSocket::bind(addr).await.map_err(|error| {
         let owner = port_owner(port).map(|name| format!(" (owned by {name})")).unwrap_or_default();
@@ -372,7 +458,15 @@ pub async fn start_dns(
             warn!(%error, "dns server ended with error");
         }
     });
-    Ok(DnsHandle { port, started_at: SystemTime::now(), upstream, upstream_port, shutdown, task })
+    Ok(DnsHandle {
+        port,
+        started_at: SystemTime::now(),
+        upstream,
+        upstream_port,
+        inflight,
+        shutdown,
+        task,
+    })
 }
 
 /// How the OS resolver was registered, for `dns.install` replies.
@@ -566,7 +660,7 @@ pub fn install_resolver() -> Result<(ResolverMethod, String), String> {
         if let Err(error) = std::fs::create_dir_all(dir) {
             return Err(format!(
                 "cannot create /etc/resolver: {error}. Registration needs privilege: run as root, \
-                or run `sudo mkdir -p /etc/resolver && sudo sh -c 'printf \"nameserver 127.0.0.1\\n\" > /etc/resolver/test'` yourself"
+                or run `sudo mkdir -p /etc/resolver && sudo sh -c 'printf \"nameserver 127.0.0.1\\n# managed by Herd\\n\" > /etc/resolver/test'` yourself"
             ));
         }
         // Never overwrite a resolver file that belongs to
@@ -590,10 +684,14 @@ pub fn install_resolver() -> Result<(ResolverMethod, String), String> {
                 ));
             }
         }
-        if let Err(error) = std::fs::write(&path, "nameserver 127.0.0.1\n") {
+        // The marker line is what makes this file Herd's: a
+        // foreign file that happens to contain the same
+        // nameserver is never overwritten or deleted (see
+        // `resolver_file_is_herd`).
+        if let Err(error) = std::fs::write(&path, RESOLVER_FILE_CONTENTS) {
             return Err(format!(
                 "cannot write /etc/resolver/test: {error}. Registration needs privilege: run as root, \
-                or run `sudo mkdir -p /etc/resolver && sudo sh -c 'printf \"nameserver 127.0.0.1\\n\" > /etc/resolver/test'` yourself"
+                or run `sudo mkdir -p /etc/resolver && sudo sh -c 'printf \"nameserver 127.0.0.1\\n# managed by Herd\\n\" > /etc/resolver/test'` yourself"
             ));
         }
         // Best effort: nudge mDNSResponder to re-read /etc/resolver.
@@ -824,42 +922,98 @@ fn classify_resolver_file_read(
     }
 }
 
+/// Marker line Herd writes into `/etc/resolver/test` when it
+/// installs the macOS resolver registration. Ownership is
+/// decided by this marker, never by the nameserver alone: an
+/// admin may legitimately run another DNS service on
+/// 127.0.0.1, and a file without the marker belongs to that
+/// service even if it contains the same nameserver line.
+#[cfg(any(test, target_os = "macos"))]
+const RESOLVER_FILE_MARKER: &str = "# managed by Herd";
+
+/// Contents Herd writes to `/etc/resolver/test` on macOS: the
+/// nameserver line plus the ownership marker.
+#[cfg(any(test, target_os = "macos"))]
+const RESOLVER_FILE_CONTENTS: &str = "nameserver 127.0.0.1\n# managed by Herd\n";
+
 /// True when an `/etc/resolver/test` file holds only Herd's own
 /// entry: every active line is `nameserver 127.0.0.1` (blank lines
-/// and comments ignored). A file with any other nameserver, or any
-/// other directive, belongs to another resolver and must never be
-/// overwritten or deleted by Herd. Pure over the text so it is
-/// unit-testable without the file.
+/// and other comments ignored) and the ownership marker is
+/// present. A file with any other nameserver, or any other
+/// directive, or without the marker, belongs to another resolver
+/// and must never be overwritten or deleted by Herd. A file Herd
+/// wrote before the marker existed is therefore treated as
+/// foreign too: install refuses to overwrite it, so it is never
+/// destroyed, it just has to be removed by hand first. Pure over
+/// the text so it is unit-testable without the file.
 #[cfg(any(test, target_os = "macos"))]
 fn resolver_file_is_herd(text: &str) -> bool {
     let mut saw_herd_line = false;
+    let mut saw_marker = false;
     for line in text.lines() {
         let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() {
             continue;
         }
-        if line == "nameserver 127.0.0.1" {
+        if line == RESOLVER_FILE_MARKER {
+            saw_marker = true;
+        } else if line.starts_with('#') {
+            continue;
+        } else if line == "nameserver 127.0.0.1" {
             saw_herd_line = true;
         } else {
             return false;
         }
     }
-    saw_herd_line
+    saw_herd_line && saw_marker
+}
+
+/// The effective port for a `nameserver` line in a resolver
+/// file: the nearest preceding `port` directive, or the first
+/// `port` directive after it when none precedes it, or the
+/// default DNS port 53 when the file has no `port` directive
+/// at all. A `port` directive is file-wide in the macOS
+/// resolver format, but associating it per nameserver keeps a
+/// file with several servers honest when one of them is
+/// overridden. Pure over the text so it is unit-testable
+/// without the file.
+#[cfg(any(test, target_os = "macos"))]
+fn resolver_file_nameserver_port(text: &str, nameserver_line: usize) -> u16 {
+    const DEFAULT_DNS_PORT_U16: u16 = 53;
+    let mut preceding: Option<u16> = None;
+    let mut following: Option<u16> = None;
+    for (index, line) in text.lines().enumerate() {
+        let mut fields = line.split_whitespace();
+        if fields.next() == Some("port")
+            && let Some(port) = fields.next().and_then(|value| value.parse::<u16>().ok())
+        {
+            if index < nameserver_line {
+                preceding = Some(port);
+            } else if following.is_none() {
+                following = Some(port);
+            }
+        }
+    }
+    preceding.or(following).unwrap_or(DEFAULT_DNS_PORT_U16)
 }
 
 /// True when an `/etc/resolver/test` file routes `.test` to this
 /// daemon: some active `nameserver` line names exactly
-/// `127.0.0.1`. A substring check is wrong: `127.0.0.10`
-/// contains `127.0.0.1`, and a commented-out line is not an
-/// active entry. Pure over the text so it is unit-testable
-/// without the file.
+/// `127.0.0.1` and its effective port is the default DNS port
+/// 53, where this daemon listens. A `port 5353` override routes
+/// the queries elsewhere, so the file does not point at Herd
+/// even though the address matches. A substring check is wrong:
+/// `127.0.0.10` contains `127.0.0.1`, and a commented-out line
+/// is not an active entry. Pure over the text so it is
+/// unit-testable without the file.
 #[cfg(any(test, target_os = "macos"))]
 fn resolver_file_routes_to_localhost(text: &str) -> bool {
-    text.lines().any(|line| {
+    text.lines().enumerate().any(|(index, line)| {
         let mut fields = line.split_whitespace();
         fields.next() == Some("nameserver")
             && fields.next().and_then(|value| value.parse::<IpAddr>().ok())
                 == Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)))
+            && resolver_file_nameserver_port(text, index) == 53
     })
 }
 
@@ -932,11 +1086,13 @@ fn probe_registration() -> (Check, String) {
 /// `unknown`, never a guessed yes.
 pub async fn doctor_report(state: &DaemonState) -> Value {
     let config_dir = state.config_dir().to_path_buf();
-    let (dns_running, dns_port) = {
+    let (dns_running, dns_port, dns_started_at) = {
         let slot = state.dns.lock().await;
         match slot.as_ref() {
-            Some(handle) if !handle.is_finished() => (true, Some(handle.port)),
-            _ => (false, None),
+            Some(handle) if !handle.is_finished() => {
+                (true, Some(handle.port), Some(handle.started_at))
+            }
+            _ => (false, None, None),
         }
     };
     let domains = answered_domains(state).await;
@@ -946,6 +1102,16 @@ pub async fn doctor_report(state: &DaemonState) -> Value {
     // Layer 1, DNS: does the daemon itself answer a linked name?
     let (direct_answer, direct_detail) =
         flatten_direct_probe(dns_running, dns_port, first_domain.clone()).await;
+    // The slot lock was released while the probe ran, so a
+    // `dns.stop` in between (and another resolver binding the
+    // same port and answering 127.0.0.1) could make the probe
+    // report `ok` for a listener that is not Herd's. Re-read
+    // the slot and only keep an `ok` when the same live handle
+    // (same `started_at`, not finished) is still there.
+    let (direct_answer, direct_detail) = {
+        let slot = state.dns.lock().await;
+        verify_direct_probe((direct_answer, direct_detail), dns_started_at, slot.as_ref())
+    };
 
     // Layer 1, registration: does the OS route .test to the daemon?
     let (registered, registration_detail) = tokio::task::spawn_blocking(probe_registration)
@@ -1023,6 +1189,44 @@ pub async fn doctor_report(state: &DaemonState) -> Value {
             "detail": ca_detail,
         },
     })
+}
+
+/// Re-check a direct-probe result against the DNS slot after
+/// the probe ran: only an `ok` from the same live handle that
+/// was probed (same `started_at`, not finished) stays `ok`.
+/// Any other outcome (the server stopped, restarted, or was
+/// replaced while the probe was in flight) downgrades an `ok`
+/// to `fail`, because the answer may have come from another
+/// listener on the same port. Non-`ok` results pass through
+/// unchanged: they already say the probe did not answer.
+/// Pure over the probe result and the slot, so it is
+/// unit-testable without a running server.
+fn verify_direct_probe(
+    probe: (&'static str, String),
+    probed_started_at: Option<SystemTime>,
+    current: Option<&DnsHandle>,
+) -> (&'static str, String) {
+    let (answer, detail) = probe;
+    if answer != "ok" {
+        return (answer, detail);
+    }
+    let Some(started_at) = probed_started_at else {
+        return (
+            "fail",
+            "the DNS server was not running when the probe started; the answer may have come from another listener"
+                .into(),
+        );
+    };
+    match current {
+        Some(handle) if !handle.is_finished() && handle.started_at == started_at => {
+            (answer, detail)
+        }
+        _ => (
+            "fail",
+            "the DNS server changed while the probe ran; the answer may have come from another listener"
+                .into(),
+        ),
+    }
 }
 
 /// Run the direct-answer probe against the running DNS server.
@@ -1152,18 +1356,37 @@ mod tests {
         assert!(resolver_file_routes_to_localhost("nameserver 127.0.0.1\n"));
         assert!(resolver_file_routes_to_localhost("nameserver 127.0.0.10\nnameserver 127.0.0.1\n"));
         assert!(resolver_file_routes_to_localhost("  nameserver 127.0.0.1 # local\n"));
+        // An explicit port 53 override still routes to Herd.
+        assert!(resolver_file_routes_to_localhost("nameserver 127.0.0.1\nport 53\n"));
+        assert!(resolver_file_routes_to_localhost("port 53\nnameserver 127.0.0.1\n"));
         // Lookalikes must not match: 127.0.0.10 is not 127.0.0.1,
         // and a commented-out line is not an active entry.
         assert!(!resolver_file_routes_to_localhost("nameserver 127.0.0.10\n"));
         assert!(!resolver_file_routes_to_localhost("# nameserver 127.0.0.1\n"));
         assert!(!resolver_file_routes_to_localhost("nameserver not-an-ip\n"));
         assert!(!resolver_file_routes_to_localhost(""));
+        // A port override sends the queries elsewhere, so the
+        // file does not point at Herd's port-53 listener even
+        // though the address matches.
+        assert!(!resolver_file_routes_to_localhost("nameserver 127.0.0.1\nport 5353\n"));
+        assert!(!resolver_file_routes_to_localhost("port 5353\nnameserver 127.0.0.1\n"));
+        assert!(!resolver_file_routes_to_localhost(
+            "nameserver 127.0.0.1\nnameserver 127.0.0.10\nport 5353\n"
+        ));
     }
 
     #[test]
     fn resolver_file_ownership_is_herd_only() {
-        assert!(resolver_file_is_herd("nameserver 127.0.0.1\n"));
-        assert!(resolver_file_is_herd("# herd\nnameserver 127.0.0.1\n"));
+        // Only a file Herd wrote (nameserver line plus the
+        // ownership marker) counts as Herd's.
+        assert!(resolver_file_is_herd(RESOLVER_FILE_CONTENTS));
+        assert!(resolver_file_is_herd("# managed by Herd\nnameserver 127.0.0.1\n"));
+        assert!(resolver_file_is_herd("# herd\nnameserver 127.0.0.1\n# managed by Herd\n"));
+        // The same nameserver without the marker is foreign:
+        // another DNS service may legitimately listen on
+        // 127.0.0.1, and uninstall must never delete its file.
+        assert!(!resolver_file_is_herd("nameserver 127.0.0.1\n"));
+        assert!(!resolver_file_is_herd("# herd\nnameserver 127.0.0.1\n"));
         // A foreign nameserver, a lookalike address, or any other
         // directive makes the file someone else's, even next to a
         // Herd line.
@@ -1171,16 +1394,23 @@ mod tests {
         assert!(!resolver_file_is_herd("nameserver 8.8.8.8\n"));
         assert!(!resolver_file_is_herd("nameserver 127.0.0.1\nnameserver 8.8.8.8\n"));
         assert!(!resolver_file_is_herd("nameserver 127.0.0.1\nport 53\n"));
+        assert!(!resolver_file_is_herd("nameserver 127.0.0.1\n# managed by Herd\nport 53\n"));
         assert!(!resolver_file_is_herd(""));
         assert!(!resolver_file_is_herd("# only a comment\n"));
+        assert!(!resolver_file_is_herd("# managed by Herd\n"));
     }
 
     #[test]
     fn resolver_file_read_only_not_found_means_absent() {
         use std::io::{Error, ErrorKind};
         assert!(matches!(
-            classify_resolver_file_read(Ok("nameserver 127.0.0.1\n".into())),
+            classify_resolver_file_read(Ok(RESOLVER_FILE_CONTENTS.into())),
             Ok(ResolverFileRead::Herd)
+        ));
+        // The same nameserver without the marker is foreign.
+        assert!(matches!(
+            classify_resolver_file_read(Ok("nameserver 127.0.0.1\n".into())),
+            Ok(ResolverFileRead::Foreign)
         ));
         assert!(matches!(
             classify_resolver_file_read(Ok("nameserver 8.8.8.8\n".into())),
@@ -1246,6 +1476,99 @@ mod tests {
         assert_eq!(resolver.options().timeout, Duration::from_secs(2));
         assert_eq!(resolver.options().attempts, UPSTREAM_ATTEMPTS);
         assert_eq!(resolver.options().attempts, 1);
+        // The hosts file is never consulted: a hosts entry must
+        // not override the upstream answer or let the doctor's
+        // direct probe pass without querying Herd.
+        assert_eq!(resolver.options().use_hosts_file, ResolveHosts::Never);
+    }
+
+    /// A live-looking `DnsHandle` for `verify_direct_probe`
+    /// tests: a task that sleeps, so `is_finished` is false.
+    /// The caller must abort the task when done.
+    fn live_handle(started_at: SystemTime) -> DnsHandle {
+        DnsHandle {
+            port: 5353,
+            started_at,
+            upstream: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            upstream_port: 53,
+            inflight: Arc::new(InflightTracker::new()),
+            shutdown: CancellationToken::new(),
+            task: tokio::spawn(async { tokio::time::sleep(Duration::from_secs(60)).await }),
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_probe_keeps_ok_for_the_same_live_handle() {
+        let started_at = SystemTime::now();
+        let handle = live_handle(started_at);
+        let (answer, detail) = verify_direct_probe(
+            ("ok", "web.test resolves to 127.0.0.1".into()),
+            Some(started_at),
+            Some(&handle),
+        );
+        assert_eq!(answer, "ok");
+        assert!(detail.contains("web.test"), "{detail}");
+        handle.task.abort();
+    }
+
+    #[tokio::test]
+    async fn direct_probe_downgrades_ok_when_the_handle_changed() {
+        let started_at = SystemTime::now();
+        // A different handle (a restart): same port, a later
+        // start time, so the probe's answer may belong to the
+        // listener that replaced it.
+        let other = live_handle(started_at + Duration::from_secs(10));
+        let (answer, _) = verify_direct_probe(
+            ("ok", "web.test resolves to 127.0.0.1".into()),
+            Some(started_at),
+            Some(&other),
+        );
+        assert_eq!(answer, "fail");
+        other.task.abort();
+        // No handle at all (the server stopped mid-probe):
+        // an `ok` from the port is no longer Herd's.
+        let (answer, detail) = verify_direct_probe(
+            ("ok", "web.test resolves to 127.0.0.1".into()),
+            Some(started_at),
+            None,
+        );
+        assert_eq!(answer, "fail");
+        assert!(detail.contains("changed"), "{detail}");
+        // A non-`ok` result passes through unchanged.
+        let (answer, _) =
+            verify_direct_probe(("fail", "lookup failed".into()), Some(started_at), None);
+        assert_eq!(answer, "fail");
+    }
+
+    #[tokio::test]
+    async fn direct_probe_downgrades_ok_when_the_handle_finished() {
+        let started_at = SystemTime::now();
+        let handle = live_handle(started_at);
+        handle.task.abort();
+        while !handle.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let (answer, _) = verify_direct_probe(
+            ("ok", "web.test resolves to 127.0.0.1".into()),
+            Some(started_at),
+            Some(&handle),
+        );
+        assert_eq!(answer, "fail");
+    }
+
+    #[tokio::test]
+    async fn inflight_tracker_empties_when_guards_drop() {
+        let tracker = Arc::new(InflightTracker::new());
+        let guard = tracker.enter();
+        assert_eq!(*tracker.count.lock().unwrap(), 1);
+        // Still busy: a 50ms wait must run out, not return early.
+        let start = std::time::Instant::now();
+        tracker.wait_empty(Duration::from_millis(50)).await;
+        assert!(start.elapsed() >= Duration::from_millis(50));
+        drop(guard);
+        assert_eq!(*tracker.count.lock().unwrap(), 0);
+        // Empty now: the wait returns at once.
+        tracker.wait_empty(Duration::from_secs(1)).await;
     }
 
     fn soa_record() -> Box<Record<SOA>> {

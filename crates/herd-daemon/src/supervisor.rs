@@ -405,12 +405,22 @@ fn signal_group(pgid: u32, signal: i32) {
 }
 
 /// True when no member of the process group remains: `kill(pgid, 0)`
-/// fails once the last member (or zombie) is gone.
+/// fails with ESRCH once the last member is gone. Only ESRCH counts:
+/// EPERM means a member exists but belongs to another UID (a setuid
+/// helper or `sudo` inside the service), so the group is still alive
+/// and must not be dropped from `running` or skipped by `stop()`.
+/// Any other failure is treated as alive too: dropping the entry on
+/// an unproven absence orphans the group, while keeping it only
+/// costs one more probe. Same rule as `wait_process_gone` below.
 #[cfg(unix)]
 fn group_gone(pgid: u32) -> bool {
     // SAFETY: signal 0 performs only an existence check; both
     // arguments are plain integers, no pointers are involved.
-    unsafe { libc::kill(-(pgid as libc::pid_t), 0) != 0 }
+    let result = unsafe { libc::kill(-(pgid as libc::pid_t), 0) };
+    if result == 0 {
+        return false;
+    }
+    io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -468,6 +478,21 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         false
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn group_gone_distinguishes_live_group_from_absent_one() {
+        // C-19: the caller's own group is alive, so a probe
+        // must not report it gone; a pgid far above any real
+        // PID (Linux PID_MAX defaults to ~4M) reports ESRCH.
+        // The EPERM branch (a member owned by another UID)
+        // cannot be exercised without a setuid helper, so it
+        // is covered by code inspection, not by this test.
+        let own = unsafe { libc::getpgrp() };
+        assert!(own > 0);
+        assert!(!group_gone(own as u32), "own process group reported gone");
+        assert!(group_gone(2_000_000_000), "absent process group reported alive");
     }
 
     #[test]
@@ -603,7 +628,17 @@ mod tests {
         // alive. Nothing here signals the group: the leader dies
         // by itself, which is exactly the case `reap()` mishandled.
         let pid_file = dir.join("grandchild.pid");
-        let script = format!("sleep 300 & echo $! > {}; sleep 1", pid_file.display());
+        let marker_file = dir.join("leader-exited");
+        // The marker is written after the foreground `sleep 1`,
+        // so its appearance proves the leader has reached its
+        // exit point (C-20): a fixed sleep cannot prove that,
+        // a slow scheduler could let the assertion pass
+        // vacuously before the leader ever exited.
+        let script = format!(
+            "sleep 300 & echo $! > {}; sleep 1; touch {}",
+            pid_file.display(),
+            marker_file.display()
+        );
         let service = def("orphan", "sh", vec!["-c", &script], None);
         let pid = sup.start(&service).await.unwrap();
         assert!(pid > 0);
@@ -618,8 +653,20 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let grandchild = grandchild.expect("grandchild pid file never appeared");
-        // Wait for the leader to exit on its own.
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        // Wait for the leader to exit on its own: poll the marker
+        // the script writes after `sleep 1`, same poll pattern
+        // as the pid file above. (`wait_process_gone` is not an
+        // alternative here: the leader is a daemon child, so its
+        // zombie lingers until `reap()` calls `try_wait`.)
+        let mut leader_exited = false;
+        for _ in 0..100 {
+            if marker_file.exists() {
+                leader_exited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(leader_exited, "leader exit marker never appeared");
         // The group is still alive, so the service must still be
         // listed as running: `stop_all()` has to reach it.
         assert_eq!(sup.running_names(), vec!["orphan".to_string()]);

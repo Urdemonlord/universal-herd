@@ -387,12 +387,63 @@ impl StateStore {
 mod tests {
     use super::*;
 
-    fn tmp_dir(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("herd-state-test-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    /// An exclusive temp dir that is removed when the guard
+    /// drops, so a panic mid-test never leaves the fixture
+    /// behind. The name is exclusive (pid + timestamp + a
+    /// counter), so a stale dir from an earlier run can never
+    /// be mistaken for this run's dir. Derefs to `PathBuf`,
+    /// so existing `&dir` and `dir.join(...)` uses keep
+    /// working; explicit `fs::remove_dir_all(&dir)` calls in
+    /// the tests stay valid and are harmless (the guard's
+    /// `Drop` removes what is left).
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    static TEMP_DIR_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            for _ in 0..100 {
+                let n = TEMP_DIR_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let path = std::env::temp_dir()
+                    .join(format!("herd-state-test-{tag}-{}-{nanos}-{n}", std::process::id()));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self { path },
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("cannot create temp dir {}: {error}", path.display()),
+                }
+            }
+            panic!("cannot create an exclusive temp dir for {tag}");
+        }
+    }
+
+    impl std::ops::Deref for TempDirGuard {
+        type Target = PathBuf;
+
+        fn deref(&self) -> &PathBuf {
+            &self.path
+        }
+    }
+
+    impl AsRef<Path> for TempDirGuard {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn tmp_dir(tag: &str) -> TempDirGuard {
+        TempDirGuard::new(tag)
     }
 
     #[test]
