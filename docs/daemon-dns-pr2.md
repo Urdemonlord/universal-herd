@@ -120,7 +120,18 @@ dummy link is recorded by `resolvectl dns/domain` but never
 routes a query, so `*.test` would not resolve through the
 system resolver. 127.0.0.2 has no listener and the link
 carries no traffic; the address only marks the link
-configured. The `ip` command must exist (`iproute2`); without
+configured. The link is then handed to systemd-networkd with
+a unit at `/run/systemd/network/10-herd-dns.network`
+(`[Match] Name=herd-dns`, `[Network] DNS=127.0.0.1`,
+`Domains=~test`), followed by `networkctl reload`: resolved
+only assigns a DNS scope to links networkd manages, and a bare
+dummy link stays `degraded (unmanaged)` with `Current Scopes:
+none` even with the address and the resolvectl settings in
+place. `/run` is ephemeral (gone on reboot), so the unit never
+outlives the link. If networkd is not running (no `networkctl`,
+or the reload fails), install still succeeds and the detail
+says the registration is resolvectl-only. The `ip` command
+must exist (`iproute2`); without
 it install fails -32010 with a clear message. macOS: writes
 `/etc/resolver/test` (`nameserver 127.0.0.1` plus the ownership
 marker `# managed by Herd`); a file without the marker is
@@ -146,11 +157,15 @@ that is still an open product decision (plan section 10).
 
 ### `dns.uninstall`
 
-Params: none. Removes the registration: Linux `resolvectl
-revert herd-dns` and then `ip link del herd-dns` (tolerated
-when the interface is already gone; deleting the link drops
-its 127.0.0.2/8 address with it, so uninstall removes nothing
-else), macOS removes
+Params: none. Removes the registration: Linux removes the
+networkd unit `/run/systemd/network/10-herd-dns.network` and
+reloads networkd (best effort, so networkd releases the link),
+then `resolvectl revert herd-dns` and `ip link del herd-dns`
+(tolerated when the interface is already gone; deleting the
+link drops its 127.0.0.2/8 address with it, so uninstall
+removes nothing else; a link deleted by hand leaves the unit
+behind, and the already-absent path drops that file too, with
+no reload since there is no link to release), macOS removes
 `/etc/resolver/test`, Windows removes the Herd NRPT rule.
 Returns `{"installed": false, "method": "resolvectl",
 "detail": "..."}`. Idempotent: a missing registration is not

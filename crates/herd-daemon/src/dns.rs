@@ -672,6 +672,126 @@ const DUMMY_LINK: &str = "herd-dns";
 #[cfg(target_os = "linux")]
 const DUMMY_LINK_ADDR: &str = "127.0.0.2/8";
 
+/// Directory systemd-networkd reads `.network` files from at
+/// runtime. `/run` is ephemeral (gone on reboot), so a Herd
+/// registration never leaves a stale unit behind after a
+/// reboot, unlike `/etc`. The unit only matches the herd-dns
+/// link; once the link is gone it matches nothing and networkd
+/// ignores it.
+#[cfg(target_os = "linux")]
+const NETWORKD_DIR: &str = "/run/systemd/network";
+
+/// File name of the networkd unit that hands the herd-dns dummy
+/// link to networkd. systemd-resolved only assigns a DNS scope
+/// to links networkd manages: a bare dummy link stays
+/// `degraded (unmanaged)` with `Current Scopes: none`, and the
+/// `resolvectl dns/domain` settings on it are recorded but never
+/// used, so `*.test` does not resolve through the system
+/// resolver (live-verify dry-runs 4-5).
+#[cfg(target_os = "linux")]
+const NETWORKD_FILE: &str = "10-herd-dns.network";
+
+/// Contents of the networkd unit for the herd-dns dummy link:
+/// the same DNS server and routing domain `dns.install`
+/// registers with resolvectl, so networkd re-applying the unit
+/// can never disagree with the resolvectl registration.
+#[cfg(target_os = "linux")]
+const NETWORKD_CONTENTS: &str =
+    "[Match]\nName=herd-dns\n\n[Network]\nDNS=127.0.0.1\nDomains=~test\n";
+
+/// Test-only directory override for the networkd unit, mirroring
+/// the `TEST_PATH_PREPEND` pattern in `runtimes`: a
+/// mutex-guarded static, never an environment mutation (see the
+/// shim comment in the tests below). Unset by default, so
+/// production behavior is unchanged. Deliberately NOT
+/// `#[cfg(test)]`: integration tests link the library built
+/// without `cfg(test)`, so a test-only gate would hide the
+/// override from exactly the tests that need it.
+#[cfg(target_os = "linux")]
+static TEST_NETWORKD_DIR: std::sync::Mutex<Option<std::path::PathBuf>> =
+    std::sync::Mutex::new(None);
+
+/// Directory the networkd unit for herd-dns is written to: the
+/// test override when set, `/run/systemd/network` otherwise.
+#[cfg(target_os = "linux")]
+fn networkd_dir() -> std::path::PathBuf {
+    if let Some(dir) = TEST_NETWORKD_DIR.lock().unwrap().as_ref() {
+        return dir.clone();
+    }
+    std::path::PathBuf::from(NETWORKD_DIR)
+}
+
+/// Override the networkd directory for tests. Only the resolver
+/// shim tests call this, while holding their lock, so two shim
+/// tests never interleave overrides. `pub` for the same reason
+/// as `set_test_path_prepend` in `runtimes`: the plain lib build
+/// (without `cfg(test)`) would otherwise flag a private setter
+/// as dead code.
+#[cfg(target_os = "linux")]
+pub fn set_test_networkd_dir(dir: Option<std::path::PathBuf>) {
+    *TEST_NETWORKD_DIR.lock().unwrap() = dir;
+}
+
+/// Hand the herd-dns dummy link to systemd-networkd, so
+/// resolved assigns it a DNS scope and actually routes `*.test`
+/// to the daemon. Writes the unit, then `networkctl reload` so
+/// networkd picks it up for the link that already exists.
+///
+/// Best effort only, and the returned note says which outcome
+/// happened: when networkd is not there (no `networkctl`, no
+/// directory to write to, reload fails because networkd is not
+/// running) the registration falls back to resolvectl-only, the
+/// previous behavior. A failed reload must never fail an
+/// install that otherwise succeeded: the resolvectl registration
+/// still answers direct queries, and the daemon still serves
+/// `.test` on 127.0.0.1. The unit is written only when
+/// `networkctl` exists, so a system without networkd gets no
+/// stray directory or file.
+#[cfg(target_os = "linux")]
+fn manage_dummy_link_with_networkd() -> String {
+    if find_program("networkctl", &path_dirs()).is_none() {
+        return "networkd (networkctl) not found; registration is resolvectl-only".into();
+    }
+    let dir = networkd_dir();
+    let path = dir.join(NETWORKD_FILE);
+    if let Err(error) =
+        std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, NETWORKD_CONTENTS))
+    {
+        return format!("networkd unit not written ({error}); registration is resolvectl-only");
+    }
+    match run_command("networkctl", &["reload"]) {
+        Ok(_) => format!("networkd manages {DUMMY_LINK} via {}", path.display()),
+        Err(error) => format!("networkd reload failed ({error}); registration is resolvectl-only"),
+    }
+}
+
+/// Stop networkd managing the herd-dns dummy link: remove the
+/// unit written by `manage_dummy_link_with_networkd` and reload
+/// so networkd releases the link. Best effort: a missing file
+/// is not an error, and a failed reload is only noted. The file
+/// is removed while the link still exists, so the reload has a
+/// link to release; a leftover file would be harmless anyway
+/// (it matches nothing once the link is gone, and `/run` is
+/// gone on reboot), but removing it first keeps uninstall clean.
+/// Runs before the link itself is deleted.
+#[cfg(target_os = "linux")]
+fn unmanage_dummy_link_with_networkd() -> String {
+    let path = networkd_dir().join(NETWORKD_FILE);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return "no networkd unit to remove".into();
+        }
+        Err(error) => {
+            return format!("networkd unit not removed ({error}); left in place");
+        }
+    }
+    match run_command("networkctl", &["reload"]) {
+        Ok(_) => format!("removed networkd unit {}", path.display()),
+        Err(error) => format!("networkd unit removed; reload failed ({error})"),
+    }
+}
+
 /// Create the herd-dns dummy interface and bring it up, if it
 /// does not exist yet. Idempotent: an existing link is left
 /// alone, and a link that appears between the check and the
@@ -824,9 +944,12 @@ pub fn install_resolver() -> Result<(ResolverMethod, String), String> {
             )
         })?;
         verify_resolver_registration()?;
+        let networkd_note = manage_dummy_link_with_networkd();
         Ok((
             ResolverMethod::Resolvectl,
-            format!("resolvectl dns {DUMMY_LINK} 127.0.0.1; resolvectl domain {DUMMY_LINK} ~test"),
+            format!(
+                "resolvectl dns {DUMMY_LINK} 127.0.0.1; resolvectl domain {DUMMY_LINK} ~test; {networkd_note}"
+            ),
         ))
     }
     #[cfg(target_os = "macos")]
@@ -956,6 +1079,12 @@ pub fn uninstall_resolver() -> Result<(ResolverMethod, String), String> {
             Ok(_) => {}
             Err(error) if error.contains("cannot run ip") => {}
             Err(error) if link_query_reports_absent(&error) => {
+                // The link is gone, so there is nothing to
+                // release; still drop the networkd unit if one
+                // is left (a link deleted by hand leaves it
+                // behind). No reload: there is no link to
+                // release, and the file is inert without one.
+                let _ = std::fs::remove_file(networkd_dir().join(NETWORKD_FILE));
                 return Ok((
                     ResolverMethod::Resolvectl,
                     "herd-dns dummy link already absent; nothing to uninstall".into(),
@@ -965,6 +1094,7 @@ pub fn uninstall_resolver() -> Result<(ResolverMethod, String), String> {
                 return Err(format!("cannot check whether the {DUMMY_LINK} link exists: {error}"));
             }
         }
+        let networkd_note = unmanage_dummy_link_with_networkd();
         run_command("resolvectl", &["revert", DUMMY_LINK]).map_err(|error| {
             format!(
                 "{error}. Uninstall needs privilege: run as root, or run \
@@ -972,7 +1102,10 @@ pub fn uninstall_resolver() -> Result<(ResolverMethod, String), String> {
             )
         })?;
         let link_note = remove_dummy_link()?;
-        Ok((ResolverMethod::Resolvectl, format!("resolvectl revert {DUMMY_LINK}; {link_note}")))
+        Ok((
+            ResolverMethod::Resolvectl,
+            format!("resolvectl revert {DUMMY_LINK}; {networkd_note}; {link_note}"),
+        ))
     }
     #[cfg(target_os = "macos")]
     {
@@ -2018,6 +2151,14 @@ mod tests {
                 shims
             }
 
+            /// A shim whose `networkctl reload` fails, as if
+            /// networkd is not running.
+            fn new_with_networkctl_fails() -> Self {
+                let shims = Self::new_inner(false, None);
+                std::fs::write(shims.dir.join("networkctl-fails"), "").unwrap();
+                shims
+            }
+
             /// A shim whose `ip link show` fails with an error
             /// that is not the missing-device signal (a netlink
             /// error, no permission, ...).
@@ -2071,12 +2212,28 @@ mod tests {
                     ),
                 )
                 .unwrap();
-                for name in ["ip", "resolvectl"] {
+                std::fs::write(
+                    dir.join("networkctl"),
+                    format!(
+                        "#!/bin/sh\necho \"networkctl $*\" >> \"{log}\"\n\
+                        if [ -f \"{dir}/networkctl-fails\" ]; then echo 'networkd is not running' >&2; exit 1; fi\n\
+                        exit 0\n",
+                        log = log.display(),
+                        dir = dir.display()
+                    ),
+                )
+                .unwrap();
+                for name in ["ip", "resolvectl", "networkctl"] {
                     let mut perms = std::fs::metadata(dir.join(name)).unwrap().permissions();
                     perms.set_mode(0o755);
                     std::fs::set_permissions(dir.join(name), perms).unwrap();
                 }
                 set_test_path_prepend(vec![dir.clone()]);
+                // The networkd unit goes to a scratch directory
+                // under the shim dir, never to the real
+                // /run/systemd/network: the daemon runs as the
+                // test user here and must not touch system paths.
+                set_test_networkd_dir(Some(dir.join("networkd")));
                 Self { dir, log, _guard: guard }
             }
 
@@ -2088,6 +2245,7 @@ mod tests {
         impl Drop for Shims {
             fn drop(&mut self) {
                 clear_test_path_prepend();
+                set_test_networkd_dir(None);
                 let _ = std::fs::remove_dir_all(&self.dir);
             }
         }
@@ -2108,9 +2266,11 @@ mod tests {
                     "resolvectl domain herd-dns ~test",
                     "resolvectl dns herd-dns",
                     "resolvectl domain herd-dns",
+                    "networkctl reload",
                 ]
             );
             assert!(detail.contains("herd-dns"), "{detail}");
+            assert!(detail.contains("networkd manages herd-dns"), "{detail}");
         }
 
         #[test]
@@ -2132,6 +2292,7 @@ mod tests {
                     "resolvectl domain herd-dns ~test",
                     "resolvectl dns herd-dns",
                     "resolvectl domain herd-dns",
+                    "networkctl reload",
                 ]
             );
             assert!(detail.contains("herd-dns"), "{detail}");
@@ -2155,6 +2316,7 @@ mod tests {
                     "resolvectl domain herd-dns ~test",
                     "resolvectl dns herd-dns",
                     "resolvectl domain herd-dns",
+                    "networkctl reload",
                 ]
             );
             assert!(detail.contains("herd-dns"), "{detail}");
@@ -2179,6 +2341,64 @@ mod tests {
                     "resolvectl domain herd-dns ~test",
                     "resolvectl dns herd-dns",
                     "resolvectl domain herd-dns",
+                ]
+            );
+        }
+
+        #[test]
+        fn install_writes_the_networkd_unit_and_reloads() {
+            // Install hands the dummy link to networkd: the unit
+            // carries the same DNS server and routing domain the
+            // resolvectl registration sets, and the reload makes
+            // networkd pick it up for the link that exists.
+            let shims = Shims::new(false);
+            let (method, detail) = install_resolver().expect("install with shims");
+            assert_eq!(method, ResolverMethod::Resolvectl);
+            let unit = shims.dir.join("networkd").join(NETWORKD_FILE);
+            assert_eq!(std::fs::read_to_string(&unit).unwrap(), NETWORKD_CONTENTS);
+            assert!(detail.contains("networkd manages herd-dns"), "{detail}");
+            assert!(shims.calls().last().unwrap() == "networkctl reload");
+        }
+
+        #[test]
+        fn install_succeeds_when_networkctl_reload_fails() {
+            // networkd not running (or reload refused) must not
+            // fail an install that otherwise succeeded: the
+            // registration falls back to resolvectl-only, and the
+            // detail says so. The unit is still written first:
+            // networkd may pick it up if it starts later.
+            let shims = Shims::new_with_networkctl_fails();
+            let (method, detail) = install_resolver().expect("install with shims");
+            assert_eq!(method, ResolverMethod::Resolvectl);
+            let unit = shims.dir.join("networkd").join(NETWORKD_FILE);
+            assert_eq!(std::fs::read_to_string(&unit).unwrap(), NETWORKD_CONTENTS);
+            assert!(detail.contains("resolvectl-only"), "{detail}");
+            assert!(shims.calls().contains(&"networkctl reload".to_string()));
+        }
+
+        #[test]
+        fn uninstall_removes_the_networkd_unit() {
+            // A previous install left the unit behind; uninstall
+            // removes it and reloads so networkd releases the
+            // link, before reverting the resolvectl settings and
+            // deleting the link itself.
+            let shims = Shims::new(true);
+            let unit_dir = shims.dir.join("networkd");
+            std::fs::create_dir_all(&unit_dir).unwrap();
+            let unit = unit_dir.join(NETWORKD_FILE);
+            std::fs::write(&unit, NETWORKD_CONTENTS).unwrap();
+            let (method, detail) = uninstall_resolver().expect("uninstall with shims");
+            assert_eq!(method, ResolverMethod::Resolvectl);
+            assert!(!unit.exists(), "unit must be removed by uninstall");
+            assert!(detail.contains("removed networkd unit"), "{detail}");
+            assert_eq!(
+                shims.calls(),
+                [
+                    "ip link show herd-dns",
+                    "networkctl reload",
+                    "resolvectl revert herd-dns",
+                    "ip link show herd-dns",
+                    "ip link del herd-dns",
                 ]
             );
         }
