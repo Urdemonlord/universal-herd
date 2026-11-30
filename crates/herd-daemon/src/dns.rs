@@ -490,7 +490,80 @@ impl ResolverMethod {
     }
 }
 
+/// How long `run_command` waits for a child process before
+/// killing it. The daemon shells out to `ip`, `resolvectl`,
+/// `security`, `update-ca-certificates`, and PowerShell; all of
+/// them normally finish in well under a second, but one hung
+/// child used to hang the daemon handler forever, because
+/// `Command::output()` has no timeout. The proven case is a
+/// `security` call waiting on a Keychain authorization dialog
+/// on a headless Mac (live-verify matrix rounds 5-6:
+/// `trust uninstall` never returned). 30s is far above normal
+/// latency and far below the 60s the live-verify workflow
+/// allows each Cleanup command, so a timeout fails fast with a
+/// clear error instead of hanging.
+const RUN_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Poll interval while waiting for a child in
+/// `run_command_with_timeout`: 10ms keeps the timeout accurate
+/// to ~10ms without busy-spinning.
+const RUN_COMMAND_POLL: Duration = Duration::from_millis(10);
+
 pub(crate) fn run_command(program: &str, args: &[&str]) -> Result<String, String> {
+    run_command_with_timeout(program, args, RUN_COMMAND_TIMEOUT)
+}
+
+/// Drain one of a child's piped outputs on its own thread
+/// until the pipe closes, returning everything read. A child
+/// that fills a pipe would otherwise block on write forever
+/// and never exit, so polling `try_wait` alone cannot bound
+/// the wait; the output must be drained concurrently.
+/// (`Command::output()` does this internally, but it has no
+/// timeout, which is why this function exists.)
+fn spawn_output_drain<R>(reader: R) -> std::thread::JoinHandle<Vec<u8>>
+where
+    R: std::io::Read + Send + 'static,
+{
+    std::thread::spawn(move || {
+        let mut reader = reader;
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut reader, &mut buf);
+        buf
+    })
+}
+
+/// Turn a finished child's status and drained output into the
+/// same `Result` shape `run_command` always returned: stdout on
+/// success, the command's stderr (or its status) on failure.
+/// The error string is logged here, matching the PR #17
+/// contract that every `run_command` failure lands in the
+/// daemon log.
+fn finish_run_command(
+    program: &str,
+    args: &[&str],
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+) -> Result<String, String> {
+    if status.success() {
+        return Ok(String::from_utf8_lossy(&stdout).to_string());
+    }
+    let detail = String::from_utf8_lossy(&stderr);
+    let detail = detail.trim();
+    let error = if detail.is_empty() {
+        format!("{program} {} failed with status {status}", args.join(" "))
+    } else {
+        format!("{program} {} failed: {detail}", args.join(" "))
+    };
+    eprintln!("herd: {error}");
+    Err(error)
+}
+
+fn run_command_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String, String> {
     // Resolve through the search path first: `Command::new`
     // would resolve a bare name through the process-wide PATH,
     // which the tests must not mutate (see the test-only
@@ -503,22 +576,56 @@ pub(crate) fn run_command(program: &str, args: &[&str]) -> Result<String, String
     eprintln!("herd: run {program} {}", args.join(" "));
     let resolved = crate::runtimes::resolve_command(program)
         .ok_or_else(|| format!("cannot run {program}: not found in PATH"))?;
-    let output = std::process::Command::new(resolved)
+    let mut child = std::process::Command::new(resolved)
         .args(args)
-        .output()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .map_err(|error| format!("cannot run {program}: {error}"))?;
-    if output.status.success() {
-        return Ok(String::from_utf8_lossy(&output.stdout).to_string());
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let detail = stderr.trim();
-    let error = if detail.is_empty() {
-        format!("{program} {} failed with status {}", args.join(" "), output.status)
-    } else {
-        format!("{program} {} failed: {detail}", args.join(" "))
+    // `Command::output()` would wait forever; poll instead so
+    // a hung child is killed after `timeout`. The drain
+    // threads keep the pipes empty while polling, and are
+    // joined on every path, so no output is lost and no
+    // zombie is left behind (`Child` has no `Drop` impl that
+    // waits, so the kill path reaps explicitly).
+    let stdout_thread = match child.stdout.take() {
+        Some(stdout) => spawn_output_drain(stdout),
+        None => std::thread::spawn(Vec::new),
     };
-    eprintln!("herd: {error}");
-    Err(error)
+    let stderr_thread = match child.stderr.take() {
+        Some(stderr) => spawn_output_drain(stderr),
+        None => std::thread::spawn(Vec::new),
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = stdout_thread.join().unwrap_or_default();
+                let stderr = stderr_thread.join().unwrap_or_default();
+                return finish_run_command(program, args, status, stdout, stderr);
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
+                    let error = format!("{program} {} timed out after {timeout:?}", args.join(" "));
+                    eprintln!("herd: {error}");
+                    return Err(error);
+                }
+                std::thread::sleep(RUN_COMMAND_POLL);
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return Err(format!("cannot run {program}: {error}"));
+            }
+        }
+    }
 }
 
 /// Name of the dummy interface the Linux resolver
@@ -1367,6 +1474,11 @@ mod tests {
     }
 
     #[test]
+    fn run_command_timeout_is_thirty_seconds() {
+        assert_eq!(RUN_COMMAND_TIMEOUT, Duration::from_secs(30));
+    }
+
+    #[test]
     fn unlinked_test_name_does_not_resolve() {
         assert_eq!(resolve_local("other.test", &links()), None);
     }
@@ -1821,6 +1933,26 @@ mod tests {
                 shims
             }
 
+            /// A shim whose `sleeper` command records its own
+            /// PID and then sleeps for 30s, standing in for a
+            /// hung `security` call waiting on a Keychain
+            /// authorization dialog.
+            fn new_with_sleeper() -> Self {
+                let shims = Self::new_inner(false, None);
+                std::fs::write(
+                    shims.dir.join("sleeper"),
+                    format!(
+                        "#!/bin/sh\necho $$ > \"{dir}/sleeper.pid\"\nexec sleep 30\n",
+                        dir = shims.dir.display()
+                    ),
+                )
+                .unwrap();
+                let mut perms = std::fs::metadata(shims.dir.join("sleeper")).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(shims.dir.join("sleeper"), perms).unwrap();
+                shims
+            }
+
             /// A shim whose `ip link show` fails with an error
             /// that is not the missing-device signal (a netlink
             /// error, no permission, ...).
@@ -2037,6 +2169,39 @@ mod tests {
             let error = uninstall_resolver().expect_err("uninstall with failing link query");
             assert!(error.contains("Operation not permitted"), "{error}");
             assert_eq!(shims.calls(), ["ip link show herd-dns"]);
+        }
+
+        #[test]
+        fn run_command_success_and_failure_are_unchanged() {
+            assert_eq!(run_command_with_timeout("true", &[], Duration::from_secs(5)).unwrap(), "");
+            let error = run_command_with_timeout("false", &[], Duration::from_secs(5))
+                .expect_err("false must fail");
+            assert!(error.contains("failed with status"), "{error}");
+        }
+
+        #[test]
+        fn run_command_timeout_kills_a_hanging_child() {
+            // The hung-child case from live-verify matrix
+            // rounds 5-6: a `security` call that never returns
+            // must fail after the timeout, and the child must
+            // be dead and reaped when the call returns, not
+            // left running behind the daemon.
+            let shims = Shims::new_with_sleeper();
+            let start = std::time::Instant::now();
+            let error = run_command_with_timeout("sleeper", &[], Duration::from_millis(200))
+                .expect_err("a 30s sleep must time out");
+            assert!(error.contains("timed out after 200ms"), "{error}");
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "timed out after {:?}, not promptly",
+                start.elapsed()
+            );
+            let pid =
+                std::fs::read_to_string(shims.dir.join("sleeper.pid")).unwrap().trim().to_string();
+            assert!(
+                !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+                "sleeper pid {pid} is still alive after the timeout kill"
+            );
         }
     }
 }
