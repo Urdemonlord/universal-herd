@@ -886,7 +886,14 @@ jobs:
             fi
           fi
           timeout 60 $HERD dns uninstall || cleanup_failed=1
-          timeout 60 $HERD trust uninstall --yes || cleanup_failed=1
+          # O6 (1 Dec 2026): macOS trust uninstall is best-effort only.
+          # `security remove-trusted-cert -d` hangs waiting for interactive
+          # admin auth on a headless runner (matrix run 7; O1 refuted by E1,
+          # O3 refuted by E3 re-run, O4 leaning dead, E4/E5 closed). The
+          # runner is ephemeral, so the leftover CA dies with it. Failure
+          # here is a warning, not a job failure; the product bug stays open
+          # and is documented in the O4/O5 diagnoses.
+          timeout 60 $HERD trust uninstall --yes || echo "WARNING: trust uninstall failed (known macOS headless issue), continuing"
           timeout 20 $HERD doctor || true
           timeout 20 $HERD dns stop || true
           timeout 20 $HERD proxy stop || true
