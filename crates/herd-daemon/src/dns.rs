@@ -1083,15 +1083,13 @@ pub fn uninstall_resolver() -> Result<(ResolverMethod, String), String> {
             Ok(_) => {}
             Err(error) if error.contains("cannot run ip") => {}
             Err(error) if link_query_reports_absent(&error) => {
-                // The link is gone, so there is nothing to
-                // release; still drop the networkd unit if one
-                // is left (a link deleted by hand leaves it
-                // behind). No reload: there is no link to
-                // release, and the file is inert without one.
-                let _ = std::fs::remove_file(networkd_dir().join(NETWORKD_FILE));
+                // The link is gone, so no networkd release is
+                // needed. Still remove the unit left by manual
+                // link deletion and report cleanup failures.
+                let networkd_note = unmanage_dummy_link_with_networkd();
                 return Ok((
                     ResolverMethod::Resolvectl,
-                    "herd-dns dummy link already absent; nothing to uninstall".into(),
+                    format!("herd-dns dummy link already absent; {networkd_note}"),
                 ));
             }
             Err(error) => {
