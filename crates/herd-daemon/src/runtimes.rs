@@ -239,7 +239,7 @@ pub const DRAIN_CAP_BYTES: usize = 64 * 1024;
 /// send the drain would never notice collection ended. A read that
 /// would block (Unix non-blocking pipes, see `run_version_child`)
 /// sleeps briefly and re-checks the flag instead of spinning.
-fn drain_pipe<R: io::Read + Send + 'static>(
+pub(crate) fn drain_pipe<R: io::Read + Send + 'static>(
     mut pipe: R,
     tx: mpsc::Sender<Vec<u8>>,
     cancel: Arc<AtomicBool>,
@@ -292,7 +292,11 @@ fn drain_pipe<R: io::Read + Send + 'static>(
 /// Sets `cancel` on every return, so the drain thread stops even
 /// when it is past the output cap and would otherwise never send
 /// (and therefore never observe the dropped receiver).
-fn collect_drain(rx: mpsc::Receiver<Vec<u8>>, grace: Duration, cancel: &AtomicBool) -> Vec<u8> {
+pub(crate) fn collect_drain(
+    rx: mpsc::Receiver<Vec<u8>>,
+    grace: Duration,
+    cancel: &AtomicBool,
+) -> Vec<u8> {
     let out = collect_drain_inner(rx, grace);
     cancel.store(true, Ordering::Relaxed);
     out
@@ -328,13 +332,13 @@ fn collect_drain_inner(rx: mpsc::Receiver<Vec<u8>>, grace: Duration) -> Vec<u8> 
     out
 }
 
-/// Kill the whole probe process group (Unix) or the direct child
+/// Kill the whole child process group (Unix) or the direct child
 /// (other platforms, where std has no process-group API). The child
 /// is spawned as its own group leader, so the group is exactly the
-/// probe's tree: the version binary plus any helper it spawned that
+/// child's tree: the binary plus any helper it spawned that
 /// inherited the pipes.
 #[cfg(unix)]
-fn kill_probe_tree(child: &mut std::process::Child) {
+pub(crate) fn kill_child_tree(child: &mut std::process::Child) {
     let pid = child.id();
     // SAFETY: `kill` with a negative pid targets a process group;
     // both arguments are plain integers, no pointers are involved.
@@ -345,7 +349,7 @@ fn kill_probe_tree(child: &mut std::process::Child) {
 }
 
 #[cfg(not(unix))]
-fn kill_probe_tree(child: &mut std::process::Child) {
+pub(crate) fn kill_child_tree(child: &mut std::process::Child) {
     // No process-group API in std on this platform: the direct child
     // dies, but a helper holding the pipes can survive; the drain
     // grace in `run_version_child` still bounds the wait.
@@ -382,7 +386,7 @@ fn probe_command(binary: &Path, args: &[String]) -> Command {
 /// still holding the pipe open: a blocking `read` would wait
 /// forever and the flag would never be checked.
 #[cfg(unix)]
-fn set_pipe_nonblocking(pipe: &impl std::os::unix::io::AsRawFd) {
+pub(crate) fn set_pipe_nonblocking(pipe: &impl std::os::unix::io::AsRawFd) {
     let fd = pipe.as_raw_fd();
     // SAFETY: `fcntl` with integer arguments only, no pointers.
     unsafe {
@@ -425,7 +429,7 @@ fn run_version_child(binary: &Path, args: &[String]) -> io::Result<std::process:
             Some(status) => break Some(status),
             None => {
                 if std::time::Instant::now() >= deadline {
-                    kill_probe_tree(&mut child);
+                    kill_child_tree(&mut child);
                     let _ = child.wait();
                     break None;
                 }
@@ -437,7 +441,7 @@ fn run_version_child(binary: &Path, args: &[String]) -> io::Result<std::process:
     // on Unix the group kill ends it, so the drains finish; on other
     // platforms the grace in `collect_drain` bounds the wait. (On
     // timeout the group is already dead, so this is a no-op.)
-    kill_probe_tree(&mut child);
+    kill_child_tree(&mut child);
     let stdout = collect_drain(stdout_rx, Duration::from_secs(1), &stdout_cancel);
     let stderr = collect_drain(stderr_rx, Duration::from_secs(1), &stderr_cancel);
     match status {
