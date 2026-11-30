@@ -24,15 +24,17 @@ name: Live verification
 #
 # Privilege: the daemon itself runs the privileged commands
 # (`ip`, `resolvectl`, `update-ca-certificates`, `security`),
-# so the daemon runs as root on Linux/macOS (sudo) and inherits
-# the already-elevated token on Windows. On unix the CLI runs
-# as root too (sudo + absolute path): `sudo -E` is IGNORED on
-# the Ubuntu runner (dry-run 46314146337: the daemon started
-# fine but the CLI never saw its token, because the daemon
-# wrote it to root's default config dir while the CLI looked
-# in HERD_CONFIG_DIR). Sharing a config dir through sudo env
-# is not reliable, so unix uses root's default config dir for
-# both sides and passes no env at all. Windows keeps
+# so the daemon runs as root on Linux/macOS (sudo). On Windows
+# it is launched via Win32_Process.Create, so it runs with the
+# WMI host's token and, as a side effect, outside the step's
+# process tree (see "Start the daemon (windows)"). On unix the
+# CLI runs as root too (sudo + absolute path): `sudo -E` is
+# IGNORED on the Ubuntu runner (dry-run 46314146337: the daemon
+# started fine but the CLI never saw its token, because the
+# daemon wrote it to root's default config dir while the CLI
+# looked in HERD_CONFIG_DIR). Sharing a config dir through sudo
+# env is not reliable, so unix uses root's default config dir
+# for both sides and passes no env at all. Windows keeps
 # HERD_CONFIG_DIR (same user, no sudo split). setcap
 # cap_net_bind_service is NOT used here: it only fixes the
 # port 53/80/443 bind, not the `ip`/`resolvectl`/
@@ -58,7 +60,7 @@ name: Live verification
 #     the job timeout (not a hang) is the backstop.
 #
 # If any step fails, the cleanup step still runs (if: always())
-# and the daemon log is uploaded as an artifact, so a half-
+# and the daemon logs are uploaded as artifacts, so a half-
 # registered runner is never left behind silently.
 
 on:
@@ -180,10 +182,30 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          # Windows runners are already elevated, so no sudo: the
-          # daemon inherits the admin token.
-          $p = Start-Process -FilePath "herd.exe" -ArgumentList "daemon" -RedirectStandardOutput "$env:RUNNER_TEMP\herd-daemon.log" -RedirectStandardError "$env:RUNNER_TEMP\herd-daemon.err.log" -NoNewWindow -PassThru
-          $p.Id | Out-File -FilePath "$env:RUNNER_TEMP\herd-daemon.pid" -Encoding ascii
+          # The daemon must outlive this step: the runner kills
+          # the whole process tree of a finished step
+          # (actions/runner ProcessExitedHandler: 5 s delay,
+          # then KillProcessTree), which killed the herd.exe
+          # started via Start-Process in matrix run 46370851548.
+          # Win32_Process.Create runs under the WMI host, so
+          # herd.exe is outside the step's tree and survives.
+          # Create has no output redirection, so the daemon runs
+          # under `cmd /c` and cmd does the redirecting to the
+          # log files. The path must be fully qualified:
+          # Winmgmt's search path is not the user's PATH
+          # (Microsoft Learn, "Create method of the
+          # Win32_Process class").
+          $herdExe = "$PWD\target\debug\herd.exe"
+          $daemonLog = "$env:RUNNER_TEMP\herd-daemon.log"
+          $daemonErrLog = "$env:RUNNER_TEMP\herd-daemon.err.log"
+          # cmd strips the first and last quote of a /c command,
+          # so the inner command is wrapped in an extra pair.
+          $cmdLine = 'cmd /c ""' + $herdExe + '" daemon > "' + $daemonLog + '" 2> "' + $daemonErrLog + '""'
+          $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmdLine; CurrentDirectory = "$PWD" }
+          if ($created.ReturnValue -ne 0) { throw "Win32_Process.Create failed with ReturnValue $($created.ReturnValue)" }
+          # This is the PID of the `cmd /c` wrapper, not of
+          # herd.exe itself: Cleanup stops both.
+          $created.ProcessId | Out-File -FilePath "$env:RUNNER_TEMP\herd-daemon.pid" -Encoding ascii
           $up = $false
           for ($i = 0; $i -lt 30; $i++) {
             herd status | Out-Null
@@ -236,11 +258,31 @@ jobs:
       - name: DNS checks (unix)
         if: runner.os != 'Windows'
         run: |
+          # Diagnosis (matrix run 46370851548): the last
+          # assertion below is the one that failed on macOS,
+          # almost certainly because the daemon's TCP-only
+          # forwarder got SERVFAIL from the vmnet NAT DNS at
+          # 192.168.64.1. Probe that upstream directly first:
+          # evidence only, these must not fail the step.
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            echo "PROBE: upstream UDP"
+            dig @192.168.64.1 example.com A || true
+            echo "PROBE: upstream TCP"
+            dig +tcp @192.168.64.1 example.com A || true
+          fi
+          # Each assertion prints its marker first, so the log
+          # shows which one failed instead of dying silently.
+          echo "ASSERT 1: UDP myapp.test"
           test "$(dig +short @127.0.0.1 myapp.test A)" = "127.0.0.1"
+          echo "ASSERT 2: TTL 60"
           dig @127.0.0.1 myapp.test A | grep -Eq 'myapp\.test\.[[:space:]]+60[[:space:]]+IN[[:space:]]+A[[:space:]]+127\.0\.0\.1'
+          echo "ASSERT 3: TCP myapp.test"
           test "$(dig +short +tcp @127.0.0.1 myapp.test A)" = "127.0.0.1"
+          echo "ASSERT 4: subdomain api.myapp.test"
           test "$(dig +short @127.0.0.1 api.myapp.test A)" = "127.0.0.1"
+          echo "ASSERT 5: NXDOMAIN other.test"
           dig @127.0.0.1 other.test A | grep -q 'status: NXDOMAIN'
+          echo "ASSERT 6: example.com forward"
           test -n "$(dig +short @127.0.0.1 example.com A)"
 
       - name: DNS checks (windows)
@@ -486,9 +528,24 @@ jobs:
           herd dns stop | Out-Null
           herd proxy stop | Out-Null
           Get-DnsClientNrptRule | Where-Object { $_.DisplayName -eq "Herd" } | Format-List Name, Namespace, NameServers, Comment
+          # The pid file holds the PID of the `cmd /c` wrapper
+          # that launched the daemon (see "Start the daemon
+          # (windows)"): stopping it does not stop herd.exe
+          # itself, so stop that by name as well.
           $pidFile = "$env:RUNNER_TEMP\herd-daemon.pid"
-          if (Test-Path $pidFile) { Stop-Process -Id (Get-Content $pidFile) -Force -ErrorAction SilentlyContinue }
+          if (Test-Path $pidFile) {
+            $wrapperPid = Get-Content $pidFile
+            $wrapper = Get-Process -Id $wrapperPid -ErrorAction SilentlyContinue
+            if ($wrapper) {
+              Write-Host "stopping daemon wrapper PID $wrapperPid"
+              Stop-Process -Id $wrapperPid -Force -ErrorAction SilentlyContinue
+            } else {
+              Write-Host "daemon wrapper PID $wrapperPid is already gone"
+            }
+          }
+          Get-Process -Name herd -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           Get-Content "$env:RUNNER_TEMP\herd-daemon.log" -ErrorAction SilentlyContinue
+          Get-Content "$env:RUNNER_TEMP\herd-daemon.err.log" -ErrorAction SilentlyContinue
           Write-Host "cleanup done"
 
       - name: Upload daemon log on failure
@@ -496,5 +553,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: herd-daemon-log-${{ matrix.os }}
-          path: ${{ runner.temp }}/herd-daemon.log
+          path: |
+            ${{ runner.temp }}/herd-daemon.log
+            ${{ runner.temp }}/herd-daemon.err.log
           if-no-files-found: warn
