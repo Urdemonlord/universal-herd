@@ -75,6 +75,8 @@ on:
 
 jobs:
   live-verify:
+    permissions:
+      contents: read
     # One live run per OS at a time: two runs would fight over
     # ports 53/80/443 and the same resolver registration.
     concurrency:
@@ -91,6 +93,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -198,9 +202,18 @@ jobs:
           $herdExe = "$PWD\target\debug\herd.exe"
           $daemonLog = "$env:RUNNER_TEMP\herd-daemon.log"
           $daemonErrLog = "$env:RUNNER_TEMP\herd-daemon.err.log"
+          $configDir = "$env:RUNNER_TEMP\herd-config"
           # cmd strips the first and last quote of a /c command,
           # so the inner command is wrapped in an extra pair.
-          $cmdLine = 'cmd /c ""' + $herdExe + '" daemon > "' + $daemonLog + '" 2> "' + $daemonErrLog + '""'
+          # The daemon needs the same config dir as the CLI: a
+          # process created via Win32_Process.Create does not
+          # inherit the step's env (matrix run 46383835144: the
+          # daemon started, but the CLI never saw its token,
+          # because the daemon wrote it to a different config
+          # dir), so set HERD_CONFIG_DIR inside the cmd command,
+          # to the same value the "Set HERD_CONFIG_DIR
+          # (windows)" step wrote to GITHUB_ENV.
+          $cmdLine = 'cmd /c "set "HERD_CONFIG_DIR=' + $configDir + '" && "' + $herdExe + '" daemon > "' + $daemonLog + '" 2> "' + $daemonErrLog + '""'
           $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmdLine; CurrentDirectory = "$PWD" }
           if ($created.ReturnValue -ne 0) { throw "Win32_Process.Create failed with ReturnValue $($created.ReturnValue)" }
           # This is the PID of the `cmd /c` wrapper, not of
@@ -226,7 +239,19 @@ jobs:
           $HERD trust uninstall --yes
           $HERD projects link "$RUNNER_TEMP/myapp" myapp.test
           $HERD proxy start
-          $HERD dns start
+          # macOS: the daemon discovers the runner's resolver
+          # (192.168.64.1) by default, but that vmnet NAT relay
+          # answers UDP and swallows TCP/53 (matrix run
+          # 46383835144: UDP probe 9 ms, TCP probe 3x timed out),
+          # and the daemon's forwarder is TCP-only, so forward
+          # checks can never pass against it. Use 1.1.1.1, which
+          # serves DNS on TCP/53. Linux keeps the discovered
+          # upstream (its resolver answers TCP).
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            $HERD dns start --upstream 1.1.1.1
+          else
+            $HERD dns start
+          fi
           $HERD dns install
           $HERD dns status
           $HERD doctor
@@ -237,8 +262,11 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           function Run([scriptblock]$b) { & $b; if ($LASTEXITCODE -ne 0) { throw "command failed with exit ${LASTEXITCODE}: $($b.ToString().Trim())" } }
-          Run { herd dns uninstall }
-          Run { herd trust uninstall --yes }
+          # Initial cleanup is best-effort because a clean daemon may report no token.
+          herd dns uninstall
+          if ($LASTEXITCODE -ne 0) { Write-Host "Initial DNS uninstall ignored (daemon may be clean)" }
+          herd trust uninstall --yes
+          if ($LASTEXITCODE -ne 0) { Write-Host "Initial trust uninstall ignored (daemon may be clean)" }
           Run { herd projects link "$env:RUNNER_TEMP\myapp" myapp.test }
           Run { herd proxy start }
           # Windows has no /etc/resolv.conf, so the daemon cannot
@@ -258,17 +286,17 @@ jobs:
       - name: DNS checks (unix)
         if: runner.os != 'Windows'
         run: |
-          # Diagnosis (matrix run 46370851548): the last
-          # assertion below is the one that failed on macOS,
-          # almost certainly because the daemon's TCP-only
-          # forwarder got SERVFAIL from the vmnet NAT DNS at
-          # 192.168.64.1. Probe that upstream directly first:
-          # evidence only, these must not fail the step.
+          # macOS uses 1.1.1.1 as its upstream now (see
+          # "Register and link (unix)"): matrix run 46383835144
+          # proved the vmnet NAT relay at 192.168.64.1 answers
+          # UDP in 9 ms but swallows TCP/53, which is why ASSERT
+          # 6 failed there. Probe the new upstream directly
+          # first: evidence only, these must not fail the step.
           if [ "$RUNNER_OS" = "macOS" ]; then
             echo "PROBE: upstream UDP"
-            dig @192.168.64.1 example.com A || true
+            dig @1.1.1.1 example.com A || true
             echo "PROBE: upstream TCP"
-            dig +tcp @192.168.64.1 example.com A || true
+            dig +tcp @1.1.1.1 example.com A || true
           fi
           # Each assertion prints its marker first, so the log
           # shows which one failed instead of dying silently.
@@ -283,7 +311,8 @@ jobs:
           echo "ASSERT 5: NXDOMAIN other.test"
           dig @127.0.0.1 other.test A | grep -q 'status: NXDOMAIN'
           echo "ASSERT 6: example.com forward"
-          test -n "$(dig +short @127.0.0.1 example.com A)"
+          lookup=$(dig +short @127.0.0.1 example.com A)
+          printf '%s\n' "$lookup" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'
 
       - name: DNS checks (windows)
         if: runner.os == 'Windows'
@@ -477,8 +506,11 @@ jobs:
           $r = Resolve-DnsName -Name myapp.test -Type A -Server 127.0.0.1 -DnsOnly
           if (($r | Select-Object -First 1).IPAddress -ne "127.0.0.1") { throw "myapp.test stopped answering with a dead upstream" }
           $failed = $false
-          try { Resolve-DnsName -Name example.com -Type A -Server 127.0.0.1 -DnsOnly | Out-Null } catch { $failed = $true; Write-Host "forward failed as expected: $($_.Exception.Message)" }
-          if (-not $failed) { throw "example.com still resolved with a dead upstream" }
+          try { Resolve-DnsName -Name example.com -Type A -Server 127.0.0.1 -DnsOnly -ErrorAction Stop | Out-Null } catch {
+            $dnsStatus = $_.Exception.Data['DnsStatus']
+            if ($dnsStatus -eq 'SERVFAIL' -or $_.Exception.Message -match 'SERVFAIL|server failure') { $failed = $true; Write-Host "forward failed with SERVFAIL as expected" } else { throw }
+          }
+          if (-not $failed) { throw "example.com did not return SERVFAIL with a dead upstream" }
           Run { herd dns stop }
 
       # Cleanup always runs, even if a check above failed: the
@@ -495,58 +527,63 @@ jobs:
       - name: Cleanup (unix)
         if: always() && runner.os != 'Windows'
         run: |
+          cleanup_failed=0
           HERD="sudo $PWD/target/debug/herd"
-          $HERD dns uninstall || true
-          $HERD trust uninstall --yes || true
-          $HERD doctor || true
-          $HERD dns stop || true
-          $HERD proxy stop || true
+          timeout 60 $HERD dns uninstall || cleanup_failed=1
+          timeout 60 $HERD trust uninstall --yes || cleanup_failed=1
+          timeout 20 $HERD doctor || true
+          timeout 20 $HERD dns stop || true
+          timeout 20 $HERD proxy stop || true
           if [ "$RUNNER_OS" = "Linux" ]; then
-            resolvectl status || true
+            timeout 20 resolvectl status || true
           fi
           if [ "$RUNNER_OS" = "macOS" ]; then
-            scutil --dns || true
-            sudo cat /etc/resolver/test 2>/dev/null || echo "/etc/resolver/test is gone"
+            timeout 20 scutil --dns || true
+            timeout 20 sudo cat /etc/resolver/test 2>/dev/null || echo "/etc/resolver/test is gone"
           fi
-          # Bracket trick: a plain `pkill -f 'herd daemon'`
-          # matches this shell's own command line and kills it.
-          sudo pkill -f 'herd daemo[n]' || true
-          cat "$RUNNER_TEMP/herd-daemon.log" || true
+          timeout 20 sudo pkill -f 'herd daemo[n]' || true
+          timeout 20 cat "$RUNNER_TEMP/herd-daemon.log" || true
+          exit "$cleanup_failed"
 
       - name: Cleanup (windows)
         if: always() && runner.os == 'Windows'
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
-          # Uninstalls are tolerated here for the same reason as
-          # on unix: when the daemon never came up there is
-          # nothing to uninstall, and the step must survive to
-          # print the resolver state and the daemon log.
-          herd dns uninstall | Out-Null
-          herd trust uninstall --yes | Out-Null
-          herd doctor | Out-Null
-          herd dns stop | Out-Null
-          herd proxy stop | Out-Null
-          Get-DnsClientNrptRule | Where-Object { $_.DisplayName -eq "Herd" } | Format-List Name, Namespace, NameServers, Comment
-          # The pid file holds the PID of the `cmd /c` wrapper
-          # that launched the daemon (see "Start the daemon
-          # (windows)"): stopping it does not stop herd.exe
-          # itself, so stop that by name as well.
+          $ErrorActionPreference = 'Continue'
+          $cleanupFailed = $false
+          function Cleanup([scriptblock]$b, [int]$seconds = 20, [bool]$strict = $false) {
+            $job = Start-Job -ScriptBlock $b
+            if (-not (Wait-Job $job -Timeout $seconds)) {
+              Write-Host "cleanup timed out after ${seconds}s: $($b.ToString().Trim())"
+              Stop-Job $job -ErrorAction SilentlyContinue
+              if ($strict) { $script:cleanupFailed = $true }
+              Remove-Job $job -Force -ErrorAction SilentlyContinue
+              return
+            }
+            Receive-Job $job -ErrorAction SilentlyContinue
+            if ($job.State -ne 'Completed' -or $job.ChildJobs[0].JobStateInfo.Reason) {
+              Write-Host "cleanup failed: $($b.ToString().Trim())"
+              if ($strict) { $script:cleanupFailed = $true }
+            }
+            Remove-Job $job -Force -ErrorAction SilentlyContinue
+          }
+          # The uninstall commands are strict: attempt both and report either failure.
+          Cleanup { herd dns uninstall | Out-Null } 60 $true
+          Cleanup { herd trust uninstall --yes | Out-Null } 60 $true
+          Cleanup { herd doctor | Out-Null }
+          Cleanup { herd dns stop | Out-Null }
+          Cleanup { herd proxy stop | Out-Null }
+          Cleanup { Get-DnsClientNrptRule | Where-Object { $_.DisplayName -eq "Herd" } | Format-List Name, Namespace, NameServers, Comment }
           $pidFile = "$env:RUNNER_TEMP\herd-daemon.pid"
           if (Test-Path $pidFile) {
             $wrapperPid = Get-Content $pidFile
-            $wrapper = Get-Process -Id $wrapperPid -ErrorAction SilentlyContinue
-            if ($wrapper) {
-              Write-Host "stopping daemon wrapper PID $wrapperPid"
-              Stop-Process -Id $wrapperPid -Force -ErrorAction SilentlyContinue
-            } else {
-              Write-Host "daemon wrapper PID $wrapperPid is already gone"
-            }
+            Cleanup { Stop-Process -Id $using:wrapperPid -Force -ErrorAction SilentlyContinue } 20
           }
-          Get-Process -Name herd -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-          Get-Content "$env:RUNNER_TEMP\herd-daemon.log" -ErrorAction SilentlyContinue
-          Get-Content "$env:RUNNER_TEMP\herd-daemon.err.log" -ErrorAction SilentlyContinue
+          Cleanup { Get-Process -Name herd -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }
+          Cleanup { Get-Content "$env:RUNNER_TEMP\herd-daemon.log" -ErrorAction SilentlyContinue }
+          Cleanup { Get-Content "$env:RUNNER_TEMP\herd-daemon.err.log" -ErrorAction SilentlyContinue }
           Write-Host "cleanup done"
+          if ($cleanupFailed) { throw "one or more strict cleanup operations failed or timed out" }
 
       - name: Upload daemon log on failure
         if: failure()
