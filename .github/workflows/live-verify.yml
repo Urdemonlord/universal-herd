@@ -299,7 +299,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { Write-Host "net stop w3svc exited $LASTEXITCODE (W3SVC may be absent or already stopped), continuing" }
           Write-Host "=== Listeners on 80/443/53 after stopping W3SVC ==="
           netstat -ano | findstr ":80 :443 :53"
-          $still80 = netstat -ano | Select-String ':80\s'
+          # Round 5 printed a false-positive WARNING here:
+          # ':80\s' also matches OUTBOUND connections to a
+          # remote :80 (netstat pads the remote address with
+          # spaces before ESTABLISHED). Only a local LISTENING
+          # socket means :80 is still held.
+          $still80 = netstat -ano | Select-String ':80\s+.*LISTENING'
           if ($still80) { Write-Host "WARNING: :80 is still LISTENING after stopping W3SVC" } else { Write-Host ":80 is free after stopping W3SVC" }
           foreach ($port in 80, 443, 53) {
             netsh interface ipv4 add excludedportrange protocol=tcp startport=$port numberofports=1 store=persistent
@@ -517,7 +522,15 @@ jobs:
           $http = curl.exe -fsS http://myapp.test/
           if ($LASTEXITCODE -ne 0) { throw "curl http://myapp.test/ failed (exit $LASTEXITCODE)" }
           if (-not ($http | Select-String -Quiet 'HERD-LIVE-VERIFY-MYAPP')) { throw "HTTP response did not contain the marker" }
-          $https = curl.exe -fsS https://myapp.test/
+          # Schannel does a revocation check on every handshake
+          # and the local Herd CA has no CRL/OCSP points, so a
+          # plain curl fails with CRYPT_E_NO_REVOCATION_CHECK
+          # (0x80092012) even though the CA is trusted (matrix
+          # run 46399564616). --ssl-no-revoke (curl 7.44.0+,
+          # Schannel-only, curl docs CURLOPT_SSL_OPTIONS) skips
+          # only the revocation check; chain, CA, and hostname
+          # are still validated, unlike -k/--insecure.
+          $https = curl.exe -fsS --ssl-no-revoke https://myapp.test/
           if ($LASTEXITCODE -ne 0) { throw "curl https://myapp.test/ failed (exit $LASTEXITCODE)" }
           if (-not ($https | Select-String -Quiet 'HERD-LIVE-VERIFY-MYAPP')) { throw "HTTPS response did not contain the marker" }
 
