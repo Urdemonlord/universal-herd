@@ -271,6 +271,13 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           HERD="sudo $PWD/target/debug/herd"
+          # Print the link state first: if the query below fails
+          # this step dies here and the Registration evidence step
+          # is skipped, so the state would otherwise be lost.
+          ip addr show herd-dns || true
+          resolvectl status herd-dns || true
+          resolvectl dns herd-dns || true
+          resolvectl domain herd-dns || true
           resolvectl query myapp.test | grep -q '127.0.0.1'
           getent hosts myapp.test | grep -q '127.0.0.1'
           resolvectl domain herd-dns | grep -q '~test'
