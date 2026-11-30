@@ -495,6 +495,12 @@ pub(crate) fn run_command(program: &str, args: &[&str]) -> Result<String, String
     // would resolve a bare name through the process-wide PATH,
     // which the tests must not mutate (see the test-only
     // prepend in `runtimes::path_dirs`).
+    // Log every invocation (and its failure) to stderr: the
+    // daemon's stderr lands in herd-daemon.log, so this is the
+    // record of which `ip` / `resolvectl` commands actually ran
+    // during resolver registration. Arguments here are command
+    // names, flags and paths only, never tokens or secrets.
+    eprintln!("herd: run {program} {}", args.join(" "));
     let resolved = crate::runtimes::resolve_command(program)
         .ok_or_else(|| format!("cannot run {program}: not found in PATH"))?;
     let output = std::process::Command::new(resolved)
@@ -506,10 +512,13 @@ pub(crate) fn run_command(program: &str, args: &[&str]) -> Result<String, String
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     let detail = stderr.trim();
-    if detail.is_empty() {
-        return Err(format!("{program} {} failed with status {}", args.join(" "), output.status));
-    }
-    Err(format!("{program} {} failed: {detail}", args.join(" ")))
+    let error = if detail.is_empty() {
+        format!("{program} {} failed with status {}", args.join(" "), output.status)
+    } else {
+        format!("{program} {} failed: {detail}", args.join(" "))
+    };
+    eprintln!("herd: {error}");
+    Err(error)
 }
 
 /// Name of the dummy interface the Linux resolver
