@@ -835,7 +835,7 @@
     if (
       !(await askConfirm(
         'Install the Herd local CA into the system trust store? Browsers using the system store will then trust https://*.test without a warning.',
-      ))
+      )) || busy
     )
       return;
     busy = 'trust-install';
@@ -858,7 +858,7 @@
     if (
       !(await askConfirm(
         'Remove the Herd local CA from the system trust store? https://*.test sites will warn again until it is reinstalled.',
-      ))
+      )) || busy
     )
       return;
     busy = 'trust-uninstall';
