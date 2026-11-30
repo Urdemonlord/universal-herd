@@ -590,6 +590,88 @@ jobs:
           if (-not $failed) { throw "example.com did not return SERVFAIL with a dead upstream" }
           Run { herd dns stop }
 
+      # E1 (diagnosis 30 Nov 2026): compare `security
+      # remove-trusted-cert -d` with the real CA file (probe a)
+      # against the daemon's temp PEM export (probe b). Round 7
+      # proved the hang is in remove-trusted-cert, not
+      # delete-certificate; the docs do not explain why add works
+      # as root but remove hangs. Evidence only: every probe is
+      # best-effort and this step always exits 0, so it cannot
+      # fail the job. It runs after the functional steps, while
+      # the CA is still trusted, and before Cleanup (which may
+      # then see a trust store already changed by a successful
+      # probe; that is intended evidence, not interference).
+      - name: E1 remove-trusted-cert file comparison (macos)
+        if: runner.os == 'macOS'
+        # Worst case: 20 s (probe a) + 20 s (re-install) + 20 s
+        # (probe b) + overhead, far below 5 minutes.
+        timeout-minutes: 5
+        run: |
+          # macOS ships no GNU `timeout`; use the same perl-alarm
+          # shim as Cleanup (unix) (matrix runs 46386723096 /
+          # 46389279469 / 46421739771): `timeout N cmd` runs as
+          # `perl -e 'alarm N; exec cmd'`. The order is
+          # `timeout 20 sudo ...`, NEVER `sudo timeout 20 ...`:
+          # sudo does not inherit shell functions, and there is
+          # no `timeout` binary on macOS.
+          if ! command -v timeout >/dev/null 2>&1; then
+            if command -v perl >/dev/null 2>&1; then
+              timeout() { perl -e 'alarm shift(@ARGV); exec @ARGV' "$@"; }
+            else
+              timeout() { shift; "$@"; }
+            fi
+          fi
+          CA_CRT="/Users/runner/Library/Application Support/id.Meow-Labs.Universal-Herd/certs/ca.crt"
+          echo "E1: HOME=$HOME"
+          CA_OK=0
+          if [ -f "$CA_CRT" ]; then
+            CA_OK=1
+            echo "E1: CA_CRT exists: $CA_CRT"
+          else
+            echo "E1: CA_CRT missing: $CA_CRT (probes skipped)"
+          fi
+          # E5 control: admin trust settings before the probes,
+          # and the authorization rule for admin trust settings.
+          echo "E1: admin trust settings (Herd entries) before probes:"
+          security dump-trust-settings -d | grep -i herd || echo "E1: no Herd entry in admin trust settings"
+          security authorizationdb read com.apple.trust-settings.admin || true
+          if [ "$CA_OK" = "1" ]; then
+            # Probe (a): remove with the real CA file, the exact
+            # mkcert form. Success here + hang in (b) proves O1.
+            timeout 20 sudo security remove-trusted-cert -d "$CA_CRT" || echo "E1 probe (a) exit=$?"
+            echo "E1: admin trust settings (Herd entries) after probe (a):"
+            security dump-trust-settings -d | grep -i herd || echo "E1: no Herd entry in admin trust settings"
+            # Re-install trust for probe (b): the exact install
+            # command from trust.rs, proven headless in round 7.
+            # Best-effort: if it fails, say so and continue.
+            timeout 20 sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$CA_CRT" || echo "E1 re-install exit=$?"
+            echo "E1: admin trust settings (Herd entries) after re-install:"
+            security dump-trust-settings -d | grep -i herd || echo "E1: no Herd entry in admin trust settings"
+            # Probe (b): remove with a temp PEM export, the exact
+            # form the daemon uses (find-certificate -p export,
+            # then remove-trusted-cert -d on the temp file).
+            sudo security find-certificate -p -c "Herd Local CA" -a /Library/Keychains/System.keychain > /tmp/herd-e1-temp.pem || echo "E1 temp export exit=$?"
+            if [ -s /tmp/herd-e1-temp.pem ]; then
+              echo "E1: temp PEM non-empty"
+            else
+              echo "E1: temp PEM empty or missing"
+            fi
+            # E2: run (b) in the background and look for a
+            # SecurityAgent dialog process while it runs. A
+            # SecurityAgent line means a real prompt (H1/H2);
+            # no such line while `security` is stuck points at
+            # the trustd side (H5).
+            timeout 20 sudo security remove-trusted-cert -d /tmp/herd-e1-temp.pem &
+            E1_PID=$!
+            sleep 5
+            echo "E1: processes while probe (b) runs:"
+            ps aux | grep -iE 'SecurityAgent|trustd' | grep -v grep || echo "E1: no SecurityAgent/trustd lines"
+            wait "$E1_PID" || echo "E1 probe (b) exit=$?"
+            echo "E1: admin trust settings (Herd entries) after probe (b):"
+            security dump-trust-settings -d | grep -i herd || echo "E1: no Herd entry in admin trust settings"
+          fi
+          echo "E1 done"
+
       # Cleanup always runs, even if a check above failed: the
       # runner's resolver and trust store must be left clean.
       # The uninstalls here are tolerated: when the daemon never
@@ -672,8 +754,8 @@ jobs:
             Remove-Job $job -Force -ErrorAction SilentlyContinue
           }
           # The uninstall commands are strict: attempt both and report either failure.
-          Cleanup { herd dns uninstall | Out-Null } 60 $true
-          Cleanup { herd trust uninstall --yes | Out-Null } 60 $true
+          Cleanup { herd dns uninstall | Out-Null; if ($LASTEXITCODE -ne 0) { throw "herd dns uninstall failed with exit $LASTEXITCODE" } } 60 $true
+          Cleanup { herd trust uninstall --yes | Out-Null; if ($LASTEXITCODE -ne 0) { throw "herd trust uninstall failed with exit $LASTEXITCODE" } } 60 $true
           Cleanup { herd doctor | Out-Null }
           Cleanup { herd dns stop | Out-Null }
           Cleanup { herd proxy stop | Out-Null }
