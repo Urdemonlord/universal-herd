@@ -278,6 +278,12 @@ jobs:
           resolvectl status herd-dns || true
           resolvectl dns herd-dns || true
           resolvectl domain herd-dns || true
+          # Dry-run 4 showed Current Scopes: none on herd-dns, so
+          # resolved ignores the link for DNS. Capture the wider
+          # state before the query: whether networkd manages the
+          # link at all, and the global resolver picture.
+          networkctl status herd-dns || true
+          resolvectl status || true
           resolvectl query myapp.test | grep -q '127.0.0.1'
           getent hosts myapp.test | grep -q '127.0.0.1'
           resolvectl domain herd-dns | grep -q '~test'
