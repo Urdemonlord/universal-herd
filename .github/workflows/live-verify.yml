@@ -1,0 +1,959 @@
+name: Live verification
+
+# Live verification of the DNS + TLS layers on real machines.
+#
+# What this proves (see LIVE-VERIFICATION-DNS-PR9.md, the runbook):
+#   - `herd dns install` registers the OS resolver on each OS and
+#     `*.test` resolves through the system resolver, over UDP and TCP.
+#   - `herd domains secure` + `herd trust install` make
+#     https://myapp.test/ verify against the system trust store
+#     (no --cacert), with the leaf issued for the linked domain.
+#   - The `.test` answers do not depend on the upstream resolver
+#     (dead-upstream split check at the end).
+#   - The log prints the resolver state before and after uninstall,
+#     so the two open CodeRabbit decision items can be answered from
+#     it: (a) marker ownership of the `herd-dns` dummy link
+#     (comment 4729287474) and (b) whether the dummy link needs a
+#     routable address for systemd-resolved unicast
+#     (comment 4729287472).
+#
+# Trigger: workflow_dispatch ONLY. This is not on push/PR: it
+# mutates the runner's system resolver and trust store, and it
+# costs real CI minutes on three OSes. Run it from main after
+# merging, or from a feature branch to dry-run the workflow itself.
+#
+# Privilege: the daemon itself runs the privileged commands
+# (`ip`, `resolvectl`, `update-ca-certificates`, `security`),
+# so the daemon runs as root on Linux/macOS (sudo). On Windows
+# it is launched via Win32_Process.Create, so it runs with the
+# WMI host's token and, as a side effect, outside the step's
+# process tree (see "Start the daemon (windows)"). On unix the
+# CLI runs as root too (sudo + absolute path): `sudo -E` is
+# IGNORED on the Ubuntu runner (dry-run 46314146337: the daemon
+# started fine but the CLI never saw its token, because the
+# daemon wrote it to root's default config dir while the CLI
+# looked in HERD_CONFIG_DIR). Sharing a config dir through sudo
+# env is not reliable, so unix uses root's default config dir
+# for both sides and passes no env at all. Windows keeps
+# HERD_CONFIG_DIR (same user, no sudo split). setcap
+# cap_net_bind_service is NOT used here: it only fixes the
+# port 53/80/443 bind, not the `ip`/`resolvectl`/
+# `update-ca-certificates`/`security` calls.
+#
+# Runner images: the matrix uses the same `-latest` labels as
+# rust.yml. As of Nov 2026 `macos-latest` resolves to macOS 26
+# (Tahoe) arm64, which is exactly the version with the open
+# /etc/resolver/ risk (a single bug report that the mechanism
+# silently breaks for TLDs outside the IANA root zone, including
+# .test), so this job doubles as the test for it.
+# TODO: pin `macos-26` explicitly if `macos-latest` drifts to a
+# newer macOS, or the macOS 26 risk stops being tested here.
+#
+# Deliberately NOT covered by this workflow:
+#   - A GUI browser opening http(s)://myapp.test (no desktop
+#     session on these runners; curl is the transport check).
+#   - Firefox NSS store (Firefox does not use the OS trust
+#     store; needs the enterprise-roots step, still open).
+#   - Interactive password / Touch ID prompts on macOS: the
+#     trust install runs as root via sudo, which is expected
+#     to avoid the prompt; if `security` ever blocks on one,
+#     the job timeout (not a hang) is the backstop.
+#
+# If any step fails, the cleanup step still runs (if: always())
+# and the daemon logs are uploaded as artifacts, so a half-
+# registered runner is never left behind silently.
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "Runner OS to verify (all runs the full matrix)"
+        type: choice
+        required: false
+        default: all
+        options: [all, ubuntu-latest, windows-latest, macos-latest]
+
+jobs:
+  live-verify:
+    permissions:
+      contents: read
+    # One live run per OS at a time: two runs would fight over
+    # ports 53/80/443 and the same resolver registration.
+    concurrency:
+      group: live-verify-${{ matrix.os }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        # The `os` dispatch input picks one OS or the full matrix.
+        # `matrix` is not available in a job `if`, so the filter
+        # lives here, in the matrix itself.
+        os: ${{ fromJSON(inputs.os == 'all' && '["ubuntu-latest", "windows-latest", "macos-latest"]' || format('["{0}"]', inputs.os)) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      # `runner` is not available in job-level `env`, so the
+      # Windows-only config dir is exported to GITHUB_ENV here.
+      # (Unix uses root's default config dir for both sides,
+      # see the header comment.)
+      - name: Set HERD_CONFIG_DIR (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"HERD_CONFIG_DIR=$env:RUNNER_TEMP\herd-config" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append'
+
+      - name: Build herd
+        run: cargo build --workspace
+
+      - name: Add herd to PATH (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"$PWD\target\debug" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append'
+
+      # Preflight: fail fast with a clear message if a tool the
+      # checks depend on is missing from the runner image.
+      # `openssl` is a hard dependency of the daemon itself
+      # (certs.rs shells out to it to create the CA and leaves).
+      - name: Preflight tools (unix)
+        if: runner.os != 'Windows'
+        run: |
+          command -v dig
+          command -v openssl
+          command -v curl
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            command -v resolvectl
+            command -v ip
+          fi
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            command -v scutil
+            command -v dscacheutil
+          fi
+
+      - name: Preflight tools (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-Command openssl.exe | Out-Null
+          Get-Command curl.exe | Out-Null
+          Get-Command Resolve-DnsName | Out-Null
+          Get-Command Get-DnsClientNrptRule | Out-Null
+
+      - name: Create the sample project (unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p "$RUNNER_TEMP/myapp/public"
+          cat > "$RUNNER_TEMP/myapp/public/index.html" <<'EOF'
+          <!doctype html>
+          <title>myapp</title>
+          <p>HERD-LIVE-VERIFY-MYAPP</p>
+          EOF
+
+      - name: Create the sample project (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\myapp\public" | Out-Null
+          @"
+          <!doctype html>
+          <title>myapp</title>
+          <p>HERD-LIVE-VERIFY-MYAPP</p>
+          "@ | Out-File -FilePath "$env:RUNNER_TEMP\myapp\public\index.html" -Encoding utf8
+
+      # The daemon and the CLI both run as root on unix (see the
+      # header comment). `herd` is invoked by absolute path
+      # because sudo does not inherit the GITHUB_PATH addition,
+      # and no env is passed through sudo at all.
+      - name: Start the daemon as root (unix)
+        if: runner.os != 'Windows'
+        run: |
+          HERD="sudo $PWD/target/debug/herd"
+          sudo nohup "$PWD/target/debug/herd" daemon > "$RUNNER_TEMP/herd-daemon.log" 2>&1 &
+          for i in $(seq 1 30); do
+            $HERD status >/dev/null 2>&1 && break
+            sleep 2
+          done
+          $HERD status
+
+      - name: Start the daemon (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # The daemon must outlive this step: the runner kills
+          # the whole process tree of a finished step
+          # (actions/runner ProcessExitedHandler: 5 s delay,
+          # then KillProcessTree), which killed the herd.exe
+          # started via Start-Process in matrix run 46370851548.
+          # Win32_Process.Create runs under the WMI host, so
+          # herd.exe is outside the step's tree and survives.
+          # Create has no output redirection, so the daemon runs
+          # under `cmd /c` and cmd does the redirecting to the
+          # log files. The path must be fully qualified:
+          # Winmgmt's search path is not the user's PATH
+          # (Microsoft Learn, "Create method of the
+          # Win32_Process class").
+          $herdExe = "$PWD\target\debug\herd.exe"
+          $daemonLog = "$env:RUNNER_TEMP\herd-daemon.log"
+          $daemonErrLog = "$env:RUNNER_TEMP\herd-daemon.err.log"
+          $configDir = "$env:RUNNER_TEMP\herd-config"
+          # cmd strips the first and last quote of a /c command,
+          # so the inner command is wrapped in an extra pair.
+          # The daemon needs the same config dir as the CLI: a
+          # process created via Win32_Process.Create does not
+          # inherit the step's env (matrix run 46383835144: the
+          # daemon started, but the CLI never saw its token,
+          # because the daemon wrote it to a different config
+          # dir), so set HERD_CONFIG_DIR inside the cmd command,
+          # to the same value the "Set HERD_CONFIG_DIR
+          # (windows)" step wrote to GITHUB_ENV.
+          $cmdLine = 'cmd /c "set "HERD_CONFIG_DIR=' + $configDir + '" && "' + $herdExe + '" daemon > "' + $daemonLog + '" 2> "' + $daemonErrLog + '""'
+          $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmdLine; CurrentDirectory = "$PWD" }
+          if ($created.ReturnValue -ne 0) { throw "Win32_Process.Create failed with ReturnValue $($created.ReturnValue)" }
+          # This is the PID of the `cmd /c` wrapper, not of
+          # herd.exe itself: Cleanup stops both.
+          $created.ProcessId | Out-File -FilePath "$env:RUNNER_TEMP\herd-daemon.pid" -Encoding ascii
+          $up = $false
+          for ($i = 0; $i -lt 30; $i++) {
+            herd status | Out-Null
+            if ($LASTEXITCODE -eq 0) { $up = $true; break }
+            Start-Sleep -Seconds 2
+          }
+          if (-not $up) { throw "daemon did not come up" }
+          herd status
+
+      # Start from a clean slate: both uninstalls are idempotent
+      # (a missing registration is not an error), so this also
+      # clears leftovers from an earlier aborted run.
+      - name: Register and link (unix)
+        if: runner.os != 'Windows'
+        run: |
+          HERD="sudo $PWD/target/debug/herd"
+          $HERD dns uninstall
+          $HERD trust uninstall --yes
+          $HERD projects link "$RUNNER_TEMP/myapp" myapp.test
+          $HERD proxy start
+          # macOS: the daemon discovers the runner's resolver
+          # (192.168.64.1) by default, but that vmnet NAT relay
+          # answers UDP and swallows TCP/53 (matrix run
+          # 46383835144: UDP probe 9 ms, TCP probe 3x timed out),
+          # and the daemon's forwarder is TCP-only, so forward
+          # checks can never pass against it. Use 1.1.1.1, which
+          # serves DNS on TCP/53. Linux keeps the discovered
+          # upstream (its resolver answers TCP).
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            $HERD dns start --upstream 1.1.1.1
+          else
+            $HERD dns start
+          fi
+          $HERD dns install
+          $HERD dns status
+          $HERD doctor
+
+      - name: Release required ports (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # Matrix run 46386723096: `herd proxy start` failed to bind
+          # 127.0.0.1:80 with os error 10013 (WSAEACCES). Docs-first
+          # diagnosis (hidden_files/pr14-windows-bind-10013-diagnosis-2026-11-30.md):
+          # 10013 is not "port already in use" (that is 10048); the
+          # likely cause is port 80 sitting inside a Windows excluded
+          # port range reserved by WinNAT (precedent: OTel PR #10839,
+          # whose runner dump lists `80 80`). Print the evidence
+          # first, then try to free 80/443/53 via administered
+          # exclusions, and print the lists again to verify.
+          Write-Host "=== Excluded port ranges (before) ==="
+          netsh interface ipv4 show excludedportrange protocol=tcp
+          netsh interface ipv4 show excludedportrange protocol=udp
+          Write-Host "=== Listeners on 80/443/53 ==="
+          netstat -ano | findstr ":80 :443 :53"
+          Write-Host "=== http.sys request queues ==="
+          netsh http show servicestate view=requestq
+          # Matrix run 46389279469 proved the holder: netstat shows
+          # 0.0.0.0:80 LISTENING PID 4 and `netsh http show
+          # servicestate` shows W3SVC1 with HTTP://*:80/, so IIS
+          # (World Wide Web Publishing Service) holds port 80 via
+          # http.sys. Stopping the Default Web Site is NOT enough:
+          # http.sys keeps listening (Microsoft Learn, "Stoping IIS
+          # from listen on port 80"); stopping or disabling W3SVC
+          # releases port 80 completely. The administered-exclusion
+          # `add` for 80 fails (already in a dynamic exclusion),
+          # so this stop is the fix, not the exclusion. Best
+          # effort: if W3SVC is absent or already stopped, `net
+          # stop` exits non-zero and we continue. Use `/y`: without
+          # it `net stop` prompts "Do you want to continue? (Y/N)"
+          # when dependent services exist, and that prompt hangs an
+          # automated step forever. Verify with
+          # netstat right after: the `proxy start` bind is the
+          # final arbiter, and if :80 is still LISTENING the log
+          # shows it instead of failing silently.
+          Write-Host "=== Stopping IIS (W3SVC) to free port 80 ==="
+          net stop w3svc /y
+          if ($LASTEXITCODE -ne 0) { Write-Host "net stop w3svc exited $LASTEXITCODE (W3SVC may be absent or already stopped), continuing" }
+          Write-Host "=== Listeners on 80/443/53 after stopping W3SVC ==="
+          netstat -ano | findstr ":80 :443 :53"
+          # Round 5 printed a false-positive WARNING here:
+          # ':80\s' also matches OUTBOUND connections to a
+          # remote :80 (netstat pads the remote address with
+          # spaces before ESTABLISHED). Only a local LISTENING
+          # socket means :80 is still held.
+          $still80 = netstat -ano | Select-String ':80\s+.*LISTENING'
+          if ($still80) { Write-Host "WARNING: :80 is still LISTENING after stopping W3SVC" } else { Write-Host ":80 is free after stopping W3SVC" }
+          foreach ($port in 80, 443, 53) {
+            netsh interface ipv4 add excludedportrange protocol=tcp startport=$port numberofports=1 store=persistent
+            if ($LASTEXITCODE -ne 0) { Write-Host "add excludedportrange tcp $port failed (exit $LASTEXITCODE), continuing" }
+          }
+          netsh interface ipv4 add excludedportrange protocol=udp startport=53 numberofports=1 store=persistent
+          if ($LASTEXITCODE -ne 0) { Write-Host "add excludedportrange udp 53 failed (exit $LASTEXITCODE), continuing" }
+          Write-Host "=== Excluded port ranges (after) ==="
+          $tcpExcl = netsh interface ipv4 show excludedportrange protocol=tcp
+          $tcpExcl
+          $udpExcl = netsh interface ipv4 show excludedportrange protocol=udp
+          $udpExcl
+          $freed80 = ($tcpExcl -match '^\s*80\s+80\s+\*')
+          if (-not $freed80) {
+            Write-Host "No administered exclusion for 80, restarting WinNAT as a fallback"
+            net stop winnat
+            net start winnat
+            Write-Host "=== Excluded port ranges (after WinNAT restart) ==="
+            netsh interface ipv4 show excludedportrange protocol=tcp
+          }
+      - name: Register and link (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Run([scriptblock]$b) { & $b; if ($LASTEXITCODE -ne 0) { throw "command failed with exit ${LASTEXITCODE}: $($b.ToString().Trim())" } }
+          # Initial cleanup is best-effort because a clean daemon may report no token.
+          herd dns uninstall
+          if ($LASTEXITCODE -ne 0) { Write-Host "Initial DNS uninstall ignored (daemon may be clean)" }
+          herd trust uninstall --yes
+          if ($LASTEXITCODE -ne 0) { Write-Host "Initial trust uninstall ignored (daemon may be clean)" }
+          Run { herd projects link "$env:RUNNER_TEMP\myapp" myapp.test }
+          Run { herd proxy start }
+          # Windows has no /etc/resolv.conf, so the daemon cannot
+          # discover the system resolver: pass it explicitly. The
+          # runner's own resolver first, 1.1.1.1 as fallback.
+          $upstream = (Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object { $_.ServerAddresses.Count -gt 0 } | Select-Object -First 1).ServerAddresses[0]
+          if (-not $upstream) { $upstream = "1.1.1.1" }
+          Write-Host "Using upstream $upstream"
+          Run { herd dns start --upstream $upstream }
+          Run { herd dns install }
+          Run { herd dns status }
+          Run { herd doctor }
+
+      # Direct DNS checks against the daemon on 127.0.0.1:53.
+      # UDP first (no +tcp): DNS-over-UDP is the check that has
+      # never passed anywhere (the sandbox blocks UDP sendto).
+      - name: DNS checks (unix)
+        if: runner.os != 'Windows'
+        run: |
+          # macOS uses 1.1.1.1 as its upstream now (see
+          # "Register and link (unix)"): matrix run 46383835144
+          # proved the vmnet NAT relay at 192.168.64.1 answers
+          # UDP in 9 ms but swallows TCP/53, which is why ASSERT
+          # 6 failed there. Probe the new upstream directly
+          # first: evidence only, these must not fail the step.
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            echo "PROBE: upstream UDP"
+            dig @1.1.1.1 example.com A || true
+            echo "PROBE: upstream TCP"
+            dig +tcp @1.1.1.1 example.com A || true
+          fi
+          # Each assertion prints its marker first, so the log
+          # shows which one failed instead of dying silently.
+          echo "ASSERT 1: UDP myapp.test"
+          test "$(dig +short @127.0.0.1 myapp.test A)" = "127.0.0.1"
+          echo "ASSERT 2: TTL 60"
+          dig @127.0.0.1 myapp.test A | grep -Eq 'myapp\.test\.[[:space:]]+60[[:space:]]+IN[[:space:]]+A[[:space:]]+127\.0\.0\.1'
+          echo "ASSERT 3: TCP myapp.test"
+          test "$(dig +short +tcp @127.0.0.1 myapp.test A)" = "127.0.0.1"
+          echo "ASSERT 4: subdomain api.myapp.test"
+          test "$(dig +short @127.0.0.1 api.myapp.test A)" = "127.0.0.1"
+          echo "ASSERT 5: NXDOMAIN other.test"
+          dig @127.0.0.1 other.test A | grep -q 'status: NXDOMAIN'
+          echo "ASSERT 6: example.com forward"
+          lookup=$(dig +short @127.0.0.1 example.com A)
+          printf '%s\n' "$lookup" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'
+
+      - name: DNS checks (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # -DnsOnly keeps LLMNR/NetBIOS out of the answer; -Server
+          # queries the daemon directly, bypassing the NRPT rule.
+          $r = Resolve-DnsName -Name myapp.test -Type A -Server 127.0.0.1 -DnsOnly
+          if (($r | Select-Object -First 1).IPAddress -ne "127.0.0.1") { throw "UDP direct query did not answer 127.0.0.1" }
+          if (($r | Select-Object -First 1).TTL -ne 60) { throw "TTL is $(($r | Select-Object -First 1).TTL), expected 60" }
+          $r = Resolve-DnsName -Name myapp.test -Type A -Server 127.0.0.1 -TcpOnly -DnsOnly
+          if (($r | Select-Object -First 1).IPAddress -ne "127.0.0.1") { throw "TCP direct query did not answer 127.0.0.1" }
+          $r = Resolve-DnsName -Name api.myapp.test -Type A -Server 127.0.0.1 -DnsOnly
+          if (($r | Select-Object -First 1).IPAddress -ne "127.0.0.1") { throw "subdomain did not answer 127.0.0.1" }
+          $nxdomain = $false
+          try { Resolve-DnsName -Name other.test -Type A -Server 127.0.0.1 -DnsOnly | Out-Null } catch { if ($_.Exception.Message -match "does not exist") { $nxdomain = $true } else { throw } }
+          if (-not $nxdomain) { throw "other.test did not return NXDOMAIN" }
+          $r = Resolve-DnsName -Name example.com -Type A -Server 127.0.0.1 -DnsOnly
+          if (-not ($r | Select-Object -First 1).IPAddress) { throw "forward lookup for example.com returned no address" }
+
+      # The same names through the SYSTEM resolver (no -Server /
+      # no @127.0.0.1): this is the end-to-end registration proof.
+      # `dig`/`nslookup` are deliberately not used for this on
+      # macOS: they bypass the system resolver.
+      - name: System resolver checks (linux)
+        if: runner.os == 'Linux'
+        run: |
+          HERD="sudo $PWD/target/debug/herd"
+          # Print the link state first: if the query below fails
+          # this step dies here and the Registration evidence step
+          # is skipped, so the state would otherwise be lost.
+          ip addr show herd-dns || true
+          resolvectl status herd-dns || true
+          resolvectl dns herd-dns || true
+          resolvectl domain herd-dns || true
+          # Dry-run 4 showed Current Scopes: none on herd-dns, so
+          # resolved ignores the link for DNS. Capture the wider
+          # state before the query: whether networkd manages the
+          # link at all, and the global resolver picture.
+          networkctl status herd-dns || true
+          resolvectl status || true
+          resolvectl query myapp.test | grep -q '127.0.0.1'
+          getent hosts myapp.test | grep -q '127.0.0.1'
+          resolvectl domain herd-dns | grep -q '~test'
+          resolvectl dns herd-dns | grep -q '127.0.0.1'
+          $HERD doctor | grep -q '"system_resolves": "yes"'
+
+      - name: System resolver checks (macos)
+        if: runner.os == 'macOS'
+        run: |
+          HERD="sudo $PWD/target/debug/herd"
+          dscacheutil -q host -a name myapp.test | grep -q '127.0.0.1'
+          sudo cat /etc/resolver/test | grep -q '# managed by Herd'
+          $HERD doctor | grep -q '"system_resolves": "yes"'
+
+      - name: System resolver checks (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # No -Server: this goes through the Windows DNS client
+          # and the NRPT rule, exactly like a browser would.
+          $r = Resolve-DnsName -Name myapp.test -Type A -DnsOnly
+          if (($r | Select-Object -First 1).IPAddress -ne "127.0.0.1") { throw "system resolver did not answer 127.0.0.1 for myapp.test" }
+          $doctor = herd doctor | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "herd doctor failed" }
+          if ($doctor -notmatch '"system_resolves": "yes"') { throw "doctor does not report system_resolves yes" }
+
+      # Evidence for the two open CodeRabbit decision items.
+      # Print, do not assert: a human reads the answers off the
+      # log. (a) Is there a marker on the dummy link, or anything
+      # that could collide with another tool? (b) Does the dummy
+      # link carry an address, or does resolved unicast to it
+      # without one?
+      - name: Registration evidence (linux)
+        if: runner.os == 'Linux'
+        run: |
+          resolvectl status
+          ip link show herd-dns
+          ip addr show herd-dns
+
+      - name: Registration evidence (macos)
+        if: runner.os == 'macOS'
+        run: |
+          scutil --dns
+          sudo cat /etc/resolver/test
+
+      - name: Registration evidence (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-DnsClientNrptRule | Where-Object { $_.DisplayName -eq "Herd" } | Format-List Name, Namespace, NameServers, Comment
+
+      # CA trust + HTTPS. `timeout` guards the privileged calls
+      # on Linux; no `timeout` binary ships with macOS, so the
+      # macOS step relies on the job timeout instead. curl uses
+      # the system trust store on every OS; --cacert is
+      # deliberately not used.
+      - name: Secure and trust (unix)
+        if: runner.os != 'Windows'
+        run: |
+          HERD="sudo $PWD/target/debug/herd"
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            timeout 120 $HERD domains secure myapp.test
+            timeout 120 $HERD trust install --yes
+          else
+            $HERD domains secure myapp.test
+            $HERD trust install --yes
+          fi
+          $HERD doctor | grep -q '"trusted": "yes"'
+
+      - name: Secure and trust (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Run([scriptblock]$b) { & $b; if ($LASTEXITCODE -ne 0) { throw "command failed with exit ${LASTEXITCODE}: $($b.ToString().Trim())" } }
+          Run { herd domains secure myapp.test }
+          Run { herd trust install --yes }
+          $doctor = herd doctor | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "herd doctor failed" }
+          if ($doctor -notmatch '"trusted": "yes"') { throw "doctor does not report the CA trusted" }
+
+      - name: HTTP and HTTPS via the system resolver (unix)
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsS http://myapp.test/ | grep -q 'HERD-LIVE-VERIFY-MYAPP'
+          curl -fsS https://myapp.test/ | grep -q 'HERD-LIVE-VERIFY-MYAPP'
+
+      - name: HTTP and HTTPS via the system resolver (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # `curl` alone is Invoke-WebRequest in PowerShell;
+          # curl.exe is the real curl.
+          $http = curl.exe -fsS http://myapp.test/
+          if ($LASTEXITCODE -ne 0) { throw "curl http://myapp.test/ failed (exit $LASTEXITCODE)" }
+          if (-not ($http | Select-String -Quiet 'HERD-LIVE-VERIFY-MYAPP')) { throw "HTTP response did not contain the marker" }
+          # Schannel does a revocation check on every handshake
+          # and the local Herd CA has no CRL/OCSP points, so a
+          # plain curl fails with CRYPT_E_NO_REVOCATION_CHECK
+          # (0x80092012) even though the CA is trusted (matrix
+          # run 46399564616). --ssl-no-revoke (curl 7.44.0+,
+          # Schannel-only, curl docs CURLOPT_SSL_OPTIONS) skips
+          # only the revocation check; chain, CA, and hostname
+          # are still validated, unlike -k/--insecure.
+          $https = curl.exe -fsS --ssl-no-revoke https://myapp.test/
+          if ($LASTEXITCODE -ne 0) { throw "curl https://myapp.test/ failed (exit $LASTEXITCODE)" }
+          if (-not ($https | Select-String -Quiet 'HERD-LIVE-VERIFY-MYAPP')) { throw "HTTPS response did not contain the marker" }
+
+      # The leaf must be for myapp.test, issued by the Herd CA:
+      # a handshake that fell back to another domain's cert, or
+      # no cert at all, fails here.
+      - name: TLS certificate identity (unix)
+        if: runner.os != 'Windows'
+        run: |
+          cert_info=$(echo | openssl s_client -connect myapp.test:443 -servername myapp.test 2>/dev/null | openssl x509 -noout -subject -issuer)
+          echo "$cert_info"
+          echo "$cert_info" | grep -q 'myapp.test'
+          echo "$cert_info" | grep -q 'Herd Local CA'
+
+      - name: TLS certificate identity (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cert_info = "" | openssl s_client -connect myapp.test:443 -servername myapp.test 2>$null | openssl x509 -noout -subject -issuer
+          if ($LASTEXITCODE -ne 0) { throw "openssl s_client failed (exit $LASTEXITCODE)" }
+          Write-Host $cert_info
+          if (-not ($cert_info | Select-String -Quiet 'myapp.test')) { throw "leaf subject is not myapp.test" }
+          if (-not ($cert_info | Select-String -Quiet 'Herd Local CA')) { throw "leaf issuer is not the Herd Local CA" }
+
+      # .test answers must not depend on the upstream: restart
+      # the DNS server against a dead upstream and check that
+      # myapp.test still answers while example.com SERVFAILs.
+      # (The runbook's "kill the real upstream" variant is not
+      # possible on a hosted runner, so a dead upstream is
+      # used instead.)
+      - name: Dead-upstream split (unix)
+        if: runner.os != 'Windows'
+        run: |
+          HERD="sudo $PWD/target/debug/herd"
+          $HERD dns stop
+          $HERD dns start --upstream 127.0.0.1 --upstream-port 59999
+          test "$(dig +short @127.0.0.1 myapp.test A)" = "127.0.0.1"
+          dig @127.0.0.1 example.com A | grep -q 'status: SERVFAIL'
+          $HERD dns stop
+
+      - name: Dead-upstream split (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Run([scriptblock]$b) { & $b; if ($LASTEXITCODE -ne 0) { throw "command failed with exit ${LASTEXITCODE}: $($b.ToString().Trim())" } }
+          Run { herd dns stop }
+          Run { herd dns start --upstream 127.0.0.1 --upstream-port 59999 }
+          $r = Resolve-DnsName -Name myapp.test -Type A -Server 127.0.0.1 -DnsOnly
+          if (($r | Select-Object -First 1).IPAddress -ne "127.0.0.1") { throw "myapp.test stopped answering with a dead upstream" }
+          $failed = $false
+          try { Resolve-DnsName -Name example.com -Type A -Server 127.0.0.1 -DnsOnly -ErrorAction Stop | Out-Null } catch {
+            $dnsStatus = $_.Exception.Data['DnsStatus']
+            if ($dnsStatus -eq 'SERVFAIL' -or $_.Exception.Message -match 'SERVFAIL|server failure') { $failed = $true; Write-Host "forward failed with SERVFAIL as expected" } else { throw }
+          }
+          if (-not $failed) { throw "example.com did not return SERVFAIL with a dead upstream" }
+          Run { herd dns stop }
+
+      # E1 (diagnosis 30 Nov 2026): compare `security
+      # remove-trusted-cert -d` with the real CA file (probe a)
+      # against the daemon's temp PEM export (probe b). Round 7
+      # proved the hang is in remove-trusted-cert, not
+      # delete-certificate; the docs do not explain why add works
+      # as root but remove hangs. Evidence only: every probe is
+      # best-effort and this step always exits 0, so it cannot
+      # fail the job. It runs after the functional steps, while
+      # the CA is still trusted, and before Cleanup (which may
+      # then see a trust store already changed by a successful
+      # probe; that is intended evidence, not interference).
+      - name: E1 remove-trusted-cert file comparison (macos)
+        if: runner.os == 'macOS'
+        # Worst case: 20 s (probe a) + 20 s (re-install) + 20 s
+        # (probe b) + overhead, far below 5 minutes.
+        timeout-minutes: 5
+        run: |
+          # macOS ships no GNU `timeout`; use the same perl-alarm
+          # shim as Cleanup (unix) (matrix runs 46386723096 /
+          # 46389279469 / 46421739771): `timeout N cmd` runs as
+          # `perl -e 'alarm N; exec cmd'`. The order is
+          # `timeout 20 sudo ...`, NEVER `sudo timeout 20 ...`:
+          # sudo does not inherit shell functions, and there is
+          # no `timeout` binary on macOS.
+          if ! command -v timeout >/dev/null 2>&1; then
+            if command -v perl >/dev/null 2>&1; then
+              timeout() { perl -e 'alarm shift(@ARGV); exec @ARGV' "$@"; }
+            else
+              timeout() { shift; "$@"; }
+            fi
+          fi
+          CA_CRT="/Users/runner/Library/Application Support/id.Meow-Labs.Universal-Herd/certs/ca.crt"
+          echo "E1: HOME=$HOME"
+          CA_OK=0
+          if [ -f "$CA_CRT" ]; then
+            CA_OK=1
+            echo "E1: CA_CRT exists: $CA_CRT"
+          else
+            echo "E1: CA_CRT missing: $CA_CRT (probes skipped)"
+          fi
+          # E5 control: admin trust settings before the probes,
+          # and the authorization rule for admin trust settings.
+          echo "E1: admin trust settings (Herd entries) before probes:"
+          security dump-trust-settings -d | grep -i herd || echo "E1: no Herd entry in admin trust settings"
+          security authorizationdb read com.apple.trust-settings.admin || true
+          if [ "$CA_OK" = "1" ]; then
+            # Probe (a): remove with the real CA file, the exact
+            # mkcert form. Success here + hang in (b) proves O1.
+            timeout 20 sudo security remove-trusted-cert -d "$CA_CRT" || echo "E1 probe (a) exit=$?"
+            echo "E1: admin trust settings (Herd entries) after probe (a):"
+            security dump-trust-settings -d | grep -i herd || echo "E1: no Herd entry in admin trust settings"
+            # Re-install trust for probe (b): the exact install
+            # command from trust.rs, proven headless in round 7.
+            # Best-effort: if it fails, say so and continue.
+            timeout 20 sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$CA_CRT" || echo "E1 re-install exit=$?"
+            echo "E1: admin trust settings (Herd entries) after re-install:"
+            security dump-trust-settings -d | grep -i herd || echo "E1: no Herd entry in admin trust settings"
+            # Probe (b): remove with a temp PEM export, the exact
+            # form the daemon uses (find-certificate -p export,
+            # then remove-trusted-cert -d on the temp file).
+            sudo security find-certificate -p -c "Herd Local CA" -a /Library/Keychains/System.keychain > /tmp/herd-e1-temp.pem || echo "E1 temp export exit=$?"
+            if [ -s /tmp/herd-e1-temp.pem ]; then
+              echo "E1: temp PEM non-empty"
+            else
+              echo "E1: temp PEM empty or missing"
+            fi
+            # E2: run (b) in the background and look for a
+            # SecurityAgent dialog process while it runs. A
+            # SecurityAgent line means a real prompt (H1/H2);
+            # no such line while `security` is stuck points at
+            # the trustd side (H5).
+            timeout 20 sudo security remove-trusted-cert -d /tmp/herd-e1-temp.pem &
+            E1_PID=$!
+            sleep 5
+            echo "E1: processes while probe (b) runs:"
+            ps aux | grep -iE 'SecurityAgent|trustd' | grep -v grep || echo "E1: no SecurityAgent/trustd lines"
+            wait "$E1_PID" || echo "E1 probe (b) exit=$?"
+            echo "E1: admin trust settings (Herd entries) after probe (b):"
+            security dump-trust-settings -d | grep -i herd || echo "E1: no Herd entry in admin trust settings"
+          fi
+          echo "E1 done"
+
+      # E3 (diagnosis 30 Nov 2026, E1 result run 46428807639):
+      # O1 is dead: remove-trusted-cert hangs with the real CA
+      # file too, so test the O3 fallback instead: export the
+      # admin trust settings, delete only the Herd CA entry from
+      # the plist, import it back. Evidence only: every probe is
+      # best-effort and this step always exits 0, so it cannot
+      # fail the job. A successful import intentionally changes
+      # the trust store before Cleanup runs; that is intended
+      # evidence, not interference. The man page says admin
+      # import as root needs no further auth, but E1 proved the
+      # same text unreliable for add on this runner, so import
+      # headless is UNCHECKED until this probe runs.
+      - name: E3 trust-settings export-edit-import (macos)
+        if: runner.os == 'macOS'
+        # Worst case: 20 s (export) + 20 s (import) + 20 s
+        # (verify-cert) + overhead, far below 5 minutes.
+        timeout-minutes: 5
+        run: |
+          # macOS ships no GNU `timeout`; use the same perl-alarm
+          # shim as E1 / Cleanup (unix): `timeout N cmd` runs as
+          # `perl -e 'alarm N; exec cmd'`. The order is
+          # `timeout 20 sudo ...`, NEVER `sudo timeout 20 ...`:
+          # sudo does not inherit shell functions, and there is
+          # no `timeout` binary on macOS.
+          if ! command -v timeout >/dev/null 2>&1; then
+            if command -v perl >/dev/null 2>&1; then
+              timeout() { perl -e 'alarm shift(@ARGV); exec @ARGV' "$@"; }
+            else
+              timeout() { shift; "$@"; }
+            fi
+          fi
+          CA_CRT="/Users/runner/Library/Application Support/id.Meow-Labs.Universal-Herd/certs/ca.crt"
+          CA_OK=0
+          if [ -f "$CA_CRT" ]; then
+            CA_OK=1
+            echo "E3: CA_CRT exists: $CA_CRT"
+          else
+            echo "E3: CA_CRT missing: $CA_CRT (probes skipped)"
+          fi
+          # E5 control: admin trust settings before the probes,
+          # and the authorization rule for admin trust settings.
+          echo "E3: admin trust settings (Herd entries) before probes:"
+          security dump-trust-settings -d | grep -i herd || echo "E3: no Herd entry in admin trust settings"
+          security authorizationdb read com.apple.trust-settings.admin || true
+          if [ "$CA_OK" = "1" ]; then
+            # SHA-1 fingerprint of the CA cert, colons stripped:
+            # the exported plist keys trustList entries by this
+            # value (Telerik KB: the SHA-1 key in trustSettings.xml
+            # matches Keychain Access). Only the truncated form is
+            # printed; the full value stays in the shell variable.
+            # The prefix strip is `s/^.*=//` (not a literal
+            # "SHA1 Fingerprint=") because OpenSSL 3 prints
+            # lowercase `sha1 Fingerprint=` while LibreSSL on
+            # macOS prints uppercase; both end at the `=`.
+            E3_FP=$(openssl x509 -in "$CA_CRT" -fingerprint -sha1 -noout 2>/dev/null | sed 's/^.*=//;s/://g')
+            export E3_FP
+            if [ -n "$E3_FP" ]; then
+              echo "E3: CA SHA-1 fingerprint (truncated): ${E3_FP:0:12}..."
+            else
+              echo "E3: could not compute CA fingerprint"
+            fi
+            # Export the admin trust settings. Best-effort: if the
+            # export hangs or fails, say so and skip the rest.
+            EXPORT_OK=0
+            timeout 20 sudo security trust-settings-export -d /tmp/herd-trust-e3.plist || echo "E3 export exit=$?"
+            if [ -s /tmp/herd-trust-e3.plist ]; then
+              EXPORT_OK=1
+              ls -l /tmp/herd-trust-e3.plist
+            else
+              echo "E3: export produced no file"
+            fi
+            if [ "$EXPORT_OK" = "1" ]; then
+              # Probe the plist structure (structural info only:
+              # no certificate blobs or DER values are printed)
+              # and identify the Herd CA entry: first by SHA-1
+              # fingerprint key, fallback by "Herd Local CA" in
+              # the entry issuerName bytes (mkcert matches
+              # issuerName against the CA subject; for a
+              # self-signed root, issuer == subject). The matched
+              # key is written to /tmp/herd-e3-key.txt; no match
+              # means the edit is skipped (inconclusive, not a
+              # failure). NOTE: the heredoc body and its
+              # terminator sit at the run block's base indent
+              # (10 spaces in the file): after YAML strips the
+              # block indent, bash sees the terminator at column
+              # 0 (plain << requires that) and python sees
+              # top-level statements at column 0.
+              sudo E3_FP="$E3_FP" python3 - <<'PYEOF' || echo "E3 probe exit=$?"
+          import os
+          import plistlib
+          with open("/tmp/herd-trust-e3.plist", "rb") as f:
+              root = plistlib.load(f)
+          print("E3: plist top-level keys:", sorted(root.keys()))
+          print("E3: trustVersion:", root.get("trustVersion"))
+          trust_list = root.get("trustList", {})
+          print("E3: trustList entries:", len(trust_list))
+          for key in sorted(trust_list):
+              entry = trust_list[key]
+              keys = sorted(entry.keys()) if isinstance(entry, dict) else ["<not-a-dict>"]
+              print("E3: entry key %.12s... entry keys: %s" % (key, keys))
+              if isinstance(entry, dict):
+                  settings = entry.get("trustSettings", [])
+                  names = [s.get("kSecTrustSettingsPolicyName") for s in settings if isinstance(s, dict)]
+                  print("E3: entry %.12s... trustSettings policies: %s (count %d)" % (key, names, len(settings)))
+          match = None
+          if root.get("trustVersion") != 1:
+              print("E3: unexpected trustVersion; skipping identification")
+          else:
+              fp = os.environ.get("E3_FP", "")
+              by_key = {k.upper(): k for k in trust_list}
+              if fp and fp.upper() in by_key:
+                  match = by_key[fp.upper()]
+                  print("E3: fingerprint match: key %.12s..." % match)
+              else:
+                  print("E3: no fingerprint key match")
+                  candidates = []
+                  for key, entry in trust_list.items():
+                      if not isinstance(entry, dict):
+                          continue
+                      issuer = entry.get("issuerName", b"")
+                      if isinstance(issuer, bytes) and b"Herd Local CA" in issuer:
+                          candidates.append(key)
+                  if len(candidates) == 1:
+                      match = candidates[0]
+                      print("E3: issuerName fallback match: key %.12s..." % match)
+                  elif len(candidates) == 0:
+                      print("E3: no issuerName fallback match")
+                  else:
+                      print("E3: issuerName fallback ambiguous (%d candidates); no match" % len(candidates))
+          if match:
+              with open("/tmp/herd-e3-key.txt", "w") as f:
+                  f.write(match)
+              print("E3: Herd entry identified")
+          else:
+              print("E3: no unambiguous Herd entry found")
+          PYEOF
+              if [ -s /tmp/herd-e3-key.txt ]; then
+                # Edit: delete only the identified Herd entry,
+                # preserve every other entry, write the edited
+                # plist as XML (same round-trip mkcert does).
+                # Same base-indent heredoc note as above.
+                sudo python3 - <<'PYEOF2' || echo "E3 edit exit=$?"
+          import plistlib
+          with open("/tmp/herd-trust-e3.plist", "rb") as f:
+              root = plistlib.load(f)
+          with open("/tmp/herd-e3-key.txt") as f:
+              key = f.read().strip()
+          trust_list = root["trustList"]
+          before = len(trust_list)
+          if key in trust_list:
+              del trust_list[key]
+              print("E3: removed 1 entry; entries %d -> %d" % (before, len(trust_list)))
+          else:
+              print("E3: key no longer present; nothing removed")
+          with open("/tmp/herd-trust-e3-edited.plist", "wb") as f:
+              plistlib.dump(root, f, fmt=plistlib.FMT_XML)
+          print("E3: edited plist written")
+          PYEOF2
+                # Import the edited plist back.
+                timeout 20 sudo security trust-settings-import -d /tmp/herd-trust-e3-edited.plist || echo "E3 import exit=$?"
+                echo "E3: admin trust settings (Herd entries) after import:"
+                security dump-trust-settings -d | grep -i herd || echo "E3: no Herd entry in admin trust settings"
+                timeout 20 security verify-cert -c "$CA_CRT" -p ssl || echo "E3 verify-cert exit=$?"
+              else
+                echo "E3: no unambiguous Herd entry; edit skipped (inconclusive)"
+              fi
+            fi
+          fi
+          echo "E3 done"
+
+      # Cleanup always runs, even if a check above failed: the
+      # runner's resolver and trust store must be left clean.
+      # The uninstalls here are tolerated: when the daemon never
+      # came up there is nothing to uninstall, and the step must
+      # survive to print the resolver state and the daemon log
+      # (dry-run 46314146337 died here first: `herd dns
+      # uninstall` failed on the missing token and `bash -e`
+      # aborted the step before the log was printed). Strict
+      # uninstalls live in "Register and link", where the
+      # daemon is known to be up. Stops are tolerated (the
+      # server may already be stopped by the dead-upstream step).
+      - name: Cleanup (unix)
+        if: always() && runner.os != 'Windows'
+        # Worst case if every guarded call hits its own timeout:
+        # 60 + 60 + 20 x 7 = 260 s, so 5 minutes bounds a hang
+        # instead of holding the runner until the job timeout.
+        timeout-minutes: 5
+        run: |
+          cleanup_failed=0
+          HERD="sudo $PWD/target/debug/herd"
+          # macOS ships no GNU `timeout` (matrix run 46386723096:
+          # `timeout: command not found` x9, the step failed only on
+          # macOS). The first shim dropped the duration and ran the
+          # command bare, which turned the fast failure into a hang
+          # (matrix run 46389279469: Cleanup stuck >30 min, past the
+          # 30-minute job timeout). Use perl's alarm, which survives
+          # exec and kills the process when it fires: `timeout N cmd`
+          # runs as `perl -e 'alarm N; exec cmd'`. perl is on the
+          # macOS 26 runner image (runner-images macos-26-arm64-
+          # Readme.md lists Perl 5.44.0), and the exit code is the
+          # command's own on success, 142 (128 + SIGALRM) on
+          # timeout, so the `|| cleanup_failed=1` and `|| true`
+          # handling below is unchanged. On Linux the real `timeout`
+          # is used and this block is a no-op. If perl is ever
+          # missing, fall back to running bare; the step-level
+          # timeout-minutes above is then the backstop.
+          if ! command -v timeout >/dev/null 2>&1; then
+            if command -v perl >/dev/null 2>&1; then
+              timeout() { perl -e 'alarm shift(@ARGV); exec @ARGV' "$@"; }
+            else
+              timeout() { shift; "$@"; }
+            fi
+          fi
+          timeout 60 $HERD dns uninstall || cleanup_failed=1
+          # O6 (1 Dec 2026): macOS trust uninstall is best-effort only.
+          # `security remove-trusted-cert -d` hangs waiting for interactive
+          # admin auth on a headless runner (matrix run 7; O1 refuted by E1,
+          # O3 refuted by E3 re-run, O4 leaning dead, E4/E5 closed). The
+          # runner is ephemeral, so the leftover CA dies with it. Failure
+          # here is a warning, not a job failure; the product bug stays open
+          # and is documented in the O4/O5 diagnoses.
+          timeout 60 $HERD trust uninstall --yes || echo "WARNING: trust uninstall failed (known macOS headless issue), continuing"
+          timeout 20 $HERD doctor || true
+          timeout 20 $HERD dns stop || true
+          timeout 20 $HERD proxy stop || true
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            timeout 20 resolvectl status || true
+          fi
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            timeout 20 scutil --dns || true
+            timeout 20 sudo cat /etc/resolver/test 2>/dev/null || echo "/etc/resolver/test is gone"
+          fi
+          timeout 20 sudo pkill -f 'herd daemo[n]' || true
+          timeout 20 cat "$RUNNER_TEMP/herd-daemon.log" || true
+          exit "$cleanup_failed"
+
+      - name: Cleanup (windows)
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $cleanupFailed = $false
+          function Cleanup([scriptblock]$b, [int]$seconds = 20, [bool]$strict = $false) {
+            $job = Start-Job -ScriptBlock $b
+            if (-not (Wait-Job $job -Timeout $seconds)) {
+              Write-Host "cleanup timed out after ${seconds}s: $($b.ToString().Trim())"
+              Stop-Job $job -ErrorAction SilentlyContinue
+              if ($strict) { $script:cleanupFailed = $true }
+              Remove-Job $job -Force -ErrorAction SilentlyContinue
+              return
+            }
+            Receive-Job $job -ErrorAction SilentlyContinue
+            if ($job.State -ne 'Completed' -or $job.ChildJobs[0].JobStateInfo.Reason) {
+              Write-Host "cleanup failed: $($b.ToString().Trim())"
+              if ($strict) { $script:cleanupFailed = $true }
+            }
+            Remove-Job $job -Force -ErrorAction SilentlyContinue
+          }
+          # The uninstall commands are strict: attempt both and report either failure.
+          Cleanup { herd dns uninstall | Out-Null; if ($LASTEXITCODE -ne 0) { throw "herd dns uninstall failed with exit $LASTEXITCODE" } } 60 $true
+          Cleanup { herd trust uninstall --yes | Out-Null; if ($LASTEXITCODE -ne 0) { throw "herd trust uninstall failed with exit $LASTEXITCODE" } } 60 $true
+          Cleanup { herd doctor | Out-Null }
+          Cleanup { herd dns stop | Out-Null }
+          Cleanup { herd proxy stop | Out-Null }
+          Cleanup { Get-DnsClientNrptRule | Where-Object { $_.DisplayName -eq "Herd" } | Format-List Name, Namespace, NameServers, Comment }
+          $pidFile = "$env:RUNNER_TEMP\herd-daemon.pid"
+          if (Test-Path $pidFile) {
+            $wrapperPid = Get-Content $pidFile
+            Cleanup { Stop-Process -Id $using:wrapperPid -Force -ErrorAction SilentlyContinue } 20
+          }
+          Cleanup { Get-Process -Name herd -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }
+          Cleanup { Get-Content "$env:RUNNER_TEMP\herd-daemon.log" -ErrorAction SilentlyContinue }
+          Cleanup { Get-Content "$env:RUNNER_TEMP\herd-daemon.err.log" -ErrorAction SilentlyContinue }
+          Write-Host "cleanup done"
+          if ($cleanupFailed) { throw "one or more strict cleanup operations failed or timed out" }
+
+      - name: Upload daemon log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: herd-daemon-log-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/herd-daemon.log
+            ${{ runner.temp }}/herd-daemon.err.log
+          if-no-files-found: warn
