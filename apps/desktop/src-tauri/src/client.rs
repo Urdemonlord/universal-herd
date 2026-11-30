@@ -34,6 +34,13 @@ pub const RESPONSE_TIMEOUT: Duration = Duration::from_secs(3);
 /// the scan complete.
 pub const SCAN_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Longer response bound for `system.doctor` only. Doctor runs live
+/// probes: a direct DNS lookup with a 2 second upstream timeout,
+/// plus resolver and CA probes that shell out to the OS. On a slow
+/// machine that adds up past 3 seconds, so the same 30 second bound
+/// as the scan applies; every other method keeps the 3 second bound.
+pub const DOCTOR_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Call a daemon method with the token read from `daemon.token`.
 pub async fn call(method: &str, params: Value) -> Result<Value> {
     let token = herd_daemon::read_token()
@@ -68,10 +75,14 @@ pub async fn call_at(method: &str, params: Value, token: &str, addr: (&str, u16)
     stream.write_all(&bytes).await?;
     let mut line = String::new();
     let mut reader = BufReader::new(stream);
-    // `projects.scan` walks a whole tree and gets the longer
-    // deadline; every other method keeps the 3 second bound.
-    let response_timeout =
-        if method == "projects.scan" { SCAN_RESPONSE_TIMEOUT } else { RESPONSE_TIMEOUT };
+    // `projects.scan` walks a whole tree and `system.doctor` runs
+    // live probes, so both get the longer deadline; every other
+    // method keeps the 3 second bound.
+    let response_timeout = match method {
+        "projects.scan" => SCAN_RESPONSE_TIMEOUT,
+        "system.doctor" => DOCTOR_RESPONSE_TIMEOUT,
+        _ => RESPONSE_TIMEOUT,
+    };
     timeout(response_timeout, reader.read_line(&mut line))
         .await
         .map_err(|_| {
@@ -189,6 +200,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn doctor_response_gets_longer_deadline() {
+        // `system.doctor` runs live probes (a direct DNS lookup with
+        // a 2 second upstream timeout, plus resolver and CA probes
+        // that shell out), so a 4 second reply must still return its
+        // results instead of hitting the 3 second bound for plain
+        // status calls.
+        let (port, _task) = mock_daemon(|request| async move {
+            if request.method == "system.doctor" {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+            }
+            Ok(json!({"dns": {}, "proxy": {}, "ca": {}}))
+        })
+        .await;
+        let start = std::time::Instant::now();
+        let result =
+            call_at("system.doctor", json!({}), "test-token", ("127.0.0.1", port)).await.unwrap();
+        assert_eq!(result["dns"], json!({}));
+        assert!(start.elapsed() < DOCTOR_RESPONSE_TIMEOUT, "doctor hit its own deadline");
+    }
+
+    #[tokio::test]
     async fn other_methods_keep_short_deadline() {
         // The longer bound is scan-only: a 4 second reply to any
         // other method must still time out at 3 seconds, so a
@@ -227,5 +259,104 @@ mod tests {
             .unwrap_err();
         assert!(start.elapsed() < Duration::from_secs(10), "call hung past the timeout");
         assert!(error.to_string().contains("timed out waiting for a response"), "{error}");
+    }
+
+    // The shapes below pin the exact JSON the desktop UI reads for
+    // PR-4 (status DNS/TLS). They come from the daemon dispatch in
+    // `crates/herd-daemon/src/lib.rs` at protocol 1.6, cross-checked
+    // against `docs/daemon-dns-pr2.md` and `docs/daemon-proxy-pr1.md`.
+    // A mock returning a different shape must fail here first, not
+    // silently render wrong in the UI.
+
+    #[tokio::test]
+    async fn dns_status_shape_has_the_fields_the_ui_reads() {
+        let (port, _task) = mock_daemon(|_| async move {
+            Ok(json!({"running": true, "port": 53, "started_at": 1764540000,
+                "upstream": "192.168.1.1", "upstream_port": 53, "domains": 2}))
+        })
+        .await;
+        let result =
+            call_at("dns.status", json!({}), "test-token", ("127.0.0.1", port)).await.unwrap();
+        assert_eq!(result["running"], true);
+        assert_eq!(result["port"], 53);
+        assert_eq!(result["upstream"], "192.168.1.1");
+        assert_eq!(result["domains"], 2);
+    }
+
+    #[tokio::test]
+    async fn dns_status_stopped_shape_keeps_nulls() {
+        let (port, _task) = mock_daemon(|_| async move {
+            Ok(json!({"running": false, "port": null, "started_at": null,
+                "upstream": null, "upstream_port": null, "domains": 2}))
+        })
+        .await;
+        let result =
+            call_at("dns.status", json!({}), "test-token", ("127.0.0.1", port)).await.unwrap();
+        assert_eq!(result["running"], false);
+        assert!(result["port"].is_null(), "{result}");
+        assert!(result["upstream"].is_null(), "{result}");
+        assert_eq!(result["domains"], 2);
+    }
+
+    #[tokio::test]
+    async fn proxy_routes_shape_has_all_three_targets() {
+        let (port, _task) = mock_daemon(|_| async move {
+            Ok(json!({"routes": [
+                {"domain": "api.test", "project": "/srv/api", "target": "proxy",
+                 "service": "api", "port": 18081},
+                {"domain": "web.test", "project": "/srv/web", "target": "static",
+                 "docroot": "/srv/web/public"},
+                {"domain": "blog.test", "project": "/srv/blog", "target": "placeholder"},
+            ]}))
+        })
+        .await;
+        let result =
+            call_at("proxy.routes", json!({}), "test-token", ("127.0.0.1", port)).await.unwrap();
+        let routes = result["routes"].as_array().unwrap();
+        assert_eq!(routes.len(), 3);
+        assert_eq!(routes[0]["target"], "proxy");
+        assert_eq!(routes[0]["service"], "api");
+        assert_eq!(routes[0]["port"], 18081);
+        assert_eq!(routes[1]["target"], "static");
+        assert_eq!(routes[1]["docroot"], "/srv/web/public");
+        assert_eq!(routes[2]["target"], "placeholder");
+    }
+
+    #[tokio::test]
+    async fn proxy_status_stopped_shape_keeps_nulls() {
+        let (port, _task) = mock_daemon(|_| async move {
+            Ok(json!({"running": false, "port": null, "tls_port": null, "started_at": null}))
+        })
+        .await;
+        let result =
+            call_at("proxy.status", json!({}), "test-token", ("127.0.0.1", port)).await.unwrap();
+        assert_eq!(result["running"], false);
+        assert!(result["port"].is_null(), "{result}");
+        assert!(result["tls_port"].is_null(), "{result}");
+    }
+
+    #[tokio::test]
+    async fn doctor_shape_has_the_three_layers_the_ui_reads() {
+        let (port, _task) = mock_daemon(|_| async move {
+            Ok(json!({"dns": {"daemon_running": true, "port": 53, "domains_answered": 2,
+                "direct_answer": "ok",
+                "direct_detail": "api.test resolves to 127.0.0.1 via the Herd DNS server",
+                "resolver_registered": "no",
+                "registration_detail": "resolvectl: herd-dns does not route ~test to 127.0.0.1",
+                "system_resolves": "no",
+                "system_detail": "api.test does not resolve through the system resolver"},
+                "proxy": {"running": false, "port": null, "tls_port": null},
+                "ca": {"exists": false, "trusted": "no",
+                    "detail": "no Herd CA yet; run `herd domains secure <domain>` first"}}))
+        })
+        .await;
+        let result =
+            call_at("system.doctor", json!({}), "test-token", ("127.0.0.1", port)).await.unwrap();
+        assert_eq!(result["dns"]["daemon_running"], true);
+        assert_eq!(result["dns"]["direct_answer"], "ok");
+        assert_eq!(result["dns"]["resolver_registered"], "no");
+        assert_eq!(result["dns"]["system_resolves"], "no");
+        assert_eq!(result["proxy"]["running"], false);
+        assert_eq!(result["ca"]["trusted"], "no");
     }
 }
