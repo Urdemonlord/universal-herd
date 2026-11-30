@@ -81,6 +81,88 @@ pub async fn secure_domain(domain: String) -> Result<Value, String> {
 }
 
 #[tauri::command]
+pub async fn dns_status() -> Result<Value, String> {
+    client::call("dns.status", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn dns_start(
+    port: Option<u16>,
+    upstream: Option<String>,
+    upstream_port: Option<u16>,
+) -> Result<Value, String> {
+    // A null is the daemon default for every one of these
+    // (`dns.start` in the daemon treats null like a missing key),
+    // so the plain object is enough here.
+    client::call(
+        "dns.start",
+        json!({"port": port, "upstream": upstream, "upstream_port": upstream_port}),
+    )
+    .await
+    .map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn dns_stop() -> Result<Value, String> {
+    client::call("dns.stop", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn dns_install() -> Result<Value, String> {
+    client::call("dns.install", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn dns_uninstall() -> Result<Value, String> {
+    client::call("dns.uninstall", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn proxy_status() -> Result<Value, String> {
+    client::call("proxy.status", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn proxy_routes() -> Result<Value, String> {
+    client::call("proxy.routes", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn proxy_start(port: Option<u16>, tls_port: Option<u16>) -> Result<Value, String> {
+    // A null `tls_port` would DISABLE TLS in the daemon, not use
+    // the default 443, so a missing value must leave the key out
+    // instead of sending null. Same for `port`.
+    let mut params = serde_json::Map::new();
+    if let Some(port) = port {
+        params.insert("port".into(), json!(port));
+    }
+    if let Some(tls_port) = tls_port {
+        params.insert("tls_port".into(), json!(tls_port));
+    }
+    client::call("proxy.start", Value::Object(params)).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn proxy_stop() -> Result<Value, String> {
+    client::call("proxy.stop", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn doctor() -> Result<Value, String> {
+    client::call("system.doctor", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn trust_install() -> Result<Value, String> {
+    client::call("trust.install", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn trust_uninstall() -> Result<Value, String> {
+    client::call("trust.uninstall", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
 pub async fn park_project(path: String) -> Result<Value, String> {
     let absolute = canonical_dir(&path)?;
     client::call("projects.park", json!({"path": absolute})).await.map_err(err_string)

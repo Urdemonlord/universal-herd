@@ -16,6 +16,7 @@ pub mod commands;
 
 pub fn run() {
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             commands::daemon_status,
             commands::start_daemon,
@@ -25,6 +26,18 @@ pub fn run() {
             commands::list_services,
             commands::list_domains,
             commands::secure_domain,
+            commands::dns_status,
+            commands::dns_start,
+            commands::dns_stop,
+            commands::dns_install,
+            commands::dns_uninstall,
+            commands::proxy_status,
+            commands::proxy_routes,
+            commands::proxy_start,
+            commands::proxy_stop,
+            commands::doctor,
+            commands::trust_install,
+            commands::trust_uninstall,
             commands::park_project,
             commands::link_project,
             commands::start_service,

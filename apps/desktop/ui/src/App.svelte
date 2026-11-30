@@ -1,5 +1,6 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
+  import { openUrl } from '@tauri-apps/plugin-opener';
   import { onMount, tick } from 'svelte';
   import { LOGOS } from './logos';
 
@@ -36,11 +37,111 @@
     // Unix seconds from the daemon, not a date string (M-52).
     expires_at: number | null;
   }
+  // `dns.status` (daemon-dns-pr2.md): `domains` counts the linked
+  // `.test` domains currently answered, whether the server runs or not.
+  interface DnsStatus {
+    running: boolean;
+    port: number | null;
+    started_at: number | null;
+    upstream: string | null;
+    upstream_port: number | null;
+    domains: number;
+  }
+  interface ProxyStatus {
+    running: boolean;
+    port: number | null;
+    tls_port: number | null;
+    started_at: number | null;
+  }
+  // One computed route (`proxy.routes`, daemon-proxy-pr1.md). The
+  // `target` tag is flattened: proxy carries service + port, static
+  // carries docroot, placeholder carries neither.
+  interface Route {
+    domain: string;
+    project: string;
+    target: 'proxy' | 'static' | 'placeholder';
+    service?: string;
+    port?: number;
+    docroot?: string;
+  }
+  // `system.doctor`: three layers, each with its own detail string
+  // straight from the daemon. Check values are "yes" | "no" | "unknown".
+  interface Doctor {
+    dns: {
+      daemon_running: boolean;
+      port: number | null;
+      domains_answered: number;
+      direct_answer: string;
+      direct_detail: string;
+      resolver_registered: string;
+      registration_detail: string;
+      system_resolves: string;
+      system_detail: string;
+    };
+    proxy: { running: boolean; port: number | null; tls_port: number | null };
+    ca: { exists: boolean; trusted: string; detail: string };
+  }
 
   // Unix seconds to a short date; '-' when there is no expiry.
   function formatExpiry(expires_at: number | null): string {
     if (expires_at == null) return '-';
     return new Date(expires_at * 1000).toLocaleDateString();
+  }
+
+  // Only `.test` names are answered locally: the daemon forwards any
+  // other linked name upstream instead (`answered_domains` in dns.rs).
+  function isTestDomain(domain: string): boolean {
+    return domain.toLowerCase().endsWith('.test');
+  }
+
+  // DNS status for one domain, as text, never color-only. Derived
+  // from `dns.status`, not probed per domain: the daemon answers
+  // every linked `.test` domain while the server runs.
+  function dnsTextFor(d: Domain): string {
+    if (!dnsStatus) return 'Unknown';
+    if (!dnsStatus.running) return 'DNS not running';
+    return isTestDomain(d.domain) ? 'Answered (127.0.0.1)' : 'Forwarded upstream';
+  }
+
+  function routeFor(domain: string): Route | undefined {
+    return routes.find((r) => r.domain === domain);
+  }
+
+  // What serves one domain, as text. The route comes from
+  // `proxy.routes`; when the proxy itself is down, nothing is served.
+  function proxyTextFor(d: Domain): string {
+    if (!proxyStatus) return 'Unknown';
+    if (!proxyStatus.running) return 'Proxy not running';
+    const r = routeFor(d.domain);
+    if (!r) return 'No route';
+    if (r.target === 'proxy') return `Proxy to ${r.service} :${r.port}`;
+    if (r.target === 'static') return `Static from ${r.docroot}`;
+    return 'Placeholder (nothing serves it yet)';
+  }
+
+  // Routes whose target is this service: only a running service that
+  // declares a port becomes a proxy target, so a stopped service
+  // serves nothing here.
+  function serviceRoutes(s: Service): Route[] {
+    return routes.filter((r) => r.target === 'proxy' && r.service === s.name);
+  }
+
+  function dnsDot(d: Domain): string {
+    const t = dnsTextFor(d);
+    if (t.startsWith('Answered')) return 'green';
+    if (t === 'Forwarded upstream') return 'amber';
+    return 'gray';
+  }
+
+  function proxyDot(d: Domain): string {
+    const t = proxyTextFor(d);
+    if (t.startsWith('Proxy to') || t.startsWith('Static from')) return 'green';
+    if (t.startsWith('Placeholder')) return 'amber';
+    return 'gray';
+  }
+
+  function securedCount(): number {
+    return domains.filter((d) => d.secured).length;
   }
 
   let active = $state('Overview');
@@ -56,8 +157,17 @@
   let runtimes = $state<Runtime[]>([]);
   let services = $state<Service[]>([]);
   let domains = $state<Domain[]>([]);
+  // DNS / proxy / routes, loaded with the lists above (cheap, one
+  // RPC each). Doctor is NOT here: it runs live probes, so it loads
+  // on demand in Settings only.
+  let dnsStatus = $state<DnsStatus | null>(null);
+  let proxyStatus = $state<ProxyStatus | null>(null);
+  let routes = $state<Route[]>([]);
+  let doctor = $state<Doctor | null>(null);
+  let doctorLoading = $state(false);
+  let doctorError = $state('');
   // Per-list load failures, keyed by list name ('projects', 'runtimes',
-  // 'services', 'domains'). A list failing is NOT a disconnect: the
+  // 'services', 'domains', 'dns', 'proxy', 'routes'). A list failing is NOT a disconnect: the
   // daemon already answered daemon_status, so only that list is stale
   // and the others keep their data. Shown with a retry, separately
   // from `error`, which is reserved for a failed daemon_status.
@@ -117,7 +227,7 @@
     'Settings',
   ];
 
-  const settingsNav = ['General', 'Daemon', 'Runtimes', 'Domains', 'Parked Paths'];
+  const settingsNav = ['General', 'Daemon', 'DNS & Proxy', 'Runtimes', 'Domains', 'Parked Paths'];
 
   const pageMeta: Record<string, { sub: string }> = {
     Overview: { sub: 'One environment. Infinite extensions.' },
@@ -277,6 +387,11 @@
     runtimes = [];
     services = [];
     domains = [];
+    dnsStatus = null;
+    proxyStatus = null;
+    routes = [];
+    doctor = null;
+    doctorError = '';
   }
 
   // Fetch one list without throwing: a failure becomes a per-list
@@ -291,15 +406,18 @@
     }
   }
 
-  // Fetch all four lists independently. A list that loads replaces
+  // Fetch all seven lists independently. A list that loads replaces
   // its data and clears its error; a list that fails keeps its old
   // data and records its error for the retry banner.
   async function loadLists(gen: number) {
-    const [p, r, s, d] = await Promise.all([
+    const [p, r, s, d, dns, px, rt] = await Promise.all([
       loadList<{ projects: Project[]; parked_paths?: string[] }>('list_projects'),
       loadList<{ runtimes: Runtime[] }>('list_runtimes'),
       loadList<{ services: Service[] }>('list_services'),
       loadList<{ domains: Domain[] }>('list_domains'),
+      loadList<DnsStatus>('dns_status'),
+      loadList<ProxyStatus>('proxy_status'),
+      loadList<{ routes: Route[] }>('proxy_routes'),
     ]);
     if (gen !== refreshGen) return;
     const next: Record<string, string> = {};
@@ -316,6 +434,12 @@
     else next.services = s.error;
     if (d.ok) domains = d.value.domains;
     else next.domains = d.error;
+    if (dns.ok) dnsStatus = dns.value;
+    else next.dns = dns.error;
+    if (px.ok) proxyStatus = px.value;
+    else next.proxy = px.error;
+    if (rt.ok) routes = rt.value.routes;
+    else next.routes = rt.error;
     listErrors = next;
   }
 
@@ -521,6 +645,178 @@
     }
   }
 
+  // One action at a time, same guard as doToggleService. Every
+  // action below refreshes the lists, so the new status shows.
+  async function doDnsStart() {
+    if (busy) return;
+    busy = 'dns-start';
+    error = '';
+    notice = '';
+    try {
+      // All nulls: daemon defaults (port 53, system upstream).
+      await invoke('dns_start', { port: null, upstream: null, upstreamPort: null });
+      notice = 'DNS server started.';
+      await refreshLists();
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function doDnsStop() {
+    if (busy) return;
+    busy = 'dns-stop';
+    error = '';
+    notice = '';
+    try {
+      await invoke('dns_stop');
+      notice = 'DNS server stopped.';
+      await refreshLists();
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function doDnsInstall() {
+    if (busy) return;
+    busy = 'dns-install';
+    error = '';
+    notice = '';
+    try {
+      const res = await invoke<{ method: string; detail: string }>('dns_install');
+      notice = `Resolver installed (${res.method}). ${res.detail}`;
+      await refreshLists();
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function doDnsUninstall() {
+    if (busy) return;
+    busy = 'dns-uninstall';
+    error = '';
+    notice = '';
+    try {
+      const res = await invoke<{ method: string; detail: string }>('dns_uninstall');
+      notice = `Resolver uninstalled (${res.method}). ${res.detail}`;
+      await refreshLists();
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function doProxyStart() {
+    if (busy) return;
+    busy = 'proxy-start';
+    error = '';
+    notice = '';
+    try {
+      // All nulls: daemon defaults (port 80, TLS 443).
+      await invoke('proxy_start', { port: null, tlsPort: null });
+      notice = 'Proxy started.';
+      await refreshLists();
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function doProxyStop() {
+    if (busy) return;
+    busy = 'proxy-stop';
+    error = '';
+    notice = '';
+    try {
+      await invoke('proxy_stop');
+      notice = 'Proxy stopped.';
+      await refreshLists();
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  // Doctor runs live probes, so it loads on demand only, never as
+  // part of the list refresh.
+  async function doDoctor() {
+    if (doctorLoading) return;
+    doctorLoading = true;
+    doctorError = '';
+    try {
+      doctor = await invoke<Doctor>('doctor');
+    } catch (e) {
+      doctorError = fail(e);
+    } finally {
+      doctorLoading = false;
+    }
+  }
+
+  // Installing or removing the CA changes the system trust store,
+  // so both ask first, like the CLI's explicit confirmation.
+  async function doTrustInstall() {
+    if (busy) return;
+    if (
+      !window.confirm(
+        'Install the Herd local CA into the system trust store? Browsers using the system store will then trust https://*.test without a warning.',
+      )
+    )
+      return;
+    busy = 'trust-install';
+    error = '';
+    notice = '';
+    try {
+      const res = await invoke<{ method: string; detail: string }>('trust_install');
+      notice = `CA trusted (${res.method}). ${res.detail}`;
+      doctor = null;
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function doTrustUninstall() {
+    if (busy) return;
+    if (
+      !window.confirm(
+        'Remove the Herd local CA from the system trust store? https://*.test sites will warn again until it is reinstalled.',
+      )
+    )
+      return;
+    busy = 'trust-uninstall';
+    error = '';
+    notice = '';
+    try {
+      const res = await invoke<{ method: string; detail: string }>('trust_uninstall');
+      notice = `CA trust removed (${res.method}). ${res.detail}`;
+      doctor = null;
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function doOpen(d: Domain) {
+    // https when the domain is secured, plain http otherwise: the
+    // proxy serves HTTP on 80 for unsecured domains.
+    const url = `http${d.secured ? 's' : ''}://${d.domain}/`;
+    try {
+      await openUrl(url);
+    } catch (e) {
+      error = fail(e);
+    }
+  }
+
   onMount(() => {
     refresh();
   });
@@ -685,7 +981,7 @@
           <button class="stat-card" onclick={() => goto('Domains')}>
             <div class="stat-top"><span>LOCAL DOMAINS</span><span class="chev">›</span></div>
             <strong>{connected ? domains.length : 'n/a'}</strong>
-            <small>{connected ? (domains.length === 0 ? 'No domains configured' : `${domains.length} domain${domains.length === 1 ? '' : 's'} configured`) : 'Daemon not connected'}</small>
+            <small>{connected ? (domains.length === 0 ? 'No domains configured' : `${securedCount()} of ${domains.length} secured`) : 'Daemon not connected'}</small>
             <span class="stat-icon">{@html NAV_ICONS.Domains}</span>
           </button>
         </div>
@@ -890,7 +1186,7 @@
           <div class="section-head"><h3><span class="sec-num">01</span>Services</h3><span class="sec-side">{services.length} SERVICE{services.length === 1 ? '' : 'S'}</span></div>
           <div class="table-wrap">
             <table class="data-table">
-              <thead><tr><th>Service</th><th>Command</th><th>Status</th><th>Port</th><th>Action</th></tr></thead>
+              <thead><tr><th>Service</th><th>Command</th><th>Status</th><th>Port</th><th>Serves</th><th>Action</th></tr></thead>
               <tbody>
                 {#each services as s (s.name)}
                   <tr>
@@ -903,6 +1199,7 @@
                       </span>
                     </td>
                     <td>{s.port ?? '-'}</td>
+                    <td>{serviceRoutes(s).map((r) => `${r.domain} :${r.port}`).join(', ') || '-'}</td>
                     <td>
                       <button
                         class="text-action"
@@ -927,7 +1224,7 @@
         {:else if connected}
           <div class="table-wrap">
             <table class="data-table">
-              <thead><tr><th>Domain</th><th>Project</th><th>SSL</th><th>Expires</th><th>Action</th></tr></thead>
+              <thead><tr><th>Domain</th><th>Project</th><th>SSL</th><th>DNS</th><th>Serving</th><th>Expires</th><th>Action</th></tr></thead>
               <tbody>
                 {#each domains as d (`${d.domain} ${d.project}`)}
                   <tr>
@@ -937,12 +1234,27 @@
                       {#if d.secured}<span class="status-cell"><span class="dot green"></span>Secured</span>
                       {:else}<span class="status-cell"><span class="dot amber"></span>Not secured</span>{/if}
                     </td>
+                    <td>
+                      <span class="status-cell">
+                        <span class="dot" class:green={dnsDot(d) === 'green'} class:amber={dnsDot(d) === 'amber'} class:gray={dnsDot(d) === 'gray'}></span>
+                        {dnsTextFor(d)}
+                      </span>
+                    </td>
+                    <td>
+                      <span class="status-cell">
+                        <span class="dot" class:green={proxyDot(d) === 'green'} class:amber={proxyDot(d) === 'amber'} class:gray={proxyDot(d) === 'gray'}></span>
+                        {proxyTextFor(d)}
+                      </span>
+                    </td>
                     <td>{formatExpiry(d.expires_at)}</td>
-                    <td>{#if d.secured}-{:else}<button
-                      class="text-action"
-                      onclick={() => doSecure(d)}
-                      aria-disabled={busy === `secure-${d.domain}`}
-                    >{busy === `secure-${d.domain}` ? 'Securing…' : 'Secure'}</button>{/if}</td>
+                    <td>
+                      {#if !d.secured}<button
+                        class="text-action"
+                        onclick={() => doSecure(d)}
+                        aria-disabled={busy === `secure-${d.domain}`}
+                      >{busy === `secure-${d.domain}` ? 'Securing…' : 'Secure'}</button>{/if}
+                      <button class="text-action" onclick={() => doOpen(d)}>Open</button>
+                    </td>
                   </tr>
                 {/each}
               </tbody>
@@ -1012,6 +1324,82 @@
                 <div class="panel-head"><h3>Appearance</h3></div>
                 <div class="kv-row"><span class="kv-key">Theme</span><span class="kv-val">Light</span></div>
                 <p class="panel-sub" style="margin-top: 10px; margin-bottom: 0;">Dark and System themes are not designed yet.</p>
+              </div>
+            {:else if settingsSection === 'DNS & Proxy'}
+              <div class="panel">
+                <div class="panel-head"><h3>DNS</h3></div>
+                {#if !dnsStatus}
+                  <p class="panel-sub">DNS status unknown. Refresh the lists to load it.</p>
+                {:else if dnsStatus.running}
+                  <div class="kv-row"><span class="kv-key">Status</span><span class="kv-val">Running on :{dnsStatus.port}</span></div>
+                  <div class="kv-row"><span class="kv-key">Upstream</span><span class="kv-val mono">{dnsStatus.upstream ?? '-'}:{dnsStatus.upstream_port ?? '-'}</span></div>
+                  <div class="kv-row"><span class="kv-key">Answered</span><span class="kv-val">{dnsStatus.domains} domain{dnsStatus.domains === 1 ? '' : 's'}</span></div>
+                {:else}
+                  <div class="kv-row"><span class="kv-key">Status</span><span class="kv-val">Not running</span></div>
+                  <div class="kv-row"><span class="kv-key">Answered</span><span class="kv-val">{dnsStatus.domains} domain{dnsStatus.domains === 1 ? '' : 's'} linked</span></div>
+                {/if}
+                <div style="margin-top: 16px; display: flex; gap: 8px; flex-wrap: wrap;">
+                  {#if dnsStatus?.running}
+                    <button class="btn-small" onclick={doDnsStop} aria-disabled={busy === 'dns-stop'}>{busy === 'dns-stop' ? 'Stopping…' : 'Stop DNS'}</button>
+                  {:else}
+                    <button class="btn-small" onclick={doDnsStart} aria-disabled={busy === 'dns-start'}>{busy === 'dns-start' ? 'Starting…' : 'Start DNS'}</button>
+                  {/if}
+                  <button class="btn-small" onclick={doDnsInstall} aria-disabled={busy === 'dns-install'}>{busy === 'dns-install' ? 'Installing…' : 'Install resolver'}</button>
+                  <button class="btn-small" onclick={doDnsUninstall} aria-disabled={busy === 'dns-uninstall'}>{busy === 'dns-uninstall' ? 'Uninstalling…' : 'Uninstall resolver'}</button>
+                </div>
+                <p class="panel-sub" style="margin-top: 10px; margin-bottom: 0;">Install resolver registers .test with the OS resolver. It needs privilege: when the daemon cannot do it itself, its error names the exact command to run.</p>
+              </div>
+              <div class="panel">
+                <div class="panel-head"><h3>Proxy</h3></div>
+                {#if !proxyStatus}
+                  <p class="panel-sub">Proxy status unknown. Refresh the lists to load it.</p>
+                {:else if proxyStatus.running}
+                  <div class="kv-row"><span class="kv-key">Status</span><span class="kv-val">Running on :{proxyStatus.port}</span></div>
+                  <div class="kv-row"><span class="kv-key">TLS</span><span class="kv-val">{proxyStatus.tls_port == null ? 'Disabled' : `On :${proxyStatus.tls_port}`}</span></div>
+                {:else}
+                  <div class="kv-row"><span class="kv-key">Status</span><span class="kv-val">Not running</span></div>
+                {/if}
+                <div style="margin-top: 16px; display: flex; gap: 8px; flex-wrap: wrap;">
+                  {#if proxyStatus?.running}
+                    <button class="btn-small" onclick={doProxyStop} aria-disabled={busy === 'proxy-stop'}>{busy === 'proxy-stop' ? 'Stopping…' : 'Stop proxy'}</button>
+                  {:else}
+                    <button class="btn-small" onclick={doProxyStart} aria-disabled={busy === 'proxy-start'}>{busy === 'proxy-start' ? 'Starting…' : 'Start proxy'}</button>
+                  {/if}
+                </div>
+                <p class="panel-sub" style="margin-top: 10px; margin-bottom: 0;">Start uses the daemon defaults (port 80, TLS 443). Ports below 1024 need privilege.</p>
+              </div>
+              <div class="panel">
+                <div class="panel-head"><h3>Doctor</h3><button class="btn-small" onclick={doDoctor} aria-disabled={doctorLoading}>{doctorLoading ? 'Checking…' : 'Run doctor'}</button></div>
+                {#if doctorError}
+                  <p class="panel-sub">Doctor failed: {doctorError}</p>
+                {:else if doctor}
+                  <div class="kv-row"><span class="kv-key">DNS direct</span><span class="kv-val">{doctor.dns.direct_answer}</span></div>
+                  <p class="panel-sub">{doctor.dns.direct_detail}</p>
+                  <div class="kv-row"><span class="kv-key">Registered</span><span class="kv-val">{doctor.dns.resolver_registered}</span></div>
+                  <p class="panel-sub">{doctor.dns.registration_detail}</p>
+                  <div class="kv-row"><span class="kv-key">System resolves</span><span class="kv-val">{doctor.dns.system_resolves}</span></div>
+                  <p class="panel-sub">{doctor.dns.system_detail}</p>
+                  <div class="kv-row"><span class="kv-key">Proxy</span><span class="kv-val">{doctor.proxy.running ? `Running on :${doctor.proxy.port}` : 'Not running'}</span></div>
+                  <div class="kv-row"><span class="kv-key">CA trusted</span><span class="kv-val">{doctor.ca.trusted}</span></div>
+                  <p class="panel-sub">{doctor.ca.detail}</p>
+                {:else}
+                  <p class="panel-sub">Run doctor to check the DNS, proxy, and CA layers. Each check reports what it actually found.</p>
+                {/if}
+              </div>
+              <div class="panel">
+                <div class="panel-head"><h3>Trust</h3></div>
+                {#if doctor}
+                  <div class="kv-row"><span class="kv-key">CA</span><span class="kv-val">{doctor.ca.exists ? 'Exists' : 'No CA yet'}</span></div>
+                  <div class="kv-row"><span class="kv-key">Trusted</span><span class="kv-val">{doctor.ca.trusted}</span></div>
+                  <p class="panel-sub">{doctor.ca.detail}</p>
+                {:else}
+                  <p class="panel-sub">Run doctor above to see whether the local CA exists and is trusted.</p>
+                {/if}
+                <div style="margin-top: 16px; display: flex; gap: 8px; flex-wrap: wrap;">
+                  <button class="btn-small" onclick={doTrustInstall} aria-disabled={busy === 'trust-install'}>{busy === 'trust-install' ? 'Installing…' : 'Install trust'}</button>
+                  <button class="btn-small" onclick={doTrustUninstall} aria-disabled={busy === 'trust-uninstall'}>{busy === 'trust-uninstall' ? 'Uninstalling…' : 'Uninstall trust'}</button>
+                </div>
+                <p class="panel-sub" style="margin-top: 10px; margin-bottom: 0;">Both actions change the system trust store and ask first.</p>
               </div>
             {:else if settingsSection === 'Runtimes'}
               <div class="panel">
