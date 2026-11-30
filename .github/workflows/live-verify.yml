@@ -672,6 +672,176 @@ jobs:
           fi
           echo "E1 done"
 
+      # E3 (diagnosis 30 Nov 2026, E1 result run 46428807639):
+      # O1 is dead: remove-trusted-cert hangs with the real CA
+      # file too, so test the O3 fallback instead: export the
+      # admin trust settings, delete only the Herd CA entry from
+      # the plist, import it back. Evidence only: every probe is
+      # best-effort and this step always exits 0, so it cannot
+      # fail the job. A successful import intentionally changes
+      # the trust store before Cleanup runs; that is intended
+      # evidence, not interference. The man page says admin
+      # import as root needs no further auth, but E1 proved the
+      # same text unreliable for add on this runner, so import
+      # headless is UNCHECKED until this probe runs.
+      - name: E3 trust-settings export-edit-import (macos)
+        if: runner.os == 'macOS'
+        # Worst case: 20 s (export) + 20 s (import) + 20 s
+        # (verify-cert) + overhead, far below 5 minutes.
+        timeout-minutes: 5
+        run: |
+          # macOS ships no GNU `timeout`; use the same perl-alarm
+          # shim as E1 / Cleanup (unix): `timeout N cmd` runs as
+          # `perl -e 'alarm N; exec cmd'`. The order is
+          # `timeout 20 sudo ...`, NEVER `sudo timeout 20 ...`:
+          # sudo does not inherit shell functions, and there is
+          # no `timeout` binary on macOS.
+          if ! command -v timeout >/dev/null 2>&1; then
+            if command -v perl >/dev/null 2>&1; then
+              timeout() { perl -e 'alarm shift(@ARGV); exec @ARGV' "$@"; }
+            else
+              timeout() { shift; "$@"; }
+            fi
+          fi
+          CA_CRT="/Users/runner/Library/Application Support/id.Meow-Labs.Universal-Herd/certs/ca.crt"
+          CA_OK=0
+          if [ -f "$CA_CRT" ]; then
+            CA_OK=1
+            echo "E3: CA_CRT exists: $CA_CRT"
+          else
+            echo "E3: CA_CRT missing: $CA_CRT (probes skipped)"
+          fi
+          # E5 control: admin trust settings before the probes,
+          # and the authorization rule for admin trust settings.
+          echo "E3: admin trust settings (Herd entries) before probes:"
+          security dump-trust-settings -d | grep -i herd || echo "E3: no Herd entry in admin trust settings"
+          security authorizationdb read com.apple.trust-settings.admin || true
+          if [ "$CA_OK" = "1" ]; then
+            # SHA-1 fingerprint of the CA cert, colons stripped:
+            # the exported plist keys trustList entries by this
+            # value (Telerik KB: the SHA-1 key in trustSettings.xml
+            # matches Keychain Access). Only the truncated form is
+            # printed; the full value stays in the shell variable.
+            # The prefix strip is `s/^.*=//` (not a literal
+            # "SHA1 Fingerprint=") because OpenSSL 3 prints
+            # lowercase `sha1 Fingerprint=` while LibreSSL on
+            # macOS prints uppercase; both end at the `=`.
+            E3_FP=$(openssl x509 -in "$CA_CRT" -fingerprint -sha1 -noout 2>/dev/null | sed 's/^.*=//;s/://g')
+            export E3_FP
+            if [ -n "$E3_FP" ]; then
+              echo "E3: CA SHA-1 fingerprint (truncated): ${E3_FP:0:12}..."
+            else
+              echo "E3: could not compute CA fingerprint"
+            fi
+            # Export the admin trust settings. Best-effort: if the
+            # export hangs or fails, say so and skip the rest.
+            EXPORT_OK=0
+            timeout 20 sudo security trust-settings-export -d /tmp/herd-trust-e3.plist || echo "E3 export exit=$?"
+            if [ -s /tmp/herd-trust-e3.plist ]; then
+              EXPORT_OK=1
+              ls -l /tmp/herd-trust-e3.plist
+            else
+              echo "E3: export produced no file"
+            fi
+            if [ "$EXPORT_OK" = "1" ]; then
+              # Probe the plist structure (structural info only:
+              # no certificate blobs or DER values are printed)
+              # and identify the Herd CA entry: first by SHA-1
+              # fingerprint key, fallback by "Herd Local CA" in
+              # the entry issuerName bytes (mkcert matches
+              # issuerName against the CA subject; for a
+              # self-signed root, issuer == subject). The matched
+              # key is written to /tmp/herd-e3-key.txt; no match
+              # means the edit is skipped (inconclusive, not a
+              # failure). NOTE: the heredoc body and its
+              # terminator sit at the run block's base indent
+              # (10 spaces in the file): after YAML strips the
+              # block indent, bash sees the terminator at column
+              # 0 (plain << requires that) and python sees
+              # top-level statements at column 0.
+              python3 - <<'PYEOF'
+          import os
+          import plistlib
+          with open("/tmp/herd-trust-e3.plist", "rb") as f:
+              root = plistlib.load(f)
+          print("E3: plist top-level keys:", sorted(root.keys()))
+          print("E3: trustVersion:", root.get("trustVersion"))
+          trust_list = root.get("trustList", {})
+          print("E3: trustList entries:", len(trust_list))
+          for key in sorted(trust_list):
+              entry = trust_list[key]
+              keys = sorted(entry.keys()) if isinstance(entry, dict) else ["<not-a-dict>"]
+              print("E3: entry key %.12s... entry keys: %s" % (key, keys))
+              if isinstance(entry, dict):
+                  settings = entry.get("trustSettings", [])
+                  names = [s.get("kSecTrustSettingsPolicyName") for s in settings if isinstance(s, dict)]
+                  print("E3: entry %.12s... trustSettings policies: %s (count %d)" % (key, names, len(settings)))
+          match = None
+          if root.get("trustVersion") != 1:
+              print("E3: unexpected trustVersion; skipping identification")
+          else:
+              fp = os.environ.get("E3_FP", "")
+              by_key = {k.upper(): k for k in trust_list}
+              if fp and fp.upper() in by_key:
+                  match = by_key[fp.upper()]
+                  print("E3: fingerprint match: key %.12s..." % match)
+              else:
+                  print("E3: no fingerprint key match")
+                  candidates = []
+                  for key, entry in trust_list.items():
+                      if not isinstance(entry, dict):
+                          continue
+                      issuer = entry.get("issuerName", b"")
+                      if isinstance(issuer, bytes) and b"Herd Local CA" in issuer:
+                          candidates.append(key)
+                  if len(candidates) == 1:
+                      match = candidates[0]
+                      print("E3: issuerName fallback match: key %.12s..." % match)
+                  elif len(candidates) == 0:
+                      print("E3: no issuerName fallback match")
+                  else:
+                      print("E3: issuerName fallback ambiguous (%d candidates); no match" % len(candidates))
+          if match:
+              with open("/tmp/herd-e3-key.txt", "w") as f:
+                  f.write(match)
+              print("E3: Herd entry identified")
+          else:
+              print("E3: no unambiguous Herd entry found")
+          PYEOF
+              if [ -s /tmp/herd-e3-key.txt ]; then
+                # Edit: delete only the identified Herd entry,
+                # preserve every other entry, write the edited
+                # plist as XML (same round-trip mkcert does).
+                # Same base-indent heredoc note as above.
+                python3 - <<'PYEOF2'
+          import plistlib
+          with open("/tmp/herd-trust-e3.plist", "rb") as f:
+              root = plistlib.load(f)
+          with open("/tmp/herd-e3-key.txt") as f:
+              key = f.read().strip()
+          trust_list = root["trustList"]
+          before = len(trust_list)
+          if key in trust_list:
+              del trust_list[key]
+              print("E3: removed 1 entry; entries %d -> %d" % (before, len(trust_list)))
+          else:
+              print("E3: key no longer present; nothing removed")
+          with open("/tmp/herd-trust-e3-edited.plist", "wb") as f:
+              plistlib.dump(root, f, fmt=plistlib.FMT_XML)
+          print("E3: edited plist written")
+          PYEOF2
+                # Import the edited plist back.
+                timeout 20 sudo security trust-settings-import -d /tmp/herd-trust-e3-edited.plist || echo "E3 import exit=$?"
+                echo "E3: admin trust settings (Herd entries) after import:"
+                security dump-trust-settings -d | grep -i herd || echo "E3: no Herd entry in admin trust settings"
+                timeout 20 security verify-cert -c "$CA_CRT" -p ssl || echo "E3 verify-cert exit=$?"
+              else
+                echo "E3: no unambiguous Herd entry; edit skipped (inconclusive)"
+              fi
+            fi
+          fi
+          echo "E3 done"
+
       # Cleanup always runs, even if a check above failed: the
       # runner's resolver and trust store must be left clean.
       # The uninstalls here are tolerated: when the daemon never
