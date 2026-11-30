@@ -276,6 +276,31 @@ jobs:
           netstat -ano | findstr ":80 :443 :53"
           Write-Host "=== http.sys request queues ==="
           netsh http show servicestate view=requestq
+          # Matrix run 46389279469 proved the holder: netstat shows
+          # 0.0.0.0:80 LISTENING PID 4 and `netsh http show
+          # servicestate` shows W3SVC1 with HTTP://*:80/, so IIS
+          # (World Wide Web Publishing Service) holds port 80 via
+          # http.sys. Stopping the Default Web Site is NOT enough:
+          # http.sys keeps listening (Microsoft Learn, "Stoping IIS
+          # from listen on port 80"); stopping or disabling W3SVC
+          # releases port 80 completely. The administered-exclusion
+          # `add` for 80 fails (already in a dynamic exclusion),
+          # so this stop is the fix, not the exclusion. Best
+          # effort: if W3SVC is absent or already stopped, `net
+          # stop` exits non-zero and we continue. Use `/y`: without
+          # it `net stop` prompts "Do you want to continue? (Y/N)"
+          # when dependent services exist, and that prompt hangs an
+          # automated step forever. Verify with
+          # netstat right after: the `proxy start` bind is the
+          # final arbiter, and if :80 is still LISTENING the log
+          # shows it instead of failing silently.
+          Write-Host "=== Stopping IIS (W3SVC) to free port 80 ==="
+          net stop w3svc /y
+          if ($LASTEXITCODE -ne 0) { Write-Host "net stop w3svc exited $LASTEXITCODE (W3SVC may be absent or already stopped), continuing" }
+          Write-Host "=== Listeners on 80/443/53 after stopping W3SVC ==="
+          netstat -ano | findstr ":80 :443 :53"
+          $still80 = netstat -ano | Select-String ':80\s'
+          if ($still80) { Write-Host "WARNING: :80 is still LISTENING after stopping W3SVC" } else { Write-Host ":80 is free after stopping W3SVC" }
           foreach ($port in 80, 443, 53) {
             netsh interface ipv4 add excludedportrange protocol=tcp startport=$port numberofports=1 store=persistent
             if ($LASTEXITCODE -ne 0) { Write-Host "add excludedportrange tcp $port failed (exit $LASTEXITCODE), continuing" }
@@ -565,17 +590,35 @@ jobs:
       # server may already be stopped by the dead-upstream step).
       - name: Cleanup (unix)
         if: always() && runner.os != 'Windows'
+        # Worst case if every guarded call hits its own timeout:
+        # 60 + 60 + 20 x 7 = 260 s, so 5 minutes bounds a hang
+        # instead of holding the runner until the job timeout.
+        timeout-minutes: 5
         run: |
           cleanup_failed=0
           HERD="sudo $PWD/target/debug/herd"
           # macOS ships no GNU `timeout` (matrix run 46386723096:
           # `timeout: command not found` x9, the step failed only on
-          # macOS). Define a shim that drops the duration and runs
-          # the command directly, so the `timeout N ...` calls below
-          # keep their exit codes. On Linux the real `timeout` is
-          # used and this block is a no-op.
+          # macOS). The first shim dropped the duration and ran the
+          # command bare, which turned the fast failure into a hang
+          # (matrix run 46389279469: Cleanup stuck >30 min, past the
+          # 30-minute job timeout). Use perl's alarm, which survives
+          # exec and kills the process when it fires: `timeout N cmd`
+          # runs as `perl -e 'alarm N; exec cmd'`. perl is on the
+          # macOS 26 runner image (runner-images macos-26-arm64-
+          # Readme.md lists Perl 5.44.0), and the exit code is the
+          # command's own on success, 142 (128 + SIGALRM) on
+          # timeout, so the `|| cleanup_failed=1` and `|| true`
+          # handling below is unchanged. On Linux the real `timeout`
+          # is used and this block is a no-op. If perl is ever
+          # missing, fall back to running bare; the step-level
+          # timeout-minutes above is then the backstop.
           if ! command -v timeout >/dev/null 2>&1; then
-            timeout() { shift; "$@"; }
+            if command -v perl >/dev/null 2>&1; then
+              timeout() { perl -e 'alarm shift(@ARGV); exec @ARGV' "$@"; }
+            else
+              timeout() { shift; "$@"; }
+            fi
           fi
           timeout 60 $HERD dns uninstall || cleanup_failed=1
           timeout 60 $HERD trust uninstall --yes || cleanup_failed=1
