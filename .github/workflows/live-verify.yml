@@ -759,7 +759,7 @@ jobs:
               # block indent, bash sees the terminator at column
               # 0 (plain << requires that) and python sees
               # top-level statements at column 0.
-              python3 - <<'PYEOF'
+              sudo E3_FP="$E3_FP" python3 - <<'PYEOF' || echo "E3 probe exit=$?"
           import os
           import plistlib
           with open("/tmp/herd-trust-e3.plist", "rb") as f:
@@ -813,7 +813,7 @@ jobs:
                 # preserve every other entry, write the edited
                 # plist as XML (same round-trip mkcert does).
                 # Same base-indent heredoc note as above.
-                python3 - <<'PYEOF2'
+                sudo python3 - <<'PYEOF2' || echo "E3 edit exit=$?"
           import plistlib
           with open("/tmp/herd-trust-e3.plist", "rb") as f:
               root = plistlib.load(f)
