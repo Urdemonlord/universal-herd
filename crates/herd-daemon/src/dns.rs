@@ -655,22 +655,25 @@ fn run_command_with_timeout(
 /// `~test` routing domain to.
 ///
 /// Address assigned to the dummy link (see
-/// `DUMMY_LINK_ADDR`). systemd-resolved does not use DNS
-/// servers on a link that carries no address: a bare dummy link
-/// is recorded by `resolvectl dns/domain` (the read-back
-/// verification passes) but never routes a query, so `*.test`
-/// does not resolve through the system resolver.
+/// `DUMMY_LINK_ADDR`). systemd-resolved only allocates a DNS
+/// scope to a link with an address whose scope is better than
+/// link (resolved-link.c: `link_relevant` /
+/// `link_address_relevant`): a bare dummy link has only a
+/// link-local address, so it stays `Current Scopes: none` and
+/// `*.test` never resolves through the system resolver, even
+/// though `resolvectl dns/domain` record the settings.
 #[cfg(target_os = "linux")]
 const DUMMY_LINK: &str = "herd-dns";
 
-/// Loopback-range address on the herd-dns dummy link. It only
-/// marks the link configured so systemd-resolved uses the DNS
-/// server attached to it; nothing listens on 127.0.0.2 and no
-/// traffic ever leaves the link. A /8 keeps the address inside
-/// the loopback range, the same range the DNS server itself
-/// (127.0.0.1) lives in.
+/// Private address with global scope (RT_SCOPE_UNIVERSE) on the
+/// herd-dns dummy link. resolved's scope gate needs an address
+/// with scope better than link; the old 127.0.0.2/8 had scope
+/// host (254) and was never counted, so the link stayed
+/// `Current Scopes: none` (live-verify dry-runs 5-6). A /32
+/// keeps the address to this one host; nothing listens on
+/// 10.254.254.1 and no traffic ever leaves the link.
 #[cfg(target_os = "linux")]
-const DUMMY_LINK_ADDR: &str = "127.0.0.2/8";
+const DUMMY_LINK_ADDR: &str = "10.254.254.1/32";
 
 /// Directory systemd-networkd reads `.network` files from at
 /// runtime. `/run` is ephemeral (gone on reboot), so a Herd
@@ -682,22 +685,23 @@ const DUMMY_LINK_ADDR: &str = "127.0.0.2/8";
 const NETWORKD_DIR: &str = "/run/systemd/network";
 
 /// File name of the networkd unit that hands the herd-dns dummy
-/// link to networkd. systemd-resolved only assigns a DNS scope
-/// to links networkd manages: a bare dummy link stays
-/// `degraded (unmanaged)` with `Current Scopes: none`, and the
-/// `resolvectl dns/domain` settings on it are recorded but never
-/// used, so `*.test` does not resolve through the system
-/// resolver (live-verify dry-runs 4-5).
+/// link to networkd. The unit also carries the link's address
+/// (see `NETWORKD_CONTENTS`): networkd removes addresses it did
+/// not configure when it takes over a link, so the address must
+/// live in the unit or it disappears on reload (live-verify
+/// dry-run 6: 127.0.0.2/8 was gone after networkd configured
+/// the link).
 #[cfg(target_os = "linux")]
 const NETWORKD_FILE: &str = "10-herd-dns.network";
 
 /// Contents of the networkd unit for the herd-dns dummy link:
 /// the same DNS server and routing domain `dns.install`
-/// registers with resolvectl, so networkd re-applying the unit
-/// can never disagree with the resolvectl registration.
+/// registers with resolvectl, plus the link's address, so
+/// networkd re-applying the unit can never disagree with the
+/// resolvectl registration or strip the address.
 #[cfg(target_os = "linux")]
 const NETWORKD_CONTENTS: &str =
-    "[Match]\nName=herd-dns\n\n[Network]\nDNS=127.0.0.1\nDomains=~test\n";
+    "[Match]\nName=herd-dns\n\n[Network]\nDNS=127.0.0.1\nDomains=~test\nAddress=10.254.254.1/32\n";
 
 /// Test-only directory override for the networkd unit, mirroring
 /// the `TEST_PATH_PREPEND` pattern in `runtimes`: a
@@ -838,7 +842,7 @@ fn bring_dummy_link_up() -> Result<(), String> {
     Ok(())
 }
 
-/// Assign the loopback-range address to the herd-dns dummy link
+/// Assign the global-scope address to the herd-dns dummy link
 /// (see `DUMMY_LINK_ADDR`). Idempotent: an address that is
 /// already there is left alone, and a link that gains the
 /// address between the check and the add is tolerated. The
@@ -2261,7 +2265,7 @@ mod tests {
                     "ip link show herd-dns",
                     "ip link add herd-dns type dummy",
                     "ip link set herd-dns up",
-                    "ip addr add 127.0.0.2/8 dev herd-dns",
+                    "ip addr add 10.254.254.1/32 dev herd-dns",
                     "resolvectl dns herd-dns 127.0.0.1",
                     "resolvectl domain herd-dns ~test",
                     "resolvectl dns herd-dns",
@@ -2276,7 +2280,7 @@ mod tests {
         #[test]
         fn install_tolerates_an_address_that_is_already_there() {
             // Reinstalling over a link that already carries
-            // 127.0.0.2/8 must not fail on the duplicate address:
+            // 10.254.254.1/32 must not fail on the duplicate address:
             // the "File exists" answer is the idempotency signal.
             let shims = Shims::new_with_addr_exists();
             let (method, detail) = install_resolver().expect("install with shims");
@@ -2287,7 +2291,7 @@ mod tests {
                     "ip link show herd-dns",
                     "ip link add herd-dns type dummy",
                     "ip link set herd-dns up",
-                    "ip addr add 127.0.0.2/8 dev herd-dns",
+                    "ip addr add 10.254.254.1/32 dev herd-dns",
                     "resolvectl dns herd-dns 127.0.0.1",
                     "resolvectl domain herd-dns ~test",
                     "resolvectl dns herd-dns",
@@ -2311,7 +2315,7 @@ mod tests {
                 [
                     "ip link show herd-dns",
                     "ip link set herd-dns up",
-                    "ip addr add 127.0.0.2/8 dev herd-dns",
+                    "ip addr add 10.254.254.1/32 dev herd-dns",
                     "resolvectl dns herd-dns 127.0.0.1",
                     "resolvectl domain herd-dns ~test",
                     "resolvectl dns herd-dns",
@@ -2336,7 +2340,7 @@ mod tests {
                     "ip link show herd-dns",
                     "ip link add herd-dns type dummy",
                     "ip link set herd-dns up",
-                    "ip addr add 127.0.0.2/8 dev herd-dns",
+                    "ip addr add 10.254.254.1/32 dev herd-dns",
                     "resolvectl dns herd-dns 127.0.0.1",
                     "resolvectl domain herd-dns ~test",
                     "resolvectl dns herd-dns",
