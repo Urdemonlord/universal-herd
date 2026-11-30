@@ -29,6 +29,7 @@
 //! `ResolverOpts` via `ResolverBuilder::options_mut`. Versions
 //! are pinned exactly in the workspace `Cargo.toml`.
 
+use crate::runtimes::{collect_drain, drain_pipe, kill_child_tree};
 #[cfg(target_os = "linux")]
 use crate::runtimes::{find_program, path_dirs};
 use crate::{DaemonState, proxy::port_owner, state::Link};
@@ -51,7 +52,7 @@ use hickory_server::{
 use serde_json::{Value, json};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool, mpsc},
     time::{Duration, SystemTime},
 };
 use tokio::{
@@ -513,24 +514,11 @@ pub(crate) fn run_command(program: &str, args: &[&str]) -> Result<String, String
     run_command_with_timeout(program, args, RUN_COMMAND_TIMEOUT)
 }
 
-/// Drain one of a child's piped outputs on its own thread
-/// until the pipe closes, returning everything read. A child
-/// that fills a pipe would otherwise block on write forever
-/// and never exit, so polling `try_wait` alone cannot bound
-/// the wait; the output must be drained concurrently.
-/// (`Command::output()` does this internally, but it has no
-/// timeout, which is why this function exists.)
-fn spawn_output_drain<R>(reader: R) -> std::thread::JoinHandle<Vec<u8>>
-where
-    R: std::io::Read + Send + 'static,
-{
-    std::thread::spawn(move || {
-        let mut reader = reader;
-        let mut buf = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut reader, &mut buf);
-        buf
-    })
-}
+/// How long the drain threads get to finish after the child is gone
+/// (dead or killed): the pipes close at once in the common case, so
+/// the grace only bites when a helper holds a pipe open. Same 1s as
+/// the version probes in `runtimes::run_version_child`.
+const RUN_COMMAND_DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 /// Turn a finished child's status and drained output into the
 /// same `Result` shape `run_command` always returned: stdout on
@@ -576,54 +564,83 @@ fn run_command_with_timeout(
     eprintln!("herd: run {program} {}", args.join(" "));
     let resolved = crate::runtimes::resolve_command(program)
         .ok_or_else(|| format!("cannot run {program}: not found in PATH"))?;
-    let mut child = std::process::Command::new(resolved)
+    let mut command = std::process::Command::new(resolved);
+    command
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("cannot run {program}: {error}"))?;
-    // `Command::output()` would wait forever; poll instead so
-    // a hung child is killed after `timeout`. The drain
-    // threads keep the pipes empty while polling, and are
-    // joined on every path, so no output is lost and no
-    // zombie is left behind (`Child` has no `Drop` impl that
-    // waits, so the kill path reaps explicitly).
-    let stdout_thread = match child.stdout.take() {
-        Some(stdout) => spawn_output_drain(stdout),
-        None => std::thread::spawn(Vec::new),
-    };
-    let stderr_thread = match child.stderr.take() {
-        Some(stderr) => spawn_output_drain(stderr),
-        None => std::thread::spawn(Vec::new),
-    };
+        .stderr(std::process::Stdio::piped());
+    // On Unix the child becomes its own process-group leader, so
+    // killing the tree on timeout also ends helpers it spawned
+    // that inherited the pipes (a hanging `update-ca-certificates`
+    // hook is the concrete case: without the group kill the drain
+    // threads would wait on its open stderr forever, and the
+    // timeout error would never be returned). Same shape as
+    // `runtimes::run_version_child`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn().map_err(|error| format!("cannot run {program}: {error}"))?;
+    // Drain both pipes on worker threads while polling, exactly
+    // like the version probes: `read_to_end` on the parent would
+    // wait for EOF, which never comes while a helper holds a pipe
+    // open, even after the child itself exited. The shared
+    // `runtimes` drain sends chunks over a channel, so collection
+    // below can stop at the grace deadline instead of joining
+    // forever.
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    let stdout_cancel = Arc::new(AtomicBool::new(false));
+    let stderr_cancel = Arc::new(AtomicBool::new(false));
+    if let Some(stdout) = child.stdout.take() {
+        #[cfg(unix)]
+        crate::runtimes::set_pipe_nonblocking(&stdout);
+        let cancel = Arc::clone(&stdout_cancel);
+        std::thread::spawn(move || drain_pipe(stdout, stdout_tx, cancel));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        #[cfg(unix)]
+        crate::runtimes::set_pipe_nonblocking(&stderr);
+        let cancel = Arc::clone(&stderr_cancel);
+        std::thread::spawn(move || drain_pipe(stderr, stderr_tx, cancel));
+    }
     let deadline = std::time::Instant::now() + timeout;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                let stdout = stdout_thread.join().unwrap_or_default();
-                let stderr = stderr_thread.join().unwrap_or_default();
-                return finish_run_command(program, args, status, stdout, stderr);
-            }
+            Ok(Some(status)) => break Some(status),
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
+                    kill_child_tree(&mut child);
                     let _ = child.wait();
-                    let _ = stdout_thread.join();
-                    let _ = stderr_thread.join();
-                    let error = format!("{program} {} timed out after {timeout:?}", args.join(" "));
-                    eprintln!("herd: {error}");
-                    return Err(error);
+                    break None;
                 }
                 std::thread::sleep(RUN_COMMAND_POLL);
             }
             Err(error) => {
-                let _ = child.kill();
+                kill_child_tree(&mut child);
                 let _ = child.wait();
-                let _ = stdout_thread.join();
-                let _ = stderr_thread.join();
+                let _ = collect_drain(stdout_rx, RUN_COMMAND_DRAIN_GRACE, &stdout_cancel);
+                let _ = collect_drain(stderr_rx, RUN_COMMAND_DRAIN_GRACE, &stderr_cancel);
                 return Err(format!("cannot run {program}: {error}"));
             }
+        }
+    };
+    // The direct child is gone, but a helper may still hold a
+    // pipe: on Unix the group kill ends it, so the drains finish;
+    // on other platforms the grace in `collect_drain` bounds the
+    // wait. (On timeout the group is already dead, so this is a
+    // no-op.) Same tail as `runtimes::run_version_child`.
+    kill_child_tree(&mut child);
+    let stdout = collect_drain(stdout_rx, RUN_COMMAND_DRAIN_GRACE, &stdout_cancel);
+    let stderr = collect_drain(stderr_rx, RUN_COMMAND_DRAIN_GRACE, &stderr_cancel);
+    match status {
+        Some(status) => finish_run_command(program, args, status, stdout, stderr),
+        None => {
+            let error = format!("{program} {} timed out after {timeout:?}", args.join(" "));
+            eprintln!("herd: {error}");
+            Err(error)
         }
     }
 }
@@ -1953,6 +1970,54 @@ mod tests {
                 shims
             }
 
+            /// A shim whose `sleeper` command spawns a `sleep 30`
+            /// descendant WITHOUT `exec`, then waits: the shell
+            /// itself is the direct child and the sleeper is its
+            /// descendant, holding the same stdout/stderr pipes.
+            /// Standing in for an `update-ca-certificates` hook
+            /// that outlives its parent (CodeRabbit PR #18):
+            /// killing only the direct child leaves the descendant
+            /// holding the pipes, so an unbounded drain join
+            /// never returns.
+            fn new_with_descendant_sleeper() -> Self {
+                let shims = Self::new_inner(false, None);
+                std::fs::write(
+                    shims.dir.join("sleeper"),
+                    format!(
+                        "#!/bin/sh\nsleep 30 & echo $! > \"{dir}/sleeper.pid\"\nwait\n",
+                        dir = shims.dir.display()
+                    ),
+                )
+                .unwrap();
+                let mut perms = std::fs::metadata(shims.dir.join("sleeper")).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(shims.dir.join("sleeper"), perms).unwrap();
+                shims
+            }
+
+            /// A shim whose `sleeper` command spawns a `sleep 30`
+            /// descendant and exits at once: the direct child is
+            /// gone, but the descendant still holds the pipes. A
+            /// drain join without a bound waits for the
+            /// descendant's full 30s even though the command
+            /// already succeeded (CodeRabbit PR #18, the
+            /// completed-child joins).
+            fn new_with_orphan_sleeper() -> Self {
+                let shims = Self::new_inner(false, None);
+                std::fs::write(
+                    shims.dir.join("sleeper"),
+                    format!(
+                        "#!/bin/sh\nsleep 30 & echo $! > \"{dir}/sleeper.pid\"\n",
+                        dir = shims.dir.display()
+                    ),
+                )
+                .unwrap();
+                let mut perms = std::fs::metadata(shims.dir.join("sleeper")).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(shims.dir.join("sleeper"), perms).unwrap();
+                shims
+            }
+
             /// A shim whose `ip link show` fails with an error
             /// that is not the missing-device signal (a netlink
             /// error, no permission, ...).
@@ -2201,6 +2266,75 @@ mod tests {
             assert!(
                 !std::path::Path::new(&format!("/proc/{pid}")).exists(),
                 "sleeper pid {pid} is still alive after the timeout kill"
+            );
+        }
+
+        /// Wait (up to 2s) for a process to disappear from /proc,
+        /// then report whether it is gone. A SIGKILLed descendant
+        /// is reparented to init, which reaps it asynchronously,
+        /// so its /proc entry can briefly outlive the kill even
+        /// though the process is already dead; an immediate check
+        /// would flake. A descendant that survived keeps its entry
+        /// for its full 30s sleep, so the 2s bound still
+        /// distinguishes dead from alive with a wide margin.
+        fn wait_pid_gone(pid: &str) -> bool {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            true
+        }
+
+        #[test]
+        fn run_command_timeout_kills_a_descendant_tree() {
+            // CodeRabbit PR #18: killing only the direct child
+            // leaves a descendant holding the pipes, so an
+            // unbounded drain join never returns. The whole tree
+            // must die on timeout, and the call must return
+            // promptly with the timeout error.
+            let shims = Shims::new_with_descendant_sleeper();
+            let start = std::time::Instant::now();
+            let error = run_command_with_timeout("sleeper", &[], Duration::from_millis(200))
+                .expect_err("a 30s descendant sleep must time out");
+            assert!(error.contains("timed out after 200ms"), "{error}");
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "timed out after {:?}, not promptly",
+                start.elapsed()
+            );
+            let pid =
+                std::fs::read_to_string(shims.dir.join("sleeper.pid")).unwrap().trim().to_string();
+            assert!(
+                wait_pid_gone(&pid),
+                "descendant sleeper pid {pid} is still alive after the timeout kill"
+            );
+        }
+
+        #[test]
+        fn run_command_normal_exit_does_not_wait_for_a_lingering_descendant() {
+            // CodeRabbit PR #18, completed-child joins: the direct
+            // child already exited, but a descendant still holds
+            // the pipes. The call must return the child's result
+            // promptly instead of waiting for the descendant, and
+            // the descendant must not be left running behind the
+            // daemon.
+            let shims = Shims::new_with_orphan_sleeper();
+            let start = std::time::Instant::now();
+            let output = run_command_with_timeout("sleeper", &[], Duration::from_secs(5)).unwrap();
+            assert_eq!(output, "");
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "returned after {:?}, not promptly",
+                start.elapsed()
+            );
+            let pid =
+                std::fs::read_to_string(shims.dir.join("sleeper.pid")).unwrap().trim().to_string();
+            assert!(
+                wait_pid_gone(&pid),
+                "descendant sleeper pid {pid} is still alive after the normal exit"
             );
         }
     }
