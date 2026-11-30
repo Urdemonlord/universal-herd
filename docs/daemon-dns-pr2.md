@@ -108,19 +108,34 @@ explicit stop first.
 Params: none. Registers the OS resolver so `*.test` queries
 reach this daemon. Linux: creates a dummy interface named
 `herd-dns` (`ip link add herd-dns type dummy`, then `ip link
-set herd-dns up`, then `ip addr add 127.0.0.2/8 dev herd-dns`)
+set herd-dns up`, then `ip addr add 10.254.254.1/32 dev herd-dns`)
 and points it at the daemon (`resolvectl dns
 herd-dns 127.0.0.1`, `resolvectl domain herd-dns ~test`). A
 dummy interface is used because systemd-resolved refuses DNS
 settings on the loopback interface: `resolvectl dns lo ...`
 fails with "Link lo is loopback device", and no privilege
-bypasses it. The address is there because resolved does not
-use DNS servers on a link that carries no address: a bare
-dummy link is recorded by `resolvectl dns/domain` but never
-routes a query, so `*.test` would not resolve through the
-system resolver. 127.0.0.2 has no listener and the link
-carries no traffic; the address only marks the link
-configured. The `ip` command must exist (`iproute2`); without
+bypasses it. The address is there because resolved only
+allocates a DNS scope to a link with an address whose scope is
+better than link (resolved-link.c: `link_relevant` /
+`link_address_relevant`): a bare dummy link has only a
+link-local address and stays `Current Scopes: none`, so `*.test`
+would not resolve through the system resolver. The address is
+a private one with global scope, 10.254.254.1/32; the earlier
+127.0.0.2/8 had scope host and was never counted (live-verify
+dry-runs 5-6). 10.254.254.1 has no listener and the link
+carries no traffic; the address only satisfies the scope gate.
+The link is then handed to systemd-networkd with
+a unit at `/run/systemd/network/10-herd-dns.network`
+(`[Match] Name=herd-dns`, `[Network] DNS=127.0.0.1`,
+`Domains=~test`, `Address=10.254.254.1/32`), followed by
+`networkctl reload`: the unit must carry the address too,
+because networkd removes addresses it did not configure when
+it takes over the link. `/run` is ephemeral (gone on reboot),
+so the unit never outlives the link. If networkd is not
+running (no `networkctl`, or the reload fails), install still
+succeeds and the detail says the registration is
+resolvectl-only. The `ip` command must exist (`iproute2`);
+without
 it install fails -32010 with a clear message. macOS: writes
 `/etc/resolver/test` (`nameserver 127.0.0.1` plus the ownership
 marker `# managed by Herd`); a file without the marker is
@@ -146,11 +161,15 @@ that is still an open product decision (plan section 10).
 
 ### `dns.uninstall`
 
-Params: none. Removes the registration: Linux `resolvectl
-revert herd-dns` and then `ip link del herd-dns` (tolerated
-when the interface is already gone; deleting the link drops
-its 127.0.0.2/8 address with it, so uninstall removes nothing
-else), macOS removes
+Params: none. Removes the registration: Linux removes the
+networkd unit `/run/systemd/network/10-herd-dns.network` and
+reloads networkd (best effort, so networkd releases the link),
+then `resolvectl revert herd-dns` and `ip link del herd-dns`
+(tolerated when the interface is already gone; deleting the
+link drops its 10.254.254.1/32 address with it, so uninstall
+removes nothing else; a link deleted by hand leaves the unit
+behind, and the already-absent path drops that file too, with
+no reload since there is no link to release), macOS removes
 `/etc/resolver/test`, Windows removes the Herd NRPT rule.
 Returns `{"installed": false, "method": "resolvectl",
 "detail": "..."}`. Idempotent: a missing registration is not
