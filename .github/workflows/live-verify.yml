@@ -256,6 +256,45 @@ jobs:
           $HERD dns status
           $HERD doctor
 
+      - name: Release required ports (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # Matrix run 46386723096: `herd proxy start` failed to bind
+          # 127.0.0.1:80 with os error 10013 (WSAEACCES). Docs-first
+          # diagnosis (hidden_files/pr14-windows-bind-10013-diagnosis-2026-11-30.md):
+          # 10013 is not "port already in use" (that is 10048); the
+          # likely cause is port 80 sitting inside a Windows excluded
+          # port range reserved by WinNAT (precedent: OTel PR #10839,
+          # whose runner dump lists `80 80`). Print the evidence
+          # first, then try to free 80/443/53 via administered
+          # exclusions, and print the lists again to verify.
+          Write-Host "=== Excluded port ranges (before) ==="
+          netsh interface ipv4 show excludedportrange protocol=tcp
+          netsh interface ipv4 show excludedportrange protocol=udp
+          Write-Host "=== Listeners on 80/443/53 ==="
+          netstat -ano | findstr ":80 :443 :53"
+          Write-Host "=== http.sys request queues ==="
+          netsh http show servicestate view=requestq
+          foreach ($port in 80, 443, 53) {
+            netsh interface ipv4 add excludedportrange protocol=tcp startport=$port numberofports=1 store=persistent
+            if ($LASTEXITCODE -ne 0) { Write-Host "add excludedportrange tcp $port failed (exit $LASTEXITCODE), continuing" }
+          }
+          netsh interface ipv4 add excludedportrange protocol=udp startport=53 numberofports=1 store=persistent
+          if ($LASTEXITCODE -ne 0) { Write-Host "add excludedportrange udp 53 failed (exit $LASTEXITCODE), continuing" }
+          Write-Host "=== Excluded port ranges (after) ==="
+          $tcpExcl = netsh interface ipv4 show excludedportrange protocol=tcp
+          $tcpExcl
+          $udpExcl = netsh interface ipv4 show excludedportrange protocol=udp
+          $udpExcl
+          $freed80 = ($tcpExcl -match '^\s*80\s+80\s+\*')
+          if (-not $freed80) {
+            Write-Host "No administered exclusion for 80, restarting WinNAT as a fallback"
+            net stop winnat
+            net start winnat
+            Write-Host "=== Excluded port ranges (after WinNAT restart) ==="
+            netsh interface ipv4 show excludedportrange protocol=tcp
+          }
       - name: Register and link (windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -529,6 +568,15 @@ jobs:
         run: |
           cleanup_failed=0
           HERD="sudo $PWD/target/debug/herd"
+          # macOS ships no GNU `timeout` (matrix run 46386723096:
+          # `timeout: command not found` x9, the step failed only on
+          # macOS). Define a shim that drops the duration and runs
+          # the command directly, so the `timeout N ...` calls below
+          # keep their exit codes. On Linux the real `timeout` is
+          # used and this block is a no-op.
+          if ! command -v timeout >/dev/null 2>&1; then
+            timeout() { shift; "$@"; }
+          fi
           timeout 60 $HERD dns uninstall || cleanup_failed=1
           timeout 60 $HERD trust uninstall --yes || cleanup_failed=1
           timeout 20 $HERD doctor || true
