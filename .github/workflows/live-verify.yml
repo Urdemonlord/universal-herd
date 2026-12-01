@@ -2,7 +2,7 @@ name: Live verification
 
 # Live verification of the DNS + TLS layers on real machines.
 #
-# What this proves (see LIVE-VERIFICATION-DNS-PR9.md, the runbook):
+# What this proves (see docs/live-verification-dns-pr9.md, the runbook):
 #   - `herd dns install` registers the OS resolver on each OS and
 #     `*.test` resolves through the system resolver, over UDP and TCP.
 #   - `herd domains secure` + `herd trust install` make
