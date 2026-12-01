@@ -166,6 +166,16 @@
   let doctor = $state<Doctor | null>(null);
   let doctorLoading = $state(false);
   let doctorError = $state('');
+  // Generation counter for doctor results: a trust change or a
+  // disconnect invalidates the shown doctor report, so a response
+  // that returns after an invalidation is dropped, not applied.
+  let doctorGen = 0;
+  // Pending in-app confirmation, if any. `window.confirm` returns
+  // false without showing a dialog in this app's webview on macOS
+  // (wry implements no confirm panel) and on Linux (no
+  // script-dialog handler), so destructive actions ask here instead:
+  // same question text, a banner with Confirm / Cancel buttons.
+  let confirmRequest = $state<{ message: string; resolve: (ok: boolean) => void } | null>(null);
   // Per-list load failures, keyed by list name ('projects', 'runtimes',
   // 'services', 'domains', 'dns', 'proxy', 'routes'). A list failing is NOT a disconnect: the
   // daemon already answered daemon_status, so only that list is stale
@@ -392,6 +402,7 @@
     routes = [];
     doctor = null;
     doctorError = '';
+    doctorGen++;
   }
 
   // Fetch one list without throwing: a failure becomes a per-list
@@ -580,12 +591,17 @@
     }
   }
 
-  // Reload just the services list after a Start/Stop, so the new
-  // status shows without waiting on the runtime probe that the
-  // full refresh waits for (M-43).
+  // Reload just the services list and the computed routes after a
+  // Start/Stop, so the new status shows without waiting on the
+  // runtime probe that the full refresh waits for (M-43), and the
+  // Serves column follows the toggle instead of keeping the old
+  // route until the next full refresh.
   async function refreshServicesOnly() {
     const gen = ++refreshGen;
-    const s = await loadList<{ services: Service[] }>('list_services');
+    const [s, rt] = await Promise.all([
+      loadList<{ services: Service[] }>('list_services'),
+      loadList<{ routes: Route[] }>('proxy_routes'),
+    ]);
     if (gen !== refreshGen) return;
     if (s.ok) {
       services = s.value.services;
@@ -596,6 +612,16 @@
       }
     } else {
       listErrors = { ...listErrors, services: s.error };
+    }
+    if (rt.ok) {
+      routes = rt.value.routes;
+      if ('routes' in listErrors) {
+        const next = { ...listErrors };
+        delete next.routes;
+        listErrors = next;
+      }
+    } else {
+      listErrors = { ...listErrors, routes: rt.error };
     }
   }
 
@@ -740,6 +766,11 @@
       await refreshLists();
     } catch (e) {
       error = fail(e);
+      // A stop that times out may still have stopped the proxy
+      // (the daemon takes the handle out before it waits out the
+      // drain grace), so reconcile the shown status instead of
+      // leaving the old "Running" state in place.
+      await refreshLists();
     } finally {
       busy = '';
     }
@@ -751,23 +782,60 @@
     if (doctorLoading) return;
     doctorLoading = true;
     doctorError = '';
+    const gen = ++doctorGen;
     try {
-      doctor = await invoke<Doctor>('doctor');
+      const res = await invoke<Doctor>('doctor');
+      // A trust change or a disconnect while this request was in
+      // flight invalidates the report: drop it instead of showing
+      // a stale one. `doctorLoading` still clears in `finally`;
+      // no second request can be in flight (see the guard above).
+      if (gen !== doctorGen) return;
+      doctor = res;
     } catch (e) {
+      if (gen !== doctorGen) return;
       doctorError = fail(e);
     } finally {
       doctorLoading = false;
     }
   }
 
+  // Ask a yes/no question with the in-app confirm banner instead of
+  // `window.confirm` (dead in this webview on macOS and Linux, see
+  // the confirmRequest state). Resolves true on Confirm, false on
+  // Cancel.
+  function askConfirm(message: string): Promise<boolean> {
+    return new Promise((resolve) => {
+      // Only one banner exists, so a second question cancels the
+      // first: resolve the pending one as "no" instead of leaving
+      // its caller hanging forever.
+      if (confirmRequest) confirmRequest.resolve(false);
+      confirmRequest = { message, resolve };
+    });
+  }
+
+  function confirmAnswer(ok: boolean) {
+    const req = confirmRequest;
+    confirmRequest = null;
+    req?.resolve(ok);
+  }
+
+  // When the confirm banner appears, move keyboard focus to its
+  // Confirm button (a dialog that opens without focus is
+  // unreachable by keyboard). The `autofocus` attribute would do
+  // the same, but svelte-check flags it (a11y_autofocus).
+  let confirmButton = $state<HTMLButtonElement | null>(null);
+  $effect(() => {
+    if (confirmRequest) confirmButton?.focus();
+  });
+
   // Installing or removing the CA changes the system trust store,
   // so both ask first, like the CLI's explicit confirmation.
   async function doTrustInstall() {
     if (busy) return;
     if (
-      !window.confirm(
+      !(await askConfirm(
         'Install the Herd local CA into the system trust store? Browsers using the system store will then trust https://*.test without a warning.',
-      )
+      )) || busy
     )
       return;
     busy = 'trust-install';
@@ -777,6 +845,7 @@
       const res = await invoke<{ method: string; detail: string }>('trust_install');
       notice = `CA trusted (${res.method}). ${res.detail}`;
       doctor = null;
+      doctorGen++;
     } catch (e) {
       error = fail(e);
     } finally {
@@ -787,9 +856,9 @@
   async function doTrustUninstall() {
     if (busy) return;
     if (
-      !window.confirm(
+      !(await askConfirm(
         'Remove the Herd local CA from the system trust store? https://*.test sites will warn again until it is reinstalled.',
-      )
+      )) || busy
     )
       return;
     busy = 'trust-uninstall';
@@ -799,6 +868,7 @@
       const res = await invoke<{ method: string; detail: string }>('trust_uninstall');
       notice = `CA trust removed (${res.method}). ${res.detail}`;
       doctor = null;
+      doctorGen++;
     } catch (e) {
       error = fail(e);
     } finally {
@@ -807,9 +877,15 @@
   }
 
   async function doOpen(d: Domain) {
-    // https when the domain is secured, plain http otherwise: the
-    // proxy serves HTTP on 80 for unsecured domains.
-    const url = `http${d.secured ? 's' : ''}://${d.domain}/`;
+    // https when the domain is secured, plain http otherwise, on
+    // the port the running proxy actually listens on (the Settings
+    // Start buttons use unprivileged ports in tests, so the scheme
+    // default is wrong there). The port is omitted when unknown or
+    // when it is the scheme default, so the browser picks it.
+    const secured = d.secured;
+    const port = secured ? proxyStatus?.tls_port : proxyStatus?.port;
+    const isDefault = secured ? port === 443 : port === 80;
+    const url = `http${secured ? 's' : ''}://${d.domain}${port != null && !isDefault ? `:${port}` : ''}/`;
     try {
       await openUrl(url);
     } catch (e) {
@@ -905,6 +981,17 @@
         <div class="banner banner-error">
           <div class="banner-body">
             <div><strong>Something went wrong.</strong><span>{error}</span></div>
+          </div>
+        </div>
+      {/if}
+      {#if confirmRequest}
+        <div class="banner banner-disconnected" role="alertdialog" aria-label="Confirmation">
+          <div class="banner-body">
+            <div><strong>Are you sure?</strong><span>{confirmRequest.message}</span></div>
+          </div>
+          <div class="banner-actions">
+            <button class="btn-primary" bind:this={confirmButton} onclick={() => confirmAnswer(true)}>Confirm</button>
+            <button class="btn-secondary" onclick={() => confirmAnswer(false)}>Cancel</button>
           </div>
         </div>
       {/if}

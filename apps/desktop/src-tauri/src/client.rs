@@ -41,6 +41,15 @@ pub const SCAN_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 /// as the scan applies; every other method keeps the 3 second bound.
 pub const DOCTOR_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Longer response bound for `proxy.stop` only. Stopping the proxy
+/// waits up to the 5 second drain grace in the daemon
+/// (`PROXY_SHUTDOWN_GRACE` in proxy.rs) for in-flight requests to
+/// finish, plus the accept loops exiting and the abort-await after
+/// the grace. 10 seconds is twice the known budget: enough for the
+/// worst normal case, still bounded so a wedged daemon cannot hold
+/// the app open. Every other method keeps the 3 second bound.
+pub const PROXY_STOP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Call a daemon method with the token read from `daemon.token`.
 pub async fn call(method: &str, params: Value) -> Result<Value> {
     let token = herd_daemon::read_token()
@@ -75,12 +84,14 @@ pub async fn call_at(method: &str, params: Value, token: &str, addr: (&str, u16)
     stream.write_all(&bytes).await?;
     let mut line = String::new();
     let mut reader = BufReader::new(stream);
-    // `projects.scan` walks a whole tree and `system.doctor` runs
-    // live probes, so both get the longer deadline; every other
+    // `projects.scan` walks a whole tree, `system.doctor` runs
+    // live probes, and `proxy.stop` waits out the daemon's 5 second
+    // drain grace, so all three get a longer deadline; every other
     // method keeps the 3 second bound.
     let response_timeout = match method {
         "projects.scan" => SCAN_RESPONSE_TIMEOUT,
         "system.doctor" => DOCTOR_RESPONSE_TIMEOUT,
+        "proxy.stop" => PROXY_STOP_RESPONSE_TIMEOUT,
         _ => RESPONSE_TIMEOUT,
     };
     timeout(response_timeout, reader.read_line(&mut line))
@@ -221,10 +232,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proxy_stop_response_gets_longer_deadline() {
+        // `proxy.stop` waits up to the 5 second shutdown grace in the
+        // daemon (PROXY_SHUTDOWN_GRACE in proxy.rs), so a 6 second
+        // reply must still return its results instead of hitting the
+        // 3 second bound for plain status calls.
+        let (port, _task) = mock_daemon(|request| async move {
+            if request.method == "proxy.stop" {
+                tokio::time::sleep(Duration::from_secs(6)).await;
+            }
+            Ok(json!({"running": false, "port": 8080, "tls_port": null}))
+        })
+        .await;
+        let start = std::time::Instant::now();
+        let result =
+            call_at("proxy.stop", json!({}), "test-token", ("127.0.0.1", port)).await.unwrap();
+        assert_eq!(result["running"], false);
+        assert!(start.elapsed() < PROXY_STOP_RESPONSE_TIMEOUT, "proxy.stop hit its own deadline");
+    }
+
+    #[tokio::test]
     async fn other_methods_keep_short_deadline() {
-        // The longer bound is scan-only: a 4 second reply to any
-        // other method must still time out at 3 seconds, so a
-        // silent daemon cannot hold the app open.
+        // Only scan, doctor, and proxy.stop get a longer bound: a 4
+        // second reply to any other method must still time out at
+        // 3 seconds, so a plain status call cannot hang the UI.
         let (port, _task) = mock_daemon(|_| async move {
             tokio::time::sleep(Duration::from_secs(4)).await;
             Ok(json!({}))

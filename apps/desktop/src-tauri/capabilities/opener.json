@@ -1,1 +1,1 @@
-{"description":"Open local .test URLs in the system browser (Domains page, Open button).","identifier":"opener","permissions":["opener:allow-open-url","opener:allow-default-urls"],"windows":["main"]}
+{"description":"Open local .test URLs in the system browser (Domains page, Open button).","identifier":"opener","permissions":[{"allow":[{"url":"http://*"},{"url":"https://*"}],"identifier":"opener:allow-open-url"}],"windows":["main"]}
