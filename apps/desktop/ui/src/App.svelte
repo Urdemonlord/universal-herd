@@ -196,6 +196,12 @@
   let parkedRoots = $state<string[]>([]);
   let hasParkedPaths = $state(false);
   let showProjectForms = $state(false);
+  let showServiceForm = $state(false);
+  let serviceName = $state('');
+  let serviceCommand = $state('');
+  let serviceArgs = $state('');
+  let servicePort = $state('');
+  let serviceWorkdir = $state('');
   let projectFilter = $state('All');
   let projectSearch = $state('');
   let linkDomainInput: HTMLInputElement | undefined = $state();
@@ -362,6 +368,12 @@
   function addProject() {
     active = 'Projects';
     showProjectForms = true;
+    notice = '';
+  }
+
+  function addService() {
+    active = 'Services';
+    showServiceForm = true;
     notice = '';
   }
 
@@ -638,6 +650,69 @@
       await invoke(action, { name: s.name });
       notice = `Service ${s.name} ${action === 'start_service' ? 'started' : 'stopped'}.`;
       await refreshServicesOnly();
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  // Client-side mirror of the daemon's `validate_service_name`
+  // (state.rs), for instant feedback. The daemon stays the source
+  // of truth: its -32602 error shows in the banner.
+  function validServiceName(name: string): string {
+    if (name.length === 0 || name.length > 64) return 'Service name must be 1-64 characters.';
+    if (!/^[a-z0-9-]+$/.test(name)) return "Service name may only use a-z, 0-9 and '-'.";
+    if (name.startsWith('-') || name.endsWith('-'))
+      return "Service name must not start or end with '-'.";
+    return '';
+  }
+
+  async function doCreateService() {
+    // Same guard as doToggleService/doScan: one action at a time.
+    if (busy) return;
+    const nameError = validServiceName(serviceName.trim());
+    if (nameError) {
+      error = nameError;
+      return;
+    }
+    let port: number | null = null;
+    if (servicePort.trim() !== '') {
+      const parsed = Number(servicePort.trim());
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+        error = 'Port must be a number from 1 to 65535.';
+        return;
+      }
+      port = parsed;
+    }
+    busy = 'create-service';
+    error = '';
+    notice = '';
+    // Snapshot what this request submits (M-54, see doPark).
+    // The name is trimmed for the request but compared raw when
+    // clearing: a trailing space ("redis ") would otherwise leave
+    // the name behind while the other fields clear (CodeRabbit PR #22).
+    const submittedRawName = serviceName;
+    const submittedName = serviceName.trim();
+    const submittedCommand = serviceCommand;
+    const submittedArgs = serviceArgs;
+    const submittedPort = servicePort;
+    const submittedWorkdir = serviceWorkdir;
+    try {
+      await invoke('create_service', {
+        name: submittedName,
+        command: submittedCommand.trim() === '' ? null : submittedCommand,
+        args: submittedArgs.trim() === '' ? [] : submittedArgs.trim().split(/\s+/),
+        port,
+        workdir: submittedWorkdir.trim() === '' ? null : submittedWorkdir,
+      });
+      notice = `Service ${submittedName} created.`;
+      if (serviceName === submittedRawName) serviceName = '';
+      if (serviceCommand === submittedCommand) serviceCommand = '';
+      if (serviceArgs === submittedArgs) serviceArgs = '';
+      if (servicePort === submittedPort) servicePort = '';
+      if (serviceWorkdir === submittedWorkdir) serviceWorkdir = '';
+      await refreshLists();
     } catch (e) {
       error = fail(e);
     } finally {
@@ -1263,14 +1338,44 @@
           <div class="note-panel info">Runtimes are detected by scanning PATH and ~/.cargo/bin.</div>
         {/if}
       {:else if active === 'Services'}
+        {#if showServiceForm}
+          <div class="forms-panel">
+            <h4>Add a service</h4>
+            <p>Names are 1-64 characters, a-z, 0-9 and '-'. Leave the command empty and postgres, mysql, redis, or mailpit fill in their command and port. Arguments with spaces need the CLI.</p>
+            <div class="form-row">
+              <span class="row-label">NAME</span>
+              <input type="text" placeholder="Service name, for example redis" bind:value={serviceName} aria-label="Service name" />
+            </div>
+            <div class="form-row">
+              <span class="row-label">COMMAND</span>
+              <input type="text" placeholder="Command (empty for the catalog default)" bind:value={serviceCommand} aria-label="Command" />
+            </div>
+            <div class="form-row">
+              <span class="row-label">ARGS</span>
+              <input type="text" placeholder="Arguments, separated by spaces" bind:value={serviceArgs} aria-label="Arguments" />
+            </div>
+            <div class="form-row">
+              <span class="row-label">PORT</span>
+              <input type="text" inputmode="numeric" placeholder="Port (empty for the catalog default)" bind:value={servicePort} aria-label="Port" />
+            </div>
+            <div class="form-row">
+              <span class="row-label">WORKDIR</span>
+              <input type="text" placeholder="Working directory (optional)" bind:value={serviceWorkdir} aria-label="Working directory" />
+              <button class="btn-small" onclick={doCreateService} disabled={busy === 'create-service' || !connected || !serviceName}>Create</button>
+              <button class="btn-small" onclick={() => { showServiceForm = false; }}>Hide</button>
+            </div>
+          </div>
+        {/if}
+        {#if connected}
+          <div class="section-head"><h3><span class="sec-num">01</span>Services</h3><span style="display: flex; align-items: center; gap: 12px;"><span class="sec-side">{services.length} SERVICE{services.length === 1 ? '' : 'S'}</span><button class="btn-small" onclick={addService}>+ Add service</button></span></div>
+        {/if}
         {#if connected && services.length === 0}
           <div class="empty-state">
             <div class="empty-icon">◉</div>
             <h2>No services configured.</h2>
-            <p>No managed services yet. Add one from the CLI with herd services create, then start it here.</p>
+            <p>No managed services yet. Add one with the Add service button above, then start it here.</p>
           </div>
         {:else if connected}
-          <div class="section-head"><h3><span class="sec-num">01</span>Services</h3><span class="sec-side">{services.length} SERVICE{services.length === 1 ? '' : 'S'}</span></div>
           <div class="table-wrap">
             <table class="data-table">
               <thead><tr><th>Service</th><th>Command</th><th>Status</th><th>Port</th><th>Serves</th><th>Action</th></tr></thead>

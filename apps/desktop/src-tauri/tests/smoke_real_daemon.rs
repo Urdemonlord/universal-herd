@@ -138,8 +138,9 @@ async fn desktop_commands_against_real_daemon() {
         "expected rust or node in {runtimes:?}"
     );
 
-    // Service lifecycle through the Tauri commands (create/remove go
-    // through the client directly; the desktop has no create UI yet).
+    // Service lifecycle through the Tauri commands. create_service
+    // is the desktop's create UI path (Services page form); remove
+    // still goes through the client directly.
     // The sleeper is per-platform (`sleep` on Unix, `ping.exe` on
     // Windows): neither `sleep` nor `kill` exists on Windows.
     let (sleeper_cmd, sleeper_args) = herd_daemon::supervisor::sleeper_command();

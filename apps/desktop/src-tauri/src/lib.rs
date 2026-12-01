@@ -41,7 +41,8 @@ pub fn run() {
             commands::park_project,
             commands::link_project,
             commands::start_service,
-            commands::stop_service
+            commands::stop_service,
+            commands::create_service
         ])
         .build(tauri::generate_context!())
         .expect("error while building Universal Herd desktop application");
