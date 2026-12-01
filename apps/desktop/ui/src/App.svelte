@@ -689,6 +689,10 @@
     error = '';
     notice = '';
     // Snapshot what this request submits (M-54, see doPark).
+    // The name is trimmed for the request but compared raw when
+    // clearing: a trailing space ("redis ") would otherwise leave
+    // the name behind while the other fields clear (CodeRabbit PR #22).
+    const submittedRawName = serviceName;
     const submittedName = serviceName.trim();
     const submittedCommand = serviceCommand;
     const submittedArgs = serviceArgs;
@@ -703,7 +707,7 @@
         workdir: submittedWorkdir.trim() === '' ? null : submittedWorkdir,
       });
       notice = `Service ${submittedName} created.`;
-      if (serviceName === submittedName) serviceName = '';
+      if (serviceName === submittedRawName) serviceName = '';
       if (serviceCommand === submittedCommand) serviceCommand = '';
       if (serviceArgs === submittedArgs) serviceArgs = '';
       if (servicePort === submittedPort) servicePort = '';
