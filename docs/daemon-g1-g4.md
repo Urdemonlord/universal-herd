@@ -9,37 +9,28 @@ dan `projects.scan` tidak berubah perilakunya, kecuali field
 ## State file
 
 Lokasi: OS config dir yang sama dengan `daemon.token`
-(`state.json`, mode 0600 di Unix). Contoh isi:
+(`state.db`, mode 0600 di Unix). SQLite, satu tabel per entitas
+plus tabel `meta` untuk versi skema (saat ini 1): `parked_paths`,
+`links`, `services`, `runtime_pins`, `domains`. Nama kolom sama
+dengan nama field di `state.rs` (BSD §7).
 
-```json
-{
-  "version": 1,
-  "parked_paths": ["/home/arya/code"],
-  "links": [{ "path": "/home/arya/client-portal", "domain": "client-portal.test" }],
-  "services": [
-    { "name": "redis", "command": "redis-server", "args": [], "port": 6379, "workdir": null, "kind": "redis" }
-  ]
-}
-```
+Penulisan: satu transaksi per save (hapus semua baris, insert
+baris saat ini, commit). File korup atau versi skema tidak dikenal
+membuat daemon gagal start dengan pesan jelas, tidak pernah
+me-reset state secara diam-diam.
 
-Penulisan atomik: tulis ke `state.json.tmp.<pid>`, fsync, lalu rename.
-File korup atau versi tidak dikenal membuat daemon gagal start dengan
-pesan jelas, tidak pernah me-reset state secara diam-diam.
+Migrasi dari JSON sudah selesai: config dir yang masih memegang
+`state.json` dan belum punya `state.db` dibaca sekali saat load,
+setiap baris dimasukkan dalam satu transaksi, lalu ditulis
+`state.json.migrated` sebagai penanda. File JSON-nya sendiri
+dibiarkan utuh sebagai backup dan tidak dibaca lagi setelah
+database ada. Tidak ada data yang hilang dalam proses itu: token,
+path, dan definisi service semuanya punya kolom padanan di BSD §7.
 
 Log service tinggal di `<config>/logs/<name>.log` (append, stdout dan
 stderr digabung). PID dan status running hanya ada di memori: daemon
 restart tidak menghidupkan service lagi; service harus di-start ulang
 secara eksplisit. Belum ada auto-start (IPD D-7).
-
-### Jalur migrasi ke SQLite
-
-SQLite tetap rencana (BSD §7, IPD D-1), bukan cakupan kerja ini.
-Nama field di atas dipilih agar sama dengan kolom tabel BSD
-(`parked_paths`, `links`, `services`), jadi migrasi nanti berarti:
-baca `state.json` sekali, insert tiap baris ke skema SQLite, lalu
-tulis `state.json.migrated` sebagai penanda dan berhenti membacanya.
-Tidak ada data yang hilang dalam proses itu: token, path, dan definisi
-service semuanya punya kolom padanan di BSD §7.
 
 ## Method baru
 

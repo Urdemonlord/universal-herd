@@ -149,10 +149,10 @@ async fn g1_park_link_list_and_g4_service_lifecycle() {
     // State survives a reload from disk.
     let reloaded = DaemonState::load(&config_dir).unwrap();
     drop(reloaded);
-    let state_file = config_dir.join("state.json");
+    let state_file = config_dir.join("state.db");
     assert!(state_file.exists());
-    let text = fs::read_to_string(&state_file).unwrap();
-    assert!(text.contains("myapp.test"));
+    let store = herd_daemon::state::StateStore::load(&config_dir).unwrap();
+    assert!(store.state.links.iter().any(|l| l.domain == "myapp.test"));
 
     // G4: create, start, health, logs, stop, remove.
     // Registering a service does not check the binary; starting does.

@@ -93,7 +93,7 @@ fn load_or_create_token() -> Result<String> {
 pub struct DaemonState {
     store: RwLock<StateStore>,
     supervisor: Mutex<Supervisor>,
-    /// The config directory (state.json, daemon.token, certs/, logs/).
+    /// The config directory (state.db, daemon.token, certs/, logs/).
     config_dir: PathBuf,
     /// Serializes certificate creation (G3): `create_leaf` and
     /// `ensure_ca` share fixed temp paths, so two concurrent
@@ -214,6 +214,7 @@ fn state_error(id: Value, error: StateError) -> Response {
     match error {
         StateError::Invalid(message) => invalid_params(id, message),
         StateError::Io(error) => internal_error(id, format!("state error: {error}")),
+        StateError::Db(message) => internal_error(id, format!("state error: {message}")),
     }
 }
 

@@ -2,7 +2,7 @@
 //!
 //! A service definition lives in the persistent state file; a running
 //! process lives only in memory (PID, start time, exit code). Nothing
-//! about a running process is written to `state.json`, so a daemon
+//! about a running process is written to `state.db`, so a daemon
 //! restart never resurrects a service: services must be started again
 //! explicitly. That is deliberate: no auto-start until the daemon
 //! itself can run as an OS user service (IPD D-7).

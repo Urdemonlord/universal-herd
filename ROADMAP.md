@@ -44,7 +44,10 @@ laptop. The project stays open source (MIT) and follows Pakem
 - Logs UI (G5). **Usulan**, partially implemented: the Services frame shows
   the tail of the selected service's log (100 lines, Refresh
   button); daemon logs are not shown yet.
-- SQLite persistence. **Usulan**, planned, never built.
+- SQLite persistence. **Usulan**, implemented: daemon state lives
+  in `<config>/state.db` (SQLite, rusqlite bundled, one table per
+  entity); a config dir holding only `state.json` migrates once on
+  first load and keeps the JSON as a backup.
 - Linux and macOS installers from CI, so a release is not
   Windows-only. **Usulan**, no workflow exists for either today.
 - Release automation: tag pushes a draft GitHub release with CI
