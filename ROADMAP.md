@@ -31,7 +31,7 @@ laptop. The project stays open source (MIT) and follows Pakem
 - Refresh README.md. Done in PR #24 (merged 1 Dec 2026).
 - Decide the `resolver_registered` false positive (reports "yes" while
   `system_resolves` is "no"). **Usulan**, needs Arya's call.
-- Park folder auto-serve: every project inside a parked folder is served
+- Park folder auto-serve: projects at or directly inside a parked folder are served
   automatically as folder-name.test (Laravel Herd ~/Herd behavior).
   **Usulan**, implemented: a project at or directly inside a parked folder
   now serves as folder-name.test with no explicit link, DNS and the proxy

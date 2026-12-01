@@ -205,11 +205,17 @@ impl RequestHandler for HerdDnsHandler {
         };
         let name = query.name().to_string();
         let qtype = query.query_type();
-        let state_snapshot = {
-            let store = self.daemon.store.read().await;
-            store.state.clone()
+        // Non-`.test` names never resolve locally, so skip the
+        // parked-folder scan for them and forward directly.
+        let domains: Vec<String> = if is_test_name(&name) {
+            let state_snapshot = {
+                let store = self.daemon.store.read().await;
+                store.state.clone()
+            };
+            known_domains_in(&state_snapshot, KNOWN_SCAN_DEPTH)
+        } else {
+            Vec::new()
         };
-        let domains = known_domains_in(&state_snapshot, KNOWN_SCAN_DEPTH);
 
         // Known `.test` name: answer locally.
         if let Some(ip) = resolve_local_domains(&name, &domains) {

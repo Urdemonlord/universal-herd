@@ -27,7 +27,7 @@
 //! workspace `Cargo.toml`.
 
 use crate::tls::build_tls_config;
-use crate::{DaemonState, KNOWN_SCAN_DEPTH, known_projects_in, lexical_normalize, state::State};
+use crate::{DaemonState, KNOWN_SCAN_DEPTH, known_projects_in, same_project, state::State};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::server::conn::http1;
@@ -73,7 +73,7 @@ pub enum RouteTarget {
     Proxy { service: String, port: u16 },
     /// Serve static files from this docroot (per domain, never shared).
     Static { docroot: PathBuf },
-    /// Linked, but nothing serves it yet.
+    /// Known, but nothing serves it yet.
     Placeholder,
 }
 
@@ -127,18 +127,18 @@ pub fn find_docroot(project: &Path) -> Option<PathBuf> {
 /// docroot with an `index.html`, else the placeholder. Shared by
 /// linked and parked routes so both get the identical rule. When
 /// several services match one project, the first in state order
-/// wins. Workdirs are compared after lexical normalization, so a
-/// service stored before the `services.create` boundary
-/// canonicalized workdirs (e.g. `/srv/web/.`) still matches the
-/// project `/srv/web`.
+/// wins. Workdirs are compared by canonical identity (with a
+/// lexical fallback), so a service stored under the canonical path
+/// still matches its symlinked project, and a service stored before
+/// the `services.create` boundary canonicalized workdirs (e.g.
+/// `/srv/web/.`) still matches the project `/srv/web`.
 fn route_target(state: &State, running: &HashSet<String>, project: &Path) -> RouteTarget {
     state
         .services
         .iter()
         .find(|def| {
-            def.workdir.as_deref().is_some_and(|workdir| {
-                lexical_normalize(Path::new(workdir)) == lexical_normalize(project)
-            }) && def.port.is_some()
+            def.workdir.as_deref().is_some_and(|workdir| same_project(Path::new(workdir), project))
+                && def.port.is_some()
                 && running.contains(&def.name)
         })
         .map(|def| RouteTarget::Proxy {
@@ -1368,6 +1368,32 @@ mod tests {
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0].domain, "dup.test");
         assert_eq!(routes[0].project, first.to_string_lossy());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn service_with_canonical_workdir_captures_symlinked_parked_project() {
+        let dir = tmp_dir("parked-service-symlink");
+        let real = dir.join("real").join("app");
+        fs::create_dir_all(&real).unwrap();
+        let park = dir.join("park");
+        fs::create_dir_all(&park).unwrap();
+        std::os::unix::fs::symlink(&real, park.join("app")).unwrap();
+        // `services.create` stores the canonical workdir, while the
+        // parked route carries the symlinked path, so only a canonical
+        // comparison lets the running service capture the domain.
+        // No docroot: without the match the target is Placeholder.
+        let canonical = fs::canonicalize(&real).unwrap();
+        let state = state_with(
+            vec![],
+            vec![service("web", Some(canonical.to_str().unwrap()), Some(18081))],
+        );
+        let running: HashSet<String> = ["web".to_string()].into_iter().collect();
+        let routes =
+            compute_routes(&state, &running, &[parked_entry("app.test", &park.join("app"))]);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].target, RouteTarget::Proxy { service: "web".into(), port: 18081 });
         fs::remove_dir_all(dir).unwrap();
     }
 

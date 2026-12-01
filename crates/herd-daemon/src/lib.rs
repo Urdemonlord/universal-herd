@@ -48,9 +48,9 @@ pub const DEFAULT_PORT: u16 = 47831;
 
 /// Depth of the parked-folder scan behind `known_projects` /
 /// `known_domains`: projects at or directly inside a parked root,
-/// plus one more level of nesting (which gets no auto-domain).
-/// The `projects.scan` RPC has its own user-facing default and
-/// does not use this constant.
+/// plus up to two more levels of nesting (only direct children get
+/// an auto-domain). The `projects.scan` RPC has its own user-facing
+/// default and does not use this constant.
 pub(crate) const KNOWN_SCAN_DEPTH: usize = 3;
 
 /// Config directory. `HERD_CONFIG_DIR` overrides the OS directory; it is
@@ -276,6 +276,21 @@ pub fn lexical_normalize(raw: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// True when two paths name the same project directory: lexical
+/// normalization first (covers spelling differences like
+/// `/srv/web/.` vs `/srv/web` without touching the filesystem),
+/// then canonical identity via `stored_dir` (covers symlinks: a
+/// parked project discovered as `/park/app` and the same project
+/// linked or stored as its canonical `/srv/app`). Used by `enrich`
+/// and the proxy route computation, so a symlinked project is never
+/// served twice or missed by its own service.
+pub(crate) fn same_project(a: &Path, b: &Path) -> bool {
+    if lexical_normalize(a) == lexical_normalize(b) {
+        return true;
+    }
+    stored_dir(a) == stored_dir(b)
 }
 
 /// Absolutize a path without touching the filesystem and without
@@ -1467,7 +1482,7 @@ pub(crate) fn known_projects_in(
     }
     for link in &state.links {
         let link_path = PathBuf::from(&link.path);
-        if found.contains(&link_path) {
+        if found.iter().any(|p| same_project(p, &link_path)) {
             continue;
         }
         let project = detect_project(&link_path).unwrap_or(ProjectCandidate {
@@ -1504,12 +1519,15 @@ fn known_domains(store: &StateStore, depth: usize) -> Vec<String> {
     known_domains_in(&store.state, depth)
 }
 
-/// Domain and source for a scanned project: an exact link wins, then a
-/// project sitting directly in (or equal to) a parked path gets an
-/// auto-domain and source `Parked`, otherwise `Scanned` with no domain.
+/// Domain and source for a scanned project: a link to the same
+/// project wins (compared by canonical identity, so a symlinked
+/// parked project linked under its canonical path still matches),
+/// then a project sitting directly in (or equal to) a parked path
+/// gets an auto-domain and source `Parked`, otherwise `Scanned`
+/// with no domain.
 fn enrich(project: &ProjectCandidate, state: &State) -> (Option<String>, &'static str) {
-    let path = path_string(&project.path);
-    if let Some(link) = state.links.iter().find(|l| l.path == path) {
+    if let Some(link) = state.links.iter().find(|l| same_project(&project.path, Path::new(&l.path)))
+    {
         return (Some(link.domain.clone()), "Linked");
     }
     for root in &state.parked_paths {
@@ -2014,5 +2032,51 @@ mod tests {
         let state = State { version: 1, parked_paths: vec![], links: vec![], ..Default::default() };
         assert!(known_projects_in(&state, KNOWN_SCAN_DEPTH).is_empty());
         assert!(known_domains_in(&state, KNOWN_SCAN_DEPTH).is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn known_projects_in_link_wins_for_symlinked_parked_project() {
+        let guard = TempDirGuard::new("herd-known-link-symlink");
+        let root = guard.path();
+        let real = root.join("real").join("myapp");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("package.json"), "{}").unwrap();
+        let park = root.join("park");
+        fs::create_dir_all(&park).unwrap();
+        std::os::unix::fs::symlink(&real, park.join("myapp")).unwrap();
+        // `projects.link` stores the canonical path, while discovery
+        // keeps the symlinked path, so only a canonical comparison
+        // recognizes the link.
+        let canonical = fs::canonicalize(&real).unwrap();
+        let state = parked_state(
+            &park,
+            vec![Link { path: path_string(&canonical), domain: "custom.test".into() }],
+        );
+        assert_eq!(
+            known_domain_for(&state, "myapp"),
+            Some((Some("custom.test".to_string()), "Linked"))
+        );
+        assert_eq!(known_domains_in(&state, KNOWN_SCAN_DEPTH), vec!["custom.test".to_string()]);
+        assert_eq!(known_projects_in(&state, KNOWN_SCAN_DEPTH).len(), 1);
+    }
+
+    #[test]
+    fn known_projects_in_gives_overlong_folder_names_no_auto_domain() {
+        let guard = TempDirGuard::new("herd-known-long-name");
+        let root = guard.path();
+        let long = "a".repeat(64);
+        let direct = root.join(&long);
+        fs::create_dir_all(&direct).unwrap();
+        fs::write(direct.join("package.json"), "{}").unwrap();
+        let state = parked_state(root, vec![]);
+        assert_eq!(known_domain_for(&state, &long), Some((None, "Parked")));
+        assert!(known_domains_in(&state, KNOWN_SCAN_DEPTH).is_empty());
+        let ok = "a".repeat(63);
+        let direct_ok = root.join(&ok);
+        fs::create_dir_all(&direct_ok).unwrap();
+        fs::write(direct_ok.join("package.json"), "{}").unwrap();
+        assert_eq!(known_domain_for(&state, &ok), Some((Some(format!("{ok}.test")), "Parked")));
+        assert_eq!(known_domains_in(&state, KNOWN_SCAN_DEPTH), vec![format!("{ok}.test")]);
     }
 }

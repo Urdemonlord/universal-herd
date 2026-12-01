@@ -13,8 +13,9 @@ no PHP-FPM.
 
 ## Route model
 
-Routes are computed from `state.json` every time they are needed
-(`proxy.routes` and on every HTTP request); no route table is stored.
+Routes are computed every time they are needed (`proxy.routes` and on
+every HTTP request) from `state.json` plus a filesystem scan of the
+parked roots; no route table is stored.
 Routes come from linked domains plus the auto-domains of projects
 at or directly inside a parked folder; a linked route wins over a
 parked entry with the same domain, and linking a parked project
@@ -168,7 +169,7 @@ taken (the HTTP listener is released with it).
 - HTTP only; a secured domain still serves HTTP on 80 until PR-3.
 - The whole upstream response body is buffered in memory before
   it is sent to the browser (dev proxy; upstream is local).
-- A service is routed when its `workdir` names the linked project
+- A service is routed when its `workdir` names the project
   after path normalization. A service without `workdir`, or one
   whose workdir is a parent of the project, is not routed.
 - Route changes apply on the next request; there is no push or
