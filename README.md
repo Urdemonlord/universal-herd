@@ -1,10 +1,23 @@
 # Universal Herd
 
+<p align="center">
+  <img src="assets/logo/herd-logo.svg#gh-light-mode-only" alt="Universal Herd logo" width="128" />
+  <img src="assets/logo/herd-logo-cream.svg#gh-dark-mode-only" alt="Universal Herd logo" width="128" />
+</p>
+
 **One environment. Infinite extensions.**
 
 Universal Herd is an open, cross-platform local development environment. Its long-term architecture is built around a Rust core, a standalone daemon, a CLI, a Tauri desktop application, and an open plugin ecosystem.
 
-> v0.1 is the project foundation. It includes a JSON-RPC daemon, a CLI client, basic project discovery, and an initial Svelte desktop shell. Runtime installation, service orchestration, domain management, and third-party plugins are planned but are not implemented yet.
+> v0.1.0 is released (1 Dec 2026, see [CHANGELOG.md](CHANGELOG.md)). It includes a JSON-RPC daemon (protocol 1.6), a CLI client, project discovery with parking and linking, per-project runtime install (Rust via rustup) and pinning, service management, embedded DNS and an HTTP proxy for `.test` domains, local HTTPS with CA trust, and a Tauri desktop shell connected to the daemon. Third-party plugins are planned but are not implemented yet.
+
+## Install
+
+Download the latest release from the [releases page](https://github.com/Urdemonlord/universal-herd/releases). v0.1.0 ships Windows installers (MSI and NSIS) and a standalone `herd.exe` CLI.
+
+> The Windows installers are unsigned, so Windows SmartScreen shows a warning on first install.
+
+Linux and macOS users build from source for now; no installers are produced for them yet. See [Run the CLI](#run-the-cli) and [Run the desktop shell](#run-the-desktop-shell).
 
 ## Workspace
 
@@ -73,12 +86,11 @@ Copy-Item target/release/herd.exe "apps/desktop/src-tauri/binaries/herd-$(rustc 
 
 ## Current limitations
 
-- The desktop shell is currently a visual foundation and is not yet connected to the daemon.
-- The daemon currently supports `system.status` and `projects.scan`.
-- Project discovery is manifest-based and intentionally shallow by default.
-- Runtime installation and service lifecycle operations are not implemented.
 - The plugin manager, SDK, sandbox, and marketplace are architectural targets, not v0.1 features.
-- Windows and macOS compilation must be verified in native CI runners; this environment does not include the Rust toolchain.
+- Project discovery is manifest-based and intentionally shallow by default.
+- macOS trust uninstall hangs when run headless: `security remove-trusted-cert -d` times out after 30s and the CA stays trusted. Live verification treats cleanup as best-effort.
+- The networkd second-install and managed-revert paths are proven from the systemd source and shim-tested only, never reproduced live.
+- Windows and macOS builds are verified in native CI runners (check matrix plus the Windows build workflow); see the workflow runs for the current status.
 
 ## License
 
