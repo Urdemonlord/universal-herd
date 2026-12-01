@@ -42,6 +42,7 @@ pub fn run() {
             commands::link_project,
             commands::start_service,
             commands::stop_service,
+            commands::service_logs,
             commands::create_service
         ])
         .build(tauri::generate_context!())

@@ -156,6 +156,11 @@
   let projects = $state<Project[]>([]);
   let runtimes = $state<Runtime[]>([]);
   let services = $state<Service[]>([]);
+  // Selected service for the log panel below the Services table:
+  // null means no panel is shown.
+  let logService = $state<string | null>(null);
+  let logLines = $state<string[]>([]);
+  let logLoading = $state(false);
   let domains = $state<Domain[]>([]);
   // DNS / proxy / routes, loaded with the lists above (cheap, one
   // RPC each). Doctor is NOT here: it runs live probes, so it loads
@@ -415,6 +420,8 @@
     doctor = null;
     doctorError = '';
     doctorGen++;
+    logService = null;
+    logLines = [];
   }
 
   // Fetch one list without throwing: a failure becomes a per-list
@@ -654,6 +661,25 @@
       error = fail(e);
     } finally {
       busy = '';
+    }
+  }
+
+  // Load the tail of one service's log into the panel below the
+  // Services table (100 lines, the daemon default). Log lines are
+  // rendered as plain text, never as HTML: a service can print
+  // anything, including markup.
+  async function loadLogs(name: string) {
+    logService = name;
+    logLoading = true;
+    error = '';
+    try {
+      const value = await invoke<{ name: string; lines: string[] }>('service_logs', { name, lines: 100 });
+      logLines = value.lines;
+    } catch (e) {
+      error = fail(e);
+      logLines = [];
+    } finally {
+      logLoading = false;
     }
   }
 
@@ -1398,12 +1424,29 @@
                         onclick={() => doToggleService(s)}
                         aria-disabled={busy === `start-${s.name}` || busy === `stop-${s.name}`}
                       >{busy === `start-${s.name}` ? 'Starting…' : busy === `stop-${s.name}` ? 'Stopping…' : s.status === 'running' ? 'Stop' : 'Start'}</button>
+                      <button class="text-action" onclick={() => loadLogs(s.name)}>Logs</button>
                     </td>
                   </tr>
                 {/each}
               </tbody>
             </table>
           </div>
+          {#if logService}
+            <div class="panel log-panel">
+              <div class="panel-head"><h3>Logs: {logService}</h3><span class="panel-side">{logLoading ? 'LOADING…' : `${logLines.length} LINES`}</span></div>
+              <div style="display: flex; gap: 8px; margin-bottom: 12px;">
+                <button class="btn-small" onclick={() => logService && loadLogs(logService)}>Refresh</button>
+                <button class="btn-small" onclick={() => { logService = null; logLines = []; }}>Hide</button>
+              </div>
+              {#if logLoading && logLines.length === 0}
+                <p class="panel-sub">Loading logs…</p>
+              {:else if logLines.length === 0}
+                <p class="panel-sub">No log output yet.</p>
+              {:else}
+                <pre class="log-body">{logLines.join('\n')}</pre>
+              {/if}
+            </div>
+          {/if}
         {/if}
       {:else if active === 'Domains'}
         <div class="section-head"><h3><span class="sec-num">01</span>Local domains</h3></div>
