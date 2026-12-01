@@ -1,16 +1,16 @@
-//! HTTP + HTTPS proxy + static file server for linked `.test` domains (PR-1,
+//! HTTP + HTTPS proxy + static file server for known `.test` domains (PR-1,
 //! protocol 1.3; TLS termination PR-3, protocol 1.6). Routes are computed from `state.json` (links,
-//! services) every time they are needed; no route table is stored.
+//! parked auto-domains, services) every time they are needed; no route table is stored.
 //!
 //! Route order for one domain (plan section 3):
-//! 1. A Herd service whose `workdir` is the linked project, which is
+//! 1. A Herd service whose `workdir` is the project, which is
 //!    running and declares a port: reverse proxy to 127.0.0.1:port.
 //! 2. Otherwise the first docroot under the project (`public/`,
 //!    `dist/`, `build/`, `out/`, `static/`, then the project root)
 //!    containing an `index.html`: serve static files from it.
-//! 3. Otherwise the Herd placeholder page (linked, but nothing serves
+//! 3. Otherwise the Herd placeholder page (known, but nothing serves
 //!    it yet).
-//! 4. A host that is not linked at all: the Herd 404 page, not a
+//! 4. A host that is not known at all: the Herd 404 page, not a
 //!    connection error. Subdomains `<sub>.name.test` go to the same
 //!    site as `name.test`.
 //!
@@ -27,7 +27,7 @@
 //! workspace `Cargo.toml`.
 
 use crate::tls::build_tls_config;
-use crate::{DaemonState, lexical_normalize, state::State};
+use crate::{DaemonState, KNOWN_SCAN_DEPTH, known_projects_in, lexical_normalize, state::State};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::server::conn::http1;
@@ -65,7 +65,7 @@ pub const DEFAULT_PROXY_PORT: u16 = 80;
 /// is the project root itself.
 pub const DOCROOT_CANDIDATES: [&str; 6] = ["public", "dist", "build", "out", "static", ""];
 
-/// What serves one linked domain, computed from state.
+/// What serves one known domain, computed from state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "target", rename_all = "lowercase")]
 pub enum RouteTarget {
@@ -77,7 +77,7 @@ pub enum RouteTarget {
     Placeholder,
 }
 
-/// One computed route: a linked domain and what serves it.
+/// One computed route: a known domain and what serves it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RouteInfo {
     pub domain: String,
@@ -122,39 +122,69 @@ pub fn find_docroot(project: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Compute the routes for every linked domain in `state`. `running`
-/// holds the names of services that are currently running; only a
-/// running service that declares a port and whose `workdir` is the
-/// linked project becomes a proxy target. When several services match
-/// one project, the first in state order wins. Workdirs are compared
-/// after lexical normalization, so a service stored before the
-/// `services.create` boundary canonicalized workdirs (e.g.
-/// `/srv/web/.`) still matches the linked `/srv/web`.
-pub fn compute_routes(state: &State, running: &HashSet<String>) -> Vec<RouteInfo> {
-    let mut routes: Vec<RouteInfo> = state
-        .links
+/// What serves one project: a running service whose workdir is
+/// the project and which declares a port wins, else the first
+/// docroot with an `index.html`, else the placeholder. Shared by
+/// linked and parked routes so both get the identical rule. When
+/// several services match one project, the first in state order
+/// wins. Workdirs are compared after lexical normalization, so a
+/// service stored before the `services.create` boundary
+/// canonicalized workdirs (e.g. `/srv/web/.`) still matches the
+/// project `/srv/web`.
+fn route_target(state: &State, running: &HashSet<String>, project: &Path) -> RouteTarget {
+    state
+        .services
         .iter()
-        .map(|link| {
-            let project = PathBuf::from(&link.path);
-            let target = state
-                .services
-                .iter()
-                .find(|def| {
-                    def.workdir.as_deref().is_some_and(|workdir| {
-                        lexical_normalize(Path::new(workdir))
-                            == lexical_normalize(Path::new(&link.path))
-                    }) && def.port.is_some()
-                        && running.contains(&def.name)
-                })
-                .map(|def| RouteTarget::Proxy {
-                    service: def.name.clone(),
-                    port: def.port.expect("port checked above"),
-                })
-                .or_else(|| find_docroot(&project).map(|docroot| RouteTarget::Static { docroot }))
-                .unwrap_or(RouteTarget::Placeholder);
-            RouteInfo { domain: link.domain.clone(), project: link.path.clone(), target }
+        .find(|def| {
+            def.workdir.as_deref().is_some_and(|workdir| {
+                lexical_normalize(Path::new(workdir)) == lexical_normalize(project)
+            }) && def.port.is_some()
+                && running.contains(&def.name)
         })
-        .collect();
+        .map(|def| RouteTarget::Proxy {
+            service: def.name.clone(),
+            port: def.port.expect("port checked above"),
+        })
+        .or_else(|| find_docroot(project).map(|docroot| RouteTarget::Static { docroot }))
+        .unwrap_or(RouteTarget::Placeholder)
+}
+
+/// Compute the routes for every linked domain in `state`, plus the
+/// parked entries passed in (one `(domain, project path)` per
+/// known parked project with a domain, from `known_projects_in`).
+/// `running` holds the names of services that are currently
+/// running; only a running service that declares a port and whose
+/// `workdir` is the project becomes a proxy target. Routes are
+/// deduped by domain: a linked route always wins over a parked
+/// entry with the same domain, and among duplicate parked
+/// auto-domains the first entry in the passed-in order (sorted by
+/// path, from `known_projects_in`) wins.
+pub fn compute_routes(
+    state: &State,
+    running: &HashSet<String>,
+    parked: &[(String, PathBuf)],
+) -> Vec<RouteInfo> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut routes: Vec<RouteInfo> = Vec::new();
+    for link in &state.links {
+        if !seen.insert(link.domain.clone()) {
+            continue;
+        }
+        let project = PathBuf::from(&link.path);
+        let target = route_target(state, running, &project);
+        routes.push(RouteInfo { domain: link.domain.clone(), project: link.path.clone(), target });
+    }
+    for (domain, project) in parked {
+        if !seen.insert(domain.clone()) {
+            continue;
+        }
+        let target = route_target(state, running, project);
+        routes.push(RouteInfo {
+            domain: domain.clone(),
+            project: project.to_string_lossy().into_owned(),
+            target,
+        });
+    }
     routes.sort_by(|a, b| a.domain.cmp(&b.domain));
     routes
 }
@@ -256,7 +286,7 @@ fn resolve_static(docroot: &Path, path: &str) -> Option<(PathBuf, &'static str)>
 }
 
 /// Resolve one request against the computed routes. When several
-/// linked domains match a host (an explicitly linked child like
+/// known domains match a host (an explicitly linked child like
 /// `z.app.test` and its parent `app.test`), the longest (most
 /// specific) domain wins; a host that only matches the parent still
 /// falls back to the parent's site.
@@ -279,28 +309,37 @@ pub fn resolve_route(host: &str, path: &str, routes: &[RouteInfo]) -> ResolvedRo
     }
 }
 
-/// Compute the current routes from the daemon state: links and service
-/// definitions from the store, running services from the supervisor.
-/// Lock order is store-then-supervisor, the same as `services.list`;
-/// never the reverse. The store read guard is held across the
-/// supervisor lock and the running-set computation: `services.remove`
+/// Compute the current routes from the daemon state: links,
+/// parked auto-domains, and service definitions from the store,
+/// running services from the supervisor. Lock order is
+/// store-then-supervisor, the same as `services.list`; never the
+/// reverse. The store read guard is held across the supervisor
+/// lock and the running-set computation: `services.remove`
 /// needs the write lock to delete a definition, so it cannot
-/// interleave between the snapshot and the running check, and a stale
-/// definition can never pass the name-based `is_running` check.
+/// interleave between the snapshot and the running check, and a
+/// stale definition can never pass the name-based `is_running`
+/// check. Both locks are dropped before the parked-folder scan:
+/// `known_projects_in` walks the filesystem and must never run
+/// under the store lock.
 pub async fn current_routes(state: &DaemonState) -> Vec<RouteInfo> {
-    let store = state.store.read().await;
-    let links = store.state.links.clone();
-    let services = store.state.services.clone();
-    let mut supervisor = state.supervisor.lock().await;
-    let running: HashSet<String> = services
-        .iter()
-        .filter(|def| def.port.is_some() && supervisor.is_running(&def.name))
-        .map(|def| def.name.clone())
+    let (snapshot, running) = {
+        let store = state.store.read().await;
+        let snapshot = store.state.clone();
+        let mut supervisor = state.supervisor.lock().await;
+        let running: HashSet<String> = snapshot
+            .services
+            .iter()
+            .filter(|def| def.port.is_some() && supervisor.is_running(&def.name))
+            .map(|def| def.name.clone())
+            .collect();
+        drop(supervisor);
+        (snapshot, running)
+    };
+    let parked: Vec<(String, PathBuf)> = known_projects_in(&snapshot, KNOWN_SCAN_DEPTH)
+        .into_iter()
+        .filter_map(|(project, domain, _)| domain.map(|domain| (domain, project.path)))
         .collect();
-    drop(supervisor);
-    drop(store);
-    let snapshot = State { links, services, ..Default::default() };
-    compute_routes(&snapshot, &running)
+    compute_routes(&snapshot, &running, &parked)
 }
 
 /// How long `ProxyHandle::stop` waits for accepted connections
@@ -760,13 +799,13 @@ fn text_response(status: StatusCode, body: String) -> Response<Full<Bytes>> {
         .unwrap()
 }
 
-/// The Herd placeholder page: a linked domain with nothing serving it
-/// yet. The 404 page for an unlinked domain lives in `unknown_page`.
+/// The Herd placeholder page: a known domain with nothing serving it
+/// yet. The 404 page for an unknown domain lives in `unknown_page`.
 pub fn placeholder_page(domain: &str) -> String {
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>{domain} - Herd</title></head>\
         <body><h1>{domain}</h1>\
-        <p>This domain is linked in Herd, but no service is running for it yet.</p>\
+        <p>This domain is known to Herd, but no service is running for it yet.</p>\
         <p>Start a service for this project with <code>herd services start &lt;name&gt;</code>, \
         or add an <code>index.html</code> to its <code>public/</code> folder.</p></body></html>"
     )
@@ -775,8 +814,9 @@ pub fn placeholder_page(domain: &str) -> String {
 pub fn unknown_page(host: &str) -> String {
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>404 - Herd</title></head>\
-        <body><h1>404</h1><p>Domain {host} is not linked in Herd yet. \
-        Link a project with <code>herd projects link &lt;path&gt; &lt;domain&gt;</code>.</p></body></html>"
+        <body><h1>404</h1><p>Domain {host} is not known to Herd yet. \
+        Link a project with <code>herd projects link &lt;path&gt; &lt;domain&gt;</code> \
+        or park its folder with <code>herd projects park &lt;path&gt;</code>.</p></body></html>"
     )
 }
 
@@ -1052,7 +1092,7 @@ mod tests {
             vec![service("web", Some(web.to_str().unwrap()), Some(18081))],
         );
         let running: HashSet<String> = ["web".to_string()].into_iter().collect();
-        let routes = compute_routes(&state, &running);
+        let routes = compute_routes(&state, &running, &[]);
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0].target, RouteTarget::Proxy { service: "web".into(), port: 18081 });
         fs::remove_dir_all(dir).unwrap();
@@ -1068,7 +1108,7 @@ mod tests {
             vec![(web.to_str().unwrap(), "myapp.test")],
             vec![service("web", Some(web.to_str().unwrap()), Some(18081))],
         );
-        let routes = compute_routes(&state, &HashSet::new());
+        let routes = compute_routes(&state, &HashSet::new(), &[]);
         assert_eq!(routes[0].target, RouteTarget::Static { docroot: web.join("public") });
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1087,7 +1127,7 @@ mod tests {
         );
         let running: HashSet<String> =
             ["noport".to_string(), "noworkdir".to_string()].into_iter().collect();
-        let routes = compute_routes(&state, &running);
+        let routes = compute_routes(&state, &running, &[]);
         assert_eq!(routes[0].target, RouteTarget::Placeholder);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1104,7 +1144,7 @@ mod tests {
             vec![service("api", Some(api.to_str().unwrap()), Some(18081))],
         );
         let running: HashSet<String> = ["api".to_string()].into_iter().collect();
-        let routes = compute_routes(&state, &running);
+        let routes = compute_routes(&state, &running, &[]);
         assert_eq!(routes[0].target, RouteTarget::Placeholder);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1141,7 +1181,7 @@ mod tests {
             vec![(a.to_str().unwrap(), "a.test"), (b.to_str().unwrap(), "b.test")],
             vec![],
         );
-        let routes = compute_routes(&state, &HashSet::new());
+        let routes = compute_routes(&state, &HashSet::new(), &[]);
         assert_eq!(routes[0].domain, "a.test");
         assert_eq!(routes[0].target, RouteTarget::Static { docroot: a.join("public") });
         assert_eq!(routes[1].domain, "b.test");
@@ -1214,7 +1254,7 @@ mod tests {
             vec![service("web", Some(&format!("{}/.", web.to_str().unwrap())), Some(18081))],
         );
         let running: HashSet<String> = ["web".to_string()].into_iter().collect();
-        let routes = compute_routes(&state, &running);
+        let routes = compute_routes(&state, &running, &[]);
         assert_eq!(routes[0].target, RouteTarget::Proxy { service: "web".into(), port: 18081 });
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1233,8 +1273,101 @@ mod tests {
             )],
         );
         let running: HashSet<String> = ["web".to_string()].into_iter().collect();
-        let routes = compute_routes(&state, &running);
+        let routes = compute_routes(&state, &running, &[]);
         assert_eq!(routes[0].target, RouteTarget::Proxy { service: "web".into(), port: 18081 });
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn parked_entry(domain: &str, project: &Path) -> (String, PathBuf) {
+        (domain.to_string(), project.to_path_buf())
+    }
+
+    #[test]
+    fn parked_project_with_docroot_serves_static() {
+        let dir = tmp_dir("parked-static");
+        let web = dir.join("myapp");
+        fs::create_dir_all(web.join("public")).unwrap();
+        fs::write(web.join("public").join("index.html"), "parked").unwrap();
+        let state = state_with(vec![], vec![]);
+        let routes = compute_routes(&state, &HashSet::new(), &[parked_entry("myapp.test", &web)]);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].domain, "myapp.test");
+        assert_eq!(routes[0].project, web.to_string_lossy());
+        assert_eq!(routes[0].target, RouteTarget::Static { docroot: web.join("public") });
+        assert_eq!(
+            resolve_route("myapp.test", "/", &routes),
+            ResolvedRoute::Static {
+                file: fs::canonicalize(web.join("public").join("index.html")).unwrap(),
+                content_type: "text/html; charset=utf-8",
+            }
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn parked_project_without_docroot_is_placeholder() {
+        let dir = tmp_dir("parked-placeholder");
+        let web = dir.join("myapp");
+        fs::create_dir_all(&web).unwrap();
+        let state = state_with(vec![], vec![]);
+        let routes = compute_routes(&state, &HashSet::new(), &[parked_entry("myapp.test", &web)]);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].target, RouteTarget::Placeholder);
+        assert_eq!(
+            resolve_route("myapp.test", "/", &routes),
+            ResolvedRoute::Placeholder { domain: "myapp.test".into() }
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn parked_project_with_running_service_proxies() {
+        let dir = tmp_dir("parked-proxy");
+        let web = dir.join("myapp");
+        fs::create_dir_all(web.join("public")).unwrap();
+        fs::write(web.join("public").join("index.html"), "static").unwrap();
+        let state =
+            state_with(vec![], vec![service("web", Some(web.to_str().unwrap()), Some(18081))]);
+        let running: HashSet<String> = ["web".to_string()].into_iter().collect();
+        let routes = compute_routes(&state, &running, &[parked_entry("myapp.test", &web)]);
+        assert_eq!(routes[0].target, RouteTarget::Proxy { service: "web".into(), port: 18081 });
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn linked_route_wins_over_parked_entry_with_the_same_domain() {
+        let dir = tmp_dir("linked-wins");
+        let linked = dir.join("linked");
+        let parked = dir.join("parked");
+        fs::create_dir_all(&linked).unwrap();
+        fs::create_dir_all(&parked).unwrap();
+        let state = state_with(vec![(linked.to_str().unwrap(), "myapp.test")], vec![]);
+        let routes =
+            compute_routes(&state, &HashSet::new(), &[parked_entry("myapp.test", &parked)]);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].project, linked.to_string_lossy());
+        assert_eq!(routes[0].target, RouteTarget::Placeholder);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn duplicate_parked_auto_domain_first_by_path_wins() {
+        let dir = tmp_dir("parked-dup");
+        let first = dir.join("aaa");
+        let second = dir.join("zzz");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        let state = state_with(vec![], vec![]);
+        // Entries arrive in known_projects order (sorted by path),
+        // so the first entry wins the shared auto-domain.
+        let routes = compute_routes(
+            &state,
+            &HashSet::new(),
+            &[parked_entry("dup.test", &first), parked_entry("dup.test", &second)],
+        );
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].domain, "dup.test");
+        assert_eq!(routes[0].project, first.to_string_lossy());
         fs::remove_dir_all(dir).unwrap();
     }
 

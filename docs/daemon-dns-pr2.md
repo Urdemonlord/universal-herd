@@ -1,10 +1,11 @@
 # Daemon DNS PR-2 (protocol 1.4 introduced the DNS methods;
 current protocol is 1.6, see `system.status`)
 
-Embedded DNS server for linked `.test` domains, built into the
+Embedded DNS server for known `.test` domains, built into the
 daemon on hickory-server 0.26.3. Listens on 127.0.0.1:53 (UDP and
-TCP). Answers `.test` from the link table, forwards everything
-else to the system resolver. TLS termination is PR-3 (see
+TCP). Answers `.test` from the known domains (linked domains
+plus the auto-domains of projects at or directly inside a
+parked folder), forwards everything else to the system resolver. TLS termination is PR-3 (see
 `docs/daemon-tls-pr3.md`); no proxy changes here (PR-1 already
 serves HTTP on port 80).
 
@@ -14,12 +15,15 @@ Answers are computed from `state.json` every time they are needed
 (on every DNS request); nothing DNS specific is stored. For one
 name, in order:
 
-1. A linked `.test` name, or a subdomain of one, answers
+1. A known `.test` name, or a subdomain of one, answers
    127.0.0.1, TTL 60, for A queries. Other query types on a
-   linked name answer NOERROR with no records (there is no IPv6
-   address to give). A link made after the server started is
-   answered at once; the handler reads the store per request.
-2. A `.test` name that is not linked answers NXDOMAIN.
+   known name answer NOERROR with no records (there is no IPv6
+   address to give). A link or park made after the server started is
+   answered at once; the handler reads the store per request and
+   scans the parked folders. Linking a parked project replaces
+   its auto-domain with the linked domain, so the auto-domain
+   stops resolving.
+2. A `.test` name that is not known answers NXDOMAIN.
 3. Anything else is forwarded to the upstream resolver.
 
 The forwarder talks TCP only, with a 2s timeout and 1 attempt.
@@ -98,7 +102,8 @@ Params: none. Returns `{"running": true, "port": 53,
 "upstream_port": 53, "domains": 2}` or `{"running": false,
 "port": null, "started_at": null, "upstream": null,
 "upstream_port": null, "domains": 2}`. `domains` is the number
-of linked domains currently answered, whether the server is
+of known `.test` domains currently answered (linked domains
+plus parked auto-domains), whether the server is
 running or not. A server task that died on its own is reported
 as not running, and `dns.start` may replace it without an
 explicit stop first.
@@ -209,13 +214,13 @@ cannot be detected is `unknown`, never a guessed yes.
 ```
 
 - DNS, direct: the doctor builds a resolver pointed at the
-  daemon's own DNS port and looks up the first linked domain
+  daemon's own DNS port and looks up the first known domain
   (sorted). `ok` / `fail` / `not_running` / `no_domain`.
 - DNS, registration: Linux reads the live `resolvectl domain
   herd-dns` / `resolvectl dns herd-dns` settings; macOS reads
   `/etc/resolver/test`; Windows reports `unknown` (NRPT
   detection is not implemented yet).
-- DNS, end to end: the first linked domain is resolved through
+- DNS, end to end: the first known domain is resolved through
   the system resolver (`getaddrinfo`). `yes` only when it
   returns 127.0.0.1.
 - Proxy: `proxy.status` (running, port, `tls_port`: null when
@@ -248,9 +253,10 @@ herd doctor
 
 - Unit tests in `crates/herd-daemon/src/dns.rs` (20 tests):
   local answers (exact, subdomain, child link beats parent),
-  NXDOMAIN for unlinked `.test` names, non-`.test` names not
+  NXDOMAIN for unknown `.test` names, non-`.test` names not
   answered locally, case-insensitive and trailing-dot matching,
-  suffix lookalikes, `resolv.conf` first-nameserver parsing,
+  suffix lookalikes, parked auto-domains answering the same way
+  as linked ones, `resolv.conf` first-nameserver parsing,
   the forwarder timeout (2s) and attempts (1), upstream
   negative answers kept (NXDOMAIN/NOERROR with SOA and
   authorities, transport failure stays SERVFAIL), the Linux

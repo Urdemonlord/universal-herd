@@ -372,6 +372,39 @@ async fn dns_answers_forward_and_doctor() {
     let dns_status = client.ok("dns.status", json!({})).await;
     assert_eq!(dns_status["domains"], 3);
 
+    // A project at a parked folder needs no link: parking the
+    // folder serves it as folder-name.test at once, and unparking
+    // takes the answer away again, with no restart.
+    let parkroot = base.join("parkroot");
+    let site = parkroot.join("site");
+    fs::create_dir_all(&site).unwrap();
+    fs::write(site.join("package.json"), "{}").unwrap();
+    // A fresh resolver for the pre-park check: a cached negative
+    // answer must never mask the positive answer after parking.
+    let pre_park = dns_client(dns_port);
+    let error =
+        pre_park.lookup("site.test".parse::<Name>().unwrap(), RecordType::A).await.unwrap_err();
+    assert!(format!("{error:?}").contains("NXDomain"), "{error:?}");
+    client.ok("projects.park", json!({"path": parkroot})).await;
+    let ips: Vec<IpAddr> = lookup("site.test").await.unwrap().iter().collect();
+    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]);
+    let ips: Vec<IpAddr> = lookup("api.site.test").await.unwrap().iter().collect();
+    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]);
+    let dns_status = client.ok("dns.status", json!({})).await;
+    assert_eq!(dns_status["domains"], 4);
+    client.ok("projects.unpark", json!({"path": parkroot})).await;
+    let dns_status = client.ok("dns.status", json!({})).await;
+    assert_eq!(dns_status["domains"], 3);
+    // A fresh resolver: the shared one cached the positive
+    // site.test answer for its TTL-60, so it cannot prove the
+    // unpark took effect.
+    let fresh = dns_client(dns_port);
+    let error =
+        fresh.lookup("site.test".parse::<Name>().unwrap(), RecordType::A).await.unwrap_err();
+    let debug = format!("{error:?}");
+    assert!(debug.contains("NXDomain"), "{debug}");
+    assert!(!debug.contains("ServFail"), "{debug}");
+
     // dig +tcp as a second, independent client, when available.
     if dig_available() {
         assert_eq!(dig(dns_port, "web.test", "A").await, "127.0.0.1");

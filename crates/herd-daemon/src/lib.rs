@@ -15,9 +15,11 @@ use runtimes::{
     path_dirs, query_toolchain_version, report_installed_version,
 };
 use serde_json::{Value, json};
+#[cfg(test)]
+use state::Link;
 use state::{
-    DomainCert, RuntimePin, ServiceDef, StateError, StateStore, auto_domain, catalog_default,
-    normalize_domain, validate_service_name,
+    DomainCert, RuntimePin, ServiceDef, State, StateError, StateStore, auto_domain,
+    catalog_default, normalize_domain, validate_service_name,
 };
 use std::{
     fs, io,
@@ -43,6 +45,13 @@ pub mod tls;
 pub mod trust;
 
 pub const DEFAULT_PORT: u16 = 47831;
+
+/// Depth of the parked-folder scan behind `known_projects` /
+/// `known_domains`: projects at or directly inside a parked root,
+/// plus one more level of nesting (which gets no auto-domain).
+/// The `projects.scan` RPC has its own user-facing default and
+/// does not use this constant.
+pub(crate) const KNOWN_SCAN_DEPTH: usize = 3;
 
 /// Config directory. `HERD_CONFIG_DIR` overrides the OS directory; it is
 /// a test/dev escape hatch (the integration test points it at a temp dir)
@@ -697,7 +706,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             };
             {
                 let store = state.store.read().await;
-                let depth = 3;
+                let depth = KNOWN_SCAN_DEPTH;
                 if !known_projects(&store, depth).iter().any(|(p, _, _)| p.path == path) {
                     return invalid_params(
                         request.id,
@@ -768,7 +777,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             };
             {
                 let store = state.store.read().await;
-                if !known_domains(&store, 3).iter().any(|d| d == &domain) {
+                if !known_domains(&store, KNOWN_SCAN_DEPTH).iter().any(|d| d == &domain) {
                     return invalid_params(
                         request.id,
                         format!(
@@ -942,7 +951,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             let _cert_guard = state.certs.lock().await;
             let store = state.store.read().await;
             let certs = certs_dir(state.config_dir());
-            let known = known_projects(&store, 3);
+            let known = known_projects(&store, KNOWN_SCAN_DEPTH);
             let mut domains: Vec<(String, String)> = Vec::new();
             for (project, domain, _) in &known {
                 if let Some(domain) = domain {
@@ -1432,26 +1441,31 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
 /// its source. Shared by `projects.list`, the G2 pin validation, and
 /// the G3 known-domain check, so the three can never disagree about
 /// what "known" means.
-fn known_projects(
-    store: &StateStore,
+///
+/// The `&State` core: callers clone `State` under the store read
+/// lock, drop the lock, then call this, so the lock is never held
+/// across a filesystem walk. `known_projects` is the thin wrapper
+/// for callers that already hold the store.
+pub(crate) fn known_projects_in(
+    state: &State,
     depth: usize,
 ) -> Vec<(ProjectCandidate, Option<String>, &'static str)> {
     let mut found: Vec<PathBuf> = Vec::new();
     let mut enriched: Vec<(ProjectCandidate, Option<String>, &'static str)> = Vec::new();
-    for root in &store.state.parked_paths {
+    for root in &state.parked_paths {
         let root_path = PathBuf::from(root);
         if let Ok(projects) = scan_projects(&root_path, depth) {
             for project in projects {
                 if found.contains(&project.path) {
                     continue;
                 }
-                let (domain, source) = enrich(&project, store);
+                let (domain, source) = enrich(&project, state);
                 found.push(project.path.clone());
                 enriched.push((project, domain, source));
             }
         }
     }
-    for link in &store.state.links {
+    for link in &state.links {
         let link_path = PathBuf::from(&link.path);
         if found.contains(&link_path) {
             continue;
@@ -1469,25 +1483,36 @@ fn known_projects(
     enriched
 }
 
+fn known_projects(
+    store: &StateStore,
+    depth: usize,
+) -> Vec<(ProjectCandidate, Option<String>, &'static str)> {
+    known_projects_in(&store.state, depth)
+}
+
 /// Every domain the daemon knows about: linked domains plus the
 /// auto-domains of parked projects.
-fn known_domains(store: &StateStore, depth: usize) -> Vec<String> {
+pub(crate) fn known_domains_in(state: &State, depth: usize) -> Vec<String> {
     let mut domains: Vec<String> =
-        known_projects(store, depth).into_iter().filter_map(|(_, domain, _)| domain).collect();
+        known_projects_in(state, depth).into_iter().filter_map(|(_, domain, _)| domain).collect();
     domains.sort();
     domains.dedup();
     domains
 }
 
+fn known_domains(store: &StateStore, depth: usize) -> Vec<String> {
+    known_domains_in(&store.state, depth)
+}
+
 /// Domain and source for a scanned project: an exact link wins, then a
 /// project sitting directly in (or equal to) a parked path gets an
 /// auto-domain and source `Parked`, otherwise `Scanned` with no domain.
-fn enrich(project: &ProjectCandidate, store: &StateStore) -> (Option<String>, &'static str) {
+fn enrich(project: &ProjectCandidate, state: &State) -> (Option<String>, &'static str) {
     let path = path_string(&project.path);
-    if let Some(link) = store.state.links.iter().find(|l| l.path == path) {
+    if let Some(link) = state.links.iter().find(|l| l.path == path) {
         return (Some(link.domain.clone()), "Linked");
     }
-    for root in &store.state.parked_paths {
+    for root in &state.parked_paths {
         let root_path = PathBuf::from(root);
         let direct = project.path == root_path
             || project.path.parent().is_some_and(|parent| parent == root_path);
@@ -1909,5 +1934,85 @@ mod tests {
             listed.result.unwrap()["parked_paths"],
             json!([parked_canonical.to_string_lossy()])
         );
+    }
+
+    fn parked_state(root: &Path, links: Vec<Link>) -> State {
+        State { version: 1, parked_paths: vec![path_string(root)], links, ..Default::default() }
+    }
+
+    fn known_domain_for(state: &State, name: &str) -> Option<(Option<String>, &'static str)> {
+        known_projects_in(state, KNOWN_SCAN_DEPTH)
+            .into_iter()
+            .find(|(project, _, _)| project.name == name)
+            .map(|(_, domain, source)| (domain, source))
+    }
+
+    #[test]
+    fn known_projects_in_gives_direct_parked_projects_an_auto_domain() {
+        let guard = TempDirGuard::new("herd-known-parked");
+        let root = guard.path();
+        let direct = root.join("myapp");
+        fs::create_dir_all(&direct).unwrap();
+        fs::write(direct.join("package.json"), "{}").unwrap();
+        let state = parked_state(root, vec![]);
+        assert_eq!(
+            known_domain_for(&state, "myapp"),
+            Some((Some("myapp.test".to_string()), "Parked"))
+        );
+        assert_eq!(known_domains_in(&state, KNOWN_SCAN_DEPTH), vec!["myapp.test".to_string()]);
+    }
+
+    #[test]
+    fn known_projects_in_gives_a_project_at_the_parked_root_itself_an_auto_domain() {
+        let guard = TempDirGuard::new("herd-known-root");
+        let root = guard.path();
+        fs::write(root.join("package.json"), "{}").unwrap();
+        let root_name = root.file_name().and_then(|v| v.to_str()).unwrap().to_string();
+        let state = parked_state(root, vec![]);
+        let (domain, source) = known_domain_for(&state, &root_name).unwrap();
+        assert_eq!(source, "Parked");
+        assert_eq!(domain, auto_domain(&root_name));
+    }
+
+    #[test]
+    fn known_projects_in_gives_nested_projects_no_domain() {
+        let guard = TempDirGuard::new("herd-known-nested");
+        let root = guard.path();
+        let nested = root.join("group").join("deep");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("package.json"), "{}").unwrap();
+        let state = parked_state(root, vec![]);
+        assert_eq!(known_domain_for(&state, "deep"), Some((None, "Scanned")));
+        assert!(known_domains_in(&state, KNOWN_SCAN_DEPTH).is_empty());
+    }
+
+    #[test]
+    fn known_projects_in_link_wins_over_the_parked_auto_domain() {
+        let guard = TempDirGuard::new("herd-known-link-wins");
+        let root = guard.path();
+        let direct = root.join("myapp");
+        fs::create_dir_all(&direct).unwrap();
+        fs::write(direct.join("package.json"), "{}").unwrap();
+        let state = parked_state(
+            root,
+            vec![Link { path: path_string(&direct), domain: "custom.test".into() }],
+        );
+        assert_eq!(
+            known_domain_for(&state, "myapp"),
+            Some((Some("custom.test".to_string()), "Linked"))
+        );
+        assert_eq!(known_domains_in(&state, KNOWN_SCAN_DEPTH), vec!["custom.test".to_string()]);
+    }
+
+    #[test]
+    fn known_projects_in_ignores_a_root_that_is_not_parked() {
+        let guard = TempDirGuard::new("herd-known-unparked");
+        let root = guard.path();
+        let direct = root.join("myapp");
+        fs::create_dir_all(&direct).unwrap();
+        fs::write(direct.join("package.json"), "{}").unwrap();
+        let state = State { version: 1, parked_paths: vec![], links: vec![], ..Default::default() };
+        assert!(known_projects_in(&state, KNOWN_SCAN_DEPTH).is_empty());
+        assert!(known_domains_in(&state, KNOWN_SCAN_DEPTH).is_empty());
     }
 }
