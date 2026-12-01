@@ -41,7 +41,9 @@ laptop. The project stays open source (MIT) and follows Pakem
 
 ## v0.3.0 (usulan: close the daily-use gaps)
 
-- Logs UI (G5). **Usulan**, planned feature, never built.
+- Logs UI (G5). **Usulan**, partially implemented: the Services frame shows
+  the tail of the selected service's log (100 lines, Refresh
+  button); daemon logs are not shown yet.
 - SQLite persistence. **Usulan**, planned, never built.
 - Linux and macOS installers from CI, so a release is not
   Windows-only. **Usulan**, no workflow exists for either today.
