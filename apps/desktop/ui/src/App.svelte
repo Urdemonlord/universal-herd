@@ -161,6 +161,10 @@
   let logService = $state<string | null>(null);
   let logLines = $state<string[]>([]);
   let logLoading = $state(false);
+  // Generation counter for log loads, same pattern as refreshGen:
+  // a load superseded by a newer selection, Hide, or a daemon
+  // disconnect must not apply its results when it finishes.
+  let logGen = 0;
   let domains = $state<Domain[]>([]);
   // DNS / proxy / routes, loaded with the lists above (cheap, one
   // RPC each). Doctor is NOT here: it runs live probes, so it loads
@@ -420,8 +424,10 @@
     doctor = null;
     doctorError = '';
     doctorGen++;
+    logGen++;
     logService = null;
     logLines = [];
+    logLoading = false;
   }
 
   // Fetch one list without throwing: a failure becomes a per-list
@@ -669,17 +675,25 @@
   // rendered as plain text, never as HTML: a service can print
   // anything, including markup.
   async function loadLogs(name: string) {
+    // Same generation pattern as refreshGen: every load bumps the
+    // counter and only the newest generation may apply its results,
+    // so a slow older fetch can never overwrite lines fetched after
+    // it, and a superseded failure can never clear them.
+    const gen = ++logGen;
+    if (name !== logService) logLines = [];
     logService = name;
     logLoading = true;
     error = '';
     try {
       const value = await invoke<{ name: string; lines: string[] }>('service_logs', { name, lines: 100 });
+      if (gen !== logGen) return;
       logLines = value.lines;
     } catch (e) {
+      if (gen !== logGen) return;
       error = fail(e);
       logLines = [];
     } finally {
-      logLoading = false;
+      if (gen === logGen) logLoading = false;
     }
   }
 
@@ -1436,7 +1450,7 @@
               <div class="panel-head"><h3>Logs: {logService}</h3><span class="panel-side">{logLoading ? 'LOADING…' : `${logLines.length} LINES`}</span></div>
               <div style="display: flex; gap: 8px; margin-bottom: 12px;">
                 <button class="btn-small" onclick={() => logService && loadLogs(logService)}>Refresh</button>
-                <button class="btn-small" onclick={() => { logService = null; logLines = []; }}>Hide</button>
+                <button class="btn-small" onclick={() => { logGen++; logService = null; logLines = []; logLoading = false; }}>Hide</button>
               </div>
               {#if logLoading && logLines.length === 0}
                 <p class="panel-sub">Loading logs…</p>
