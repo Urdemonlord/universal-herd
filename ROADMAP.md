@@ -1,0 +1,54 @@
+# Roadmap
+
+Items marked **Diputuskan** come from Arya's recorded decisions. Items marked
+**Usulan** are my proposal, not decided. Nothing here is a promise;
+versions move when the work is actually done and verified.
+
+## Where v0.1.0 stands
+
+v0.1.0 (1 Dec 2026) is the foundation: daemon, CLI,
+embedded DNS, proxy, TLS with CA trust, and a desktop shell that talks
+to the daemon. Windows-only installers, unsigned. Known gaps are listed
+in CHANGELOG.md under Known issues.
+
+**Diputuskan:** the Windows CI MSI is the install path for Arya's own
+laptop. The project stays open source (MIT) and follows Pakem
+(Context7 first, XP, DDD, Clean Code, KISS).
+
+## v0.2.0 (usulan: make it actually usable on a real machine)
+
+- Fix or formally work around the macOS trust uninstall headless hang.
+  **Usulan**, open bug, no design decided.
+- Live-verify the networkd second-install and managed-revert paths
+  (F5/F6). **Usulan**, needs a live-verify variant or a real Linux
+  machine with networkd.
+- Install the Windows MSI on a real laptop and click through the
+  desktop, including the create-service form. **Usulan**, never done.
+- Refresh README.md, which is stale since PR #5. **Usulan**.
+- Decide the `resolver_registered` false positive (reports "yes" while
+  `system_resolves` is "no"). **Usulan**, needs Arya's call.
+
+## v0.3.0 (usulan: close the daily-use gaps)
+
+- Logs UI (G5). **Usulan**, planned feature, never built.
+- SQLite persistence. **Usulan**, planned, never built.
+- Linux and macOS installers from CI, so a release is not
+  Windows-only. **Usulan**, no workflow exists for either today.
+- Release automation: tag pushes a draft GitHub release with CI
+  artifacts attached. **Usulan**, no release workflow exists today.
+- Code-sign the Windows installers to remove the SmartScreen warning.
+  **Usulan**, needs a certificate, never discussed with Arya.
+
+## v0.4.0 (usulan: the remaining G-features)
+
+- Mail (G6) and share (G7). **Usulan**, planned features, never built.
+- Dark theme. **Usulan**, never built.
+- Runtime pin UI (pin is CLI-only today). **Usulan**, never built.
+
+## Later (usulan, no version attached)
+
+- Containers and plugins UI, then the plugin ecosystem (SDK, sandbox,
+  marketplace). Architectural targets from the README, not v0.1
+  features.
+- React 19 desktop rewrite. **Undecided**: recommended against, Arya
+  never answered.
