@@ -906,7 +906,10 @@ fn assign_dummy_link_address() -> Result<(), String> {
 /// string describes what happened to the link, for the uninstall
 /// detail. When `ip` is not installed the inert link, if any,
 /// is left in place and the detail says so, instead of failing
-/// an uninstall whose registration is already gone.
+/// an uninstall whose registration is already gone. A failed
+/// link query is not proof of absence either: only the
+/// iproute2 "does not exist" signal confirms it (see
+/// `link_query_reports_absent`), any other failure is reported.
 #[cfg(target_os = "linux")]
 fn remove_dummy_link() -> Result<String, String> {
     if find_program("ip", &path_dirs()).is_none() {
@@ -915,8 +918,14 @@ fn remove_dummy_link() -> Result<String, String> {
                 .into(),
         );
     }
-    if run_command("ip", &["link", "show", DUMMY_LINK]).is_err() {
-        return Ok("herd-dns dummy link already absent".into());
+    match run_command("ip", &["link", "show", DUMMY_LINK]) {
+        Ok(_) => {}
+        Err(error) if link_query_reports_absent(&error) => {
+            return Ok("herd-dns dummy link already absent".into());
+        }
+        Err(error) => {
+            return Err(format!("cannot check whether the {DUMMY_LINK} link exists: {error}"));
+        }
     }
     run_command("ip", &["link", "del", DUMMY_LINK]).map_err(|error| {
         format!(
@@ -1166,6 +1175,21 @@ pub fn uninstall_resolver() -> Result<(ResolverMethod, String), String> {
             // registration behind. Any other revert failure is
             // reported as before.
             if error.contains("is managed") {
+                // The revert already failed, so deleting the
+                // link is the only path that can drop the
+                // registration: success here must mean the link
+                // was actually deleted or confirmed absent. A
+                // missing `ip` binary leaves the link (and its
+                // registration) in place, so that is an error
+                // here, not the "left in place" success the
+                // normal path reports after revert already
+                // removed the registration.
+                if find_program("ip", &path_dirs()).is_none() {
+                    return Err(format!(
+                        "{error}; then link removal failed: `ip` (iproute2) is not installed, \
+                        so the managed link could not be deleted and the registration may still be in place"
+                    ));
+                }
                 let link_note = remove_dummy_link().map_err(|link_error| {
                     format!("{error}; then link removal failed: {link_error}")
                 })?;
@@ -2128,7 +2152,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     mod resolver_shim_tests {
         use super::*;
-        use crate::runtimes::{clear_test_path_prepend, set_test_path_prepend};
+        use crate::runtimes::{
+            clear_test_path_prepend, set_test_path_override, set_test_path_prepend,
+        };
         use std::os::unix::fs::PermissionsExt;
         use std::sync::Mutex;
 
@@ -2272,6 +2298,33 @@ mod tests {
                 shims
             }
 
+            /// A managed-revert shim whose `ip` binary is
+            /// missing entirely: the F6 fallback cannot delete
+            /// the link, so uninstall must fail instead of
+            /// reporting success. The sandbox ships a real
+            /// `ip`, so removing the fake alone would still
+            /// resolve it; the PATH override hides the whole
+            /// system PATH and leaves only the shim dir visible.
+            fn new_with_managed_revert_no_ip() -> Self {
+                let shims = Self::new_with_managed_revert();
+                std::fs::remove_file(shims.dir.join("ip")).unwrap();
+                clear_test_path_prepend();
+                set_test_path_override(Some(vec![shims.dir.clone()]));
+                shims
+            }
+
+            /// Plain shims without an `ip` binary at all: the
+            /// normal uninstall path, where revert already
+            /// removed the registration, must still succeed and
+            /// say the link was left in place.
+            fn new_without_ip() -> Self {
+                let shims = Self::new_inner(false, None);
+                std::fs::remove_file(shims.dir.join("ip")).unwrap();
+                clear_test_path_prepend();
+                set_test_path_override(Some(vec![shims.dir.clone()]));
+                shims
+            }
+
             /// A shim whose `resolvectl` queries answer nothing
             /// until a setter ran: the registration is not
             /// visible back yet, so a managed-path verify fails
@@ -2377,6 +2430,7 @@ mod tests {
         impl Drop for Shims {
             fn drop(&mut self) {
                 clear_test_path_prepend();
+                set_test_path_override(None);
                 set_test_networkd_dir(None);
                 let _ = std::fs::remove_dir_all(&self.dir);
             }
@@ -2663,6 +2717,45 @@ mod tests {
             );
             assert!(detail.contains("managed"), "{detail}");
             assert!(detail.contains("removed the herd-dns dummy link"), "{detail}");
+        }
+
+        #[test]
+        fn uninstall_reports_failure_when_ip_is_missing_on_a_managed_link() {
+            // The F6 fallback is the only path that can drop
+            // the registration once revert refused a managed
+            // link. With no `ip` binary the link cannot be
+            // deleted, so uninstall must fail with both errors
+            // instead of reporting success while the
+            // registration is live (CodeRabbit PR #21).
+            let shims = Shims::new_with_managed_revert_no_ip();
+            let error = uninstall_resolver().expect_err("uninstall without ip on a managed link");
+            assert!(error.contains("is managed"), "{error}");
+            assert!(error.contains("iproute2"), "{error}");
+            assert_eq!(shims.calls(), ["networkctl reload", "resolvectl revert herd-dns"]);
+        }
+
+        #[test]
+        fn remove_dummy_link_propagates_an_inconclusive_link_query() {
+            // A failed `ip link show` is not proof the link is
+            // gone (same distinction as the uninstall
+            // pre-check): a netlink error must surface instead
+            // of a false "already absent" (CodeRabbit PR #21).
+            let _shims = Shims::new_with_link_error("RTNETLINK answers: Operation not permitted");
+            let error = remove_dummy_link().expect_err("link query must not read as absence");
+            assert!(error.contains("Operation not permitted"), "{error}");
+        }
+
+        #[test]
+        fn uninstall_succeeds_without_ip_once_revert_removed_the_registration() {
+            // Guard for the F6 fix: the "left in place"
+            // outcome stays a success on the normal path,
+            // where revert already removed the registration
+            // and the inert link is harmless.
+            let shims = Shims::new_without_ip();
+            let (method, detail) = uninstall_resolver().expect("uninstall without ip");
+            assert_eq!(method, ResolverMethod::Resolvectl);
+            assert_eq!(shims.calls(), ["resolvectl revert herd-dns"]);
+            assert!(detail.contains("left in place"), "{detail}");
         }
 
         #[test]

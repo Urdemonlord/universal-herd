@@ -33,16 +33,24 @@ Yang dilakukan `herd dns install` (sudah diimplementasi):
 ```sh
 sudo ip link add herd-dns type dummy
 sudo ip link set herd-dns up
+sudo ip address add 10.254.254.1/32 dev herd-dns
 sudo resolvectl dns herd-dns 127.0.0.1
 sudo resolvectl domain herd-dns ~test
 ```
 
-Uninstall (revert):
+Uninstall (revert): jalankan `herd dns uninstall`. Itu menghapus
+registrasi, unit networkd, dan link. Perintah manual di bawah
+BUKAN setara: keduanya menyisakan unit networkd
+(`/run/systemd/network/10-herd-dns.network`), dan networkd akan
+menerapkannya lagi kalau link dibuat ulang. Pakai manual hanya
+kalau `herd dns uninstall` tidak bisa jalan, dan hapus juga
+unitnya lalu reload:
 
 ```sh
 sudo resolvectl revert herd-dns
 sudo ip link del herd-dns
-# atau: herd dns uninstall
+sudo rm /run/systemd/network/10-herd-dns.network
+sudo networkctl reload
 ```
 
 Cek yang harus lolos:
