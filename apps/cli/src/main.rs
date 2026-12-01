@@ -42,7 +42,7 @@ enum Command {
         #[command(subcommand)]
         command: DomainCommand,
     },
-    /// Serve linked domains over HTTP on port 80 and HTTPS on port
+    /// Serve known domains over HTTP on port 80 and HTTPS on port
     /// 443 (protocol 1.3; TLS termination added in 1.6).
     Proxy {
         #[command(subcommand)]
@@ -55,7 +55,7 @@ enum Command {
         #[command(subcommand)]
         command: TrustCommand,
     },
-    /// Serve linked domains over DNS on port 53 (protocol 1.4).
+    /// Serve known domains over DNS on port 53 (protocol 1.4).
     Dns {
         #[command(subcommand)]
         command: DnsCommand,
@@ -114,7 +114,7 @@ enum RuntimeCommand {
 enum DomainCommand {
     /// List known domains with their certificate status.
     List,
-    /// Create a local CA (once) and a certificate for a linked domain.
+    /// Create a local CA (once) and a certificate for a known domain.
     Secure { domain: String },
     /// Delete a domain's certificate.
     Unsecure { domain: String },
@@ -174,7 +174,7 @@ enum TrustCommand {
 #[derive(Subcommand)]
 enum DnsCommand {
     /// Start the DNS server on 127.0.0.1 (default port 53).
-    /// Answers linked `.test` names with 127.0.0.1 and forwards
+    /// Answers known `.test` names with 127.0.0.1 and forwards
     /// everything else to the system resolver.
     Start {
         /// Listen port. Defaults to 53; a different port is only a
@@ -193,7 +193,7 @@ enum DnsCommand {
     /// Stop the running DNS server.
     Stop,
     /// Show whether the DNS server is running, on which port, and
-    /// how many linked domains it answers.
+    /// how many known domains it answers.
     Status,
     /// Register the OS resolver so `*.test` reaches this daemon.
     /// Needs privilege (root/sudo on Linux and macOS, elevated

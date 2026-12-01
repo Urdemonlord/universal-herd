@@ -612,7 +612,7 @@ async fn proxy_http_routes_start_stop_and_serve() {
     assert!(body.contains("blog.test"), "{body}");
     let (code, body) = http_get(proxy_port, "stranger.test", "/").await;
     assert_eq!(code, 404);
-    assert!(body.contains("not linked"), "{body}");
+    assert!(body.contains("not known"), "{body}");
 
     // Status while running, then stop: the port closes.
     let proxy_status = client.ok("proxy.status", json!({})).await;

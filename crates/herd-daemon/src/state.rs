@@ -181,7 +181,10 @@ pub fn catalog_default(name: &str) -> Option<(&'static str, u16)> {
 }
 
 /// Derive a safe auto-domain for a project folder name, e.g.
-/// `my_app` -> `my-app.test`. Returns `None` when nothing usable remains.
+/// `my_app` -> `my-app.test`. Returns `None` when nothing usable
+/// remains, or when the label would exceed the 63-character DNS
+/// limit (such a name cannot be secured, so the project gets no
+/// auto-domain instead of an unusable one).
 pub fn auto_domain(name: &str) -> Option<String> {
     let mut cleaned: String = name
         .to_lowercase()
@@ -192,7 +195,8 @@ pub fn auto_domain(name: &str) -> Option<String> {
         cleaned = cleaned.replace("--", "-");
     }
     let cleaned = cleaned.trim_matches('-').to_string();
-    if cleaned.is_empty() { None } else { Some(format!("{cleaned}.test")) }
+    // `cleaned` is ASCII only, so its byte length is its label length.
+    if cleaned.is_empty() || cleaned.len() > 63 { None } else { Some(format!("{cleaned}.test")) }
 }
 
 /// Owns the on-disk state file and the in-memory copy.
@@ -545,6 +549,12 @@ mod tests {
         assert_eq!(auto_domain("my_app").as_deref(), Some("my-app.test"));
         assert_eq!(auto_domain("My App!").as_deref(), Some("my-app.test"));
         assert_eq!(auto_domain("---").as_deref(), None);
+    }
+
+    #[test]
+    fn auto_domain_rejects_labels_over_63_chars() {
+        assert_eq!(auto_domain(&"a".repeat(64)), None);
+        assert_eq!(auto_domain(&"a".repeat(63)), Some(format!("{}.test", "a".repeat(63))));
     }
 
     #[test]

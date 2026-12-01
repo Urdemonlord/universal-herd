@@ -1,15 +1,16 @@
-//! Embedded DNS server for linked `.test` domains (PR-2,
-//! protocol 1.4). Answers `*.test` from the link table in
-//! `state.json` and forwards everything else to the system
-//! resolver. Answers are computed from state every time they are
-//! needed; nothing DNS specific is stored, the same as the proxy
-//! routes in `proxy.rs`.
+//! Embedded DNS server for known `.test` domains (PR-2,
+//! protocol 1.4). Answers `*.test` from the known domains in
+//! `state.json` (linked domains plus the auto-domains of projects
+//! at or directly inside a parked folder) and forwards everything
+//! else to the system resolver. Answers are computed from state
+//! every time they are needed; nothing DNS specific is stored,
+//! the same as the proxy routes in `proxy.rs`.
 //!
 //! Answer rules for one name (plan section 3, spike PR-0 section 3):
-//! 1. A linked `.test` name, or a subdomain of one, answers
+//! 1. A known `.test` name, or a subdomain of one, answers
 //!    127.0.0.1, TTL 60, for A queries. Other query types on a
-//!    linked name answer NOERROR with no records.
-//! 2. A `.test` name that is not linked answers NXDOMAIN.
+//!    known name answer NOERROR with no records.
+//! 2. A `.test` name that is not known answers NXDOMAIN.
 //! 3. Anything else is forwarded to the upstream resolver.
 //!
 //! The forwarder talks TCP only, with a 2s timeout and 1 attempt
@@ -32,7 +33,7 @@
 use crate::runtimes::{collect_drain, drain_pipe, kill_child_tree};
 #[cfg(target_os = "linux")]
 use crate::runtimes::{find_program, path_dirs};
-use crate::{DaemonState, proxy::port_owner, state::Link};
+use crate::{DaemonState, KNOWN_SCAN_DEPTH, known_domains_in, proxy::port_owner, state::Link};
 use async_trait::async_trait;
 use hickory_proto::{
     op::{Header, HeaderCounts, ResponseCode},
@@ -87,22 +88,32 @@ pub fn is_test_name(name: &str) -> bool {
     normalize_name(name).ends_with(".test")
 }
 
-/// Answer for a `.test` name from the link table: exact match, or a
-/// sub-domain of a linked domain (plan section 3: `<sub>.nama.test`
-/// goes to the same site). Returns None when the name is not a
-/// linked `.test` name.
-pub fn resolve_local(name: &str, links: &[Link]) -> Option<Ipv4Addr> {
+/// Answer for a `.test` name from a list of known domains:
+/// exact match, or a sub-domain of a known domain (plan section
+/// 3: `<sub>.nama.test` goes to the same site). Returns None
+/// when the name is not a known `.test` name. Pure over the
+/// domain list, so it can be unit-tested without a store.
+pub fn resolve_local_domains(name: &str, domains: &[String]) -> Option<Ipv4Addr> {
     let name = normalize_name(name);
     if !name.ends_with(".test") {
         return None;
     }
-    for link in links {
-        let domain = link.domain.to_lowercase();
+    for domain in domains {
+        let domain = domain.to_lowercase();
         if name == domain || name.ends_with(&format!(".{domain}")) {
             return Some(Ipv4Addr::new(127, 0, 0, 1));
         }
     }
     None
+}
+
+/// Answer for a `.test` name from the link table: exact match, or a
+/// sub-domain of a linked domain (plan section 3: `<sub>.nama.test`
+/// goes to the same site). Returns None when the name is not a
+/// linked `.test` name.
+pub fn resolve_local(name: &str, links: &[Link]) -> Option<Ipv4Addr> {
+    let domains: Vec<String> = links.iter().map(|link| link.domain.clone()).collect();
+    resolve_local_domains(name, &domains)
 }
 
 /// First nameserver in a `resolv.conf` text. Pure over the text so
@@ -162,11 +173,13 @@ pub fn build_forwarder(upstream: IpAddr, upstream_port: u16) -> Result<TokioReso
     builder.build().map_err(|error| format!("cannot build DNS forwarder: {error}"))
 }
 
-/// The hickory request handler: local `.test` answers from the
-/// daemon's link table, NXDOMAIN for unlinked `.test` names,
-/// forwarding for everything else. Links are read from the store
-/// on every request, so a link made after the server started is
-/// answered immediately, with no reload step.
+/// The hickory request handler: known `.test` answers from the
+/// daemon's known domains (linked domains plus parked auto-domains),
+/// NXDOMAIN for unknown `.test` names, forwarding for everything
+/// else. State is cloned from the store on every request and the
+/// lock is dropped before the parked-folder scan, so a park or
+/// link made after the server started is answered immediately,
+/// with no reload step.
 pub struct HerdDnsHandler {
     daemon: Arc<DaemonState>,
     resolver: Arc<TokioResolver>,
@@ -192,25 +205,32 @@ impl RequestHandler for HerdDnsHandler {
         };
         let name = query.name().to_string();
         let qtype = query.query_type();
-        let links = {
-            let store = self.daemon.store.read().await;
-            store.state.links.clone()
+        // Non-`.test` names never resolve locally, so skip the
+        // parked-folder scan for them and forward directly.
+        let domains: Vec<String> = if is_test_name(&name) {
+            let state_snapshot = {
+                let store = self.daemon.store.read().await;
+                store.state.clone()
+            };
+            known_domains_in(&state_snapshot, KNOWN_SCAN_DEPTH)
+        } else {
+            Vec::new()
         };
 
-        // Linked `.test` name: answer locally.
-        if let Some(ip) = resolve_local(&name, &links) {
+        // Known `.test` name: answer locally.
+        if let Some(ip) = resolve_local_domains(&name, &domains) {
             if qtype == RecordType::A {
                 let record =
                     Record::from_rdata(query.name().clone().into(), LOCAL_TTL, RData::A(A(ip)));
                 let response = builder.build(metadata, std::iter::once(&record), &[], &[], &[]);
                 return send(response_handler, request, response).await;
             }
-            // AAAA and friends on a linked name: NOERROR, no records.
+            // AAAA and friends on a known name: NOERROR, no records.
             let response = builder.build_no_records(metadata);
             return send(response_handler, request, response).await;
         }
 
-        // Unlinked `.test` name: it does not exist in our table.
+        // Unknown `.test` name: it does not exist in our table.
         if is_test_name(&name) {
             let response = builder.error_msg(&request.metadata, ResponseCode::NXDomain);
             return send(response_handler, request, response).await;
@@ -428,7 +448,7 @@ fn dns_bind_error_message(protocol: &str, port: u16, error: &std::io::Error) -> 
 }
 
 /// Start the DNS server on 127.0.0.1:`port`, answering `.test`
-/// from the link table and forwarding the rest to `upstream`.
+/// from the known domains and forwarding the rest to `upstream`.
 /// Fails with a clear message when a socket cannot bind, naming
 /// the owning process when it can be detected on Linux.
 pub async fn start_dns(
@@ -940,7 +960,7 @@ fn remove_dummy_link() -> Result<String, String> {
 /// actually took: a `resolvectl dns/domain` that reports success
 /// but is not visible back is not a working registration, and
 /// install must say so instead of claiming success. (A real
-/// end-to-end lookup still needs a linked domain and a running
+/// end-to-end lookup still needs a known domain and a running
 /// DNS server; `system.doctor` probes that separately.)
 #[cfg(target_os = "linux")]
 fn verify_resolver_registration() -> Result<(), String> {
@@ -1511,7 +1531,7 @@ pub async fn doctor_report(state: &DaemonState) -> Value {
     let first_domain = domains.first().cloned();
     let domains = domains.len();
 
-    // Layer 1, DNS: does the daemon itself answer a linked name?
+    // Layer 1, DNS: does the daemon itself answer a known name?
     let (direct_answer, direct_detail) =
         flatten_direct_probe(dns_running, dns_port, first_domain.clone()).await;
     // The slot lock was released while the probe ran, so a
@@ -1532,7 +1552,7 @@ pub async fn doctor_report(state: &DaemonState) -> Value {
 
     // Layer 1, end to end: does the system resolver answer?
     let system_resolves = match first_domain.clone() {
-        None => (Check::Unknown, "no linked domain to test".into()),
+        None => (Check::Unknown, "no known domain to test".into()),
         Some(domain) => {
             let target = format!("{domain}:80");
             match tokio::task::spawn_blocking(move || {
@@ -1655,10 +1675,7 @@ async fn flatten_direct_probe(
         return ("not_running", "DNS server is not running; run `herd dns start`".into());
     }
     let Some(domain) = first_domain else {
-        return (
-            "no_domain",
-            "no linked domain to test; link a project first with `herd projects link`".into(),
-        );
+        return ("no_domain", "no known domain to test; link or park a project first".into());
     };
     let Some(port) = dns_port else {
         return ("not_running", "DNS server is not running; run `herd dns start`".into());
@@ -1670,7 +1687,7 @@ async fn flatten_direct_probe(
     use hickory_proto::rr::Name;
     let name: Name = match domain.parse() {
         Ok(name) => name,
-        Err(error) => return ("fail", format!("linked domain {domain:?} does not parse: {error}")),
+        Err(error) => return ("fail", format!("known domain {domain:?} does not parse: {error}")),
     };
     match resolver.lookup_ip(name).await {
         Ok(ips) => {
@@ -1685,24 +1702,24 @@ async fn flatten_direct_probe(
     }
 }
 
-/// Linked domains currently answered by the DNS server, sorted.
-/// Only `.test` domains: `projects.link` also accepts plain
-/// names such as `example.com`, and those are forwarded upstream,
-/// never answered locally. Counting them would make status and
-/// doctor claim answers the server cannot give, and doctor
-/// would probe the wrong name first.
+/// Known `.test` domains currently answered by the DNS server,
+/// sorted: linked domains plus the auto-domains of projects at or
+/// directly inside a parked folder. Only `.test` domains:
+/// `projects.link` also accepts plain names such as `example.com`,
+/// and those are forwarded upstream, never answered locally.
+/// Counting them would make status and doctor claim answers the
+/// server cannot give, and doctor would probe the wrong name
+/// first. State is cloned under the store read lock and the lock
+/// is dropped before the parked-folder scan.
 pub async fn answered_domains(state: &DaemonState) -> Vec<String> {
-    let store = state.store.read().await;
-    let mut domains: Vec<String> = store
-        .state
-        .links
-        .iter()
-        .map(|link| link.domain.clone())
+    let state_snapshot = {
+        let store = state.store.read().await;
+        store.state.clone()
+    };
+    known_domains_in(&state_snapshot, KNOWN_SCAN_DEPTH)
+        .into_iter()
         .filter(|domain| is_test_name(domain))
-        .collect();
-    domains.sort();
-    domains.dedup();
-    domains
+        .collect()
 }
 
 #[cfg(test)]
@@ -1746,6 +1763,51 @@ mod tests {
     #[test]
     fn name_matching_is_case_insensitive_and_dot_tolerant() {
         assert_eq!(resolve_local("MyApp.TEST.", &links()), Some(Ipv4Addr::new(127, 0, 0, 1)));
+    }
+
+    fn known_domains() -> Vec<String> {
+        vec!["myapp.test".to_string(), "blog.test".to_string()]
+    }
+
+    #[test]
+    fn parked_auto_domain_resolves() {
+        assert_eq!(
+            resolve_local_domains("myapp.test", &known_domains()),
+            Some(Ipv4Addr::new(127, 0, 0, 1))
+        );
+    }
+
+    #[test]
+    fn subdomain_of_parked_auto_domain_resolves() {
+        assert_eq!(
+            resolve_local_domains("api.myapp.test", &known_domains()),
+            Some(Ipv4Addr::new(127, 0, 0, 1))
+        );
+    }
+
+    #[test]
+    fn unknown_test_name_does_not_resolve() {
+        assert_eq!(resolve_local_domains("other.test", &known_domains()), None);
+    }
+
+    #[test]
+    fn parked_domain_matching_is_case_insensitive_and_dot_tolerant() {
+        assert_eq!(
+            resolve_local_domains("MyApp.TEST.", &known_domains()),
+            Some(Ipv4Addr::new(127, 0, 0, 1))
+        );
+    }
+
+    #[test]
+    fn suffix_lookalike_does_not_resolve() {
+        assert_eq!(resolve_local_domains("notmyapp.test", &known_domains()), None);
+        assert_eq!(resolve_local_domains("myapp.test.evil.com", &known_domains()), None);
+    }
+
+    #[test]
+    fn non_test_name_does_not_resolve_from_known_domains() {
+        assert_eq!(resolve_local_domains("example.com", &known_domains()), None);
+        assert_eq!(resolve_local_domains("myapp.testing", &known_domains()), None);
     }
 
     #[test]

@@ -31,9 +31,13 @@ laptop. The project stays open source (MIT) and follows Pakem
 - Refresh README.md. Done in PR #24 (merged 1 Dec 2026).
 - Decide the `resolver_registered` false positive (reports "yes" while
   `system_resolves` is "no"). **Usulan**, needs Arya's call.
-- Park folder auto-serve: every project inside a parked folder is served
+- Park folder auto-serve: projects at or directly inside a parked folder are served
   automatically as folder-name.test (Laravel Herd ~/Herd behavior).
-  **Usulan**, today a project at or directly inside a parked folder gets an auto-domain name, but DNS and the proxy only serve linked domains, so it still needs an explicit link; nested projects get no auto-domain at all.
+  **Usulan**, implemented: a project at or directly inside a parked folder
+  now serves as folder-name.test with no explicit link, DNS and the proxy
+  both answer its auto-domain, and linking the project replaces its
+  auto-domain with the linked domain; nested projects still get no
+  auto-domain and stay link-only.
 
 ## v0.3.0 (usulan: close the daily-use gaps)
 

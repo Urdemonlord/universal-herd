@@ -1,6 +1,6 @@
 # Daemon Proxy PR-1 (protocol 1.3)
 
-HTTP proxy + static file server for linked `.test` domains, built
+HTTP proxy + static file server for known `.test` domains, built
 into the daemon. HTTP on port 80 only. No TLS (PR-3), no DNS (PR-2),
 no PHP-FPM.
 
@@ -13,11 +13,16 @@ no PHP-FPM.
 
 ## Route model
 
-Routes are computed from `state.json` every time they are needed
-(`proxy.routes` and on every HTTP request); no route table is stored.
-For one domain, in order:
+Routes are computed every time they are needed (`proxy.routes` and on
+every HTTP request) from `state.json` plus a filesystem scan of the
+parked roots; no route table is stored.
+Routes come from linked domains plus the auto-domains of projects
+at or directly inside a parked folder; a linked route wins over a
+parked entry with the same domain, and linking a parked project
+replaces its auto-domain with the linked domain. For one domain,
+in order:
 
-1. A Herd service whose `workdir` is the linked project, which is
+1. A Herd service whose `workdir` is the project, which is
    running and declares a port: reverse proxy to 127.0.0.1:port,
    with `Host` rewritten to the upstream, plus
    `X-Forwarded-For: 127.0.0.1` and `X-Forwarded-Proto: http`.
@@ -36,13 +41,13 @@ For one domain, in order:
    docroot, so a symlink inside the docroot pointing outside is
    never served.
 3. Otherwise the Herd placeholder page (HTTP 200): the domain is
-   linked but nothing serves it yet, with instructions to start a
+   known but nothing serves it yet, with instructions to start a
    service or add an `index.html`.
-4. A host that is not linked at all: the Herd 404 page ("domain
+4. A host that is not known at all: the Herd 404 page ("domain
    belum di-link"), not a connection error.
 
 Subdomains `<sub>.name.test` go to the same site as `name.test`.
-When several linked domains match a host (an explicitly linked
+When several known domains match a host (an explicitly linked
 child like `z.app.test` and its parent `app.test`), the longest
 (most specific) domain wins. Host matching is case-insensitive
 and ignores any `:port` suffix.
@@ -50,7 +55,7 @@ A service only counts when it is running: stopping it falls back
 to the static docroot or the placeholder on the next request.
 A service workdir is canonicalized when the service is created,
 and route comparison normalizes path spellings, so a workdir
-stored as `/srv/web/.` still matches the linked `/srv/web`.
+stored as `/srv/web/.` still matches the project `/srv/web`.
 
 ## Methods
 
@@ -164,7 +169,7 @@ taken (the HTTP listener is released with it).
 - HTTP only; a secured domain still serves HTTP on 80 until PR-3.
 - The whole upstream response body is buffered in memory before
   it is sent to the browser (dev proxy; upstream is local).
-- A service is routed when its `workdir` names the linked project
+- A service is routed when its `workdir` names the project
   after path normalization. A service without `workdir`, or one
   whose workdir is a parent of the project, is not routed.
 - Route changes apply on the next request; there is no push or
