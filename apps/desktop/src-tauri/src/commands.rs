@@ -186,6 +186,38 @@ pub async fn stop_service(name: String) -> Result<Value, String> {
     client::call("services.stop", json!({"name": name})).await.map_err(err_string)
 }
 
+#[tauri::command]
+pub async fn create_service(
+    name: String,
+    command: Option<String>,
+    args: Vec<String>,
+    port: Option<u16>,
+    workdir: Option<String>,
+) -> Result<Value, String> {
+    // Mirror the CLI `services create` arm exactly: `name` and
+    // `args` are always sent; `command` is left out when blank so
+    // the daemon catalog fills it (an explicit empty command is
+    // rejected by `add_service`); `port` is left out when absent
+    // so the catalog port applies; `workdir` is canonicalized to
+    // an absolute path first. A missing key is not the same as an
+    // empty value here, so blank values leave the key out instead
+    // of sending an empty string (see `proxy_start`).
+    let mut params = serde_json::Map::new();
+    params.insert("name".into(), json!(name));
+    params.insert("args".into(), json!(args));
+    if let Some(command) = command.filter(|c| !c.trim().is_empty()) {
+        params.insert("command".into(), json!(command));
+    }
+    if let Some(port) = port {
+        params.insert("port".into(), json!(port));
+    }
+    if let Some(workdir) = workdir.filter(|w| !w.trim().is_empty()) {
+        let absolute = canonical_dir(&workdir)?;
+        params.insert("workdir".into(), json!(absolute));
+    }
+    client::call("services.create", Value::Object(params)).await.map_err(err_string)
+}
+
 /// Where the daemon binary lives.
 ///
 /// There is no standalone `herd-daemon` binary in this repo: the
