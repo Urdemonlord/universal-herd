@@ -126,8 +126,14 @@ pub fn resolve_command(program: &str) -> Option<PathBuf> {
     find_program(program, &path_dirs())
 }
 
-/// Directories of the current `PATH`, in order.
+/// Directories of the current `PATH`, in order. When a test
+/// set a path override, only those directories are returned
+/// (see `set_test_path_override`); otherwise the test-only
+/// prepend comes first, then the real `PATH`.
 pub fn path_dirs() -> Vec<PathBuf> {
+    if let Some(dirs) = TEST_PATH_OVERRIDE.lock().unwrap().clone() {
+        return dirs;
+    }
     let mut dirs = Vec::new();
     dirs.extend(TEST_PATH_PREPEND.lock().unwrap().iter().cloned());
     dirs.extend(
@@ -159,12 +165,28 @@ pub fn path_dirs() -> Vec<PathBuf> {
 /// behavior is unchanged.
 static TEST_PATH_PREPEND: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
+/// Test-only directories that REPLACE the real `PATH` in
+/// `path_dirs`, for tests that must simulate a missing program:
+/// the prepend above cannot hide a binary the machine really
+/// has (the sandbox ships a real `ip`, so a shim without one
+/// still resolves it). Same shape and same caveats as the
+/// prepend: mutex-guarded, no environment is mutated, empty
+/// by default so production behavior is unchanged, and the
+/// shim tests hold their lock while it is set. A test that
+/// sets it must clear it (the `Shims` drop does), or a later
+/// test would fail to find its binaries.
+static TEST_PATH_OVERRIDE: std::sync::Mutex<Option<Vec<PathBuf>>> = std::sync::Mutex::new(None);
+
 pub fn set_test_path_prepend(dirs: Vec<PathBuf>) {
     *TEST_PATH_PREPEND.lock().unwrap() = dirs;
 }
 
 pub fn clear_test_path_prepend() {
     TEST_PATH_PREPEND.lock().unwrap().clear();
+}
+
+pub fn set_test_path_override(dirs: Option<Vec<PathBuf>>) {
+    *TEST_PATH_OVERRIDE.lock().unwrap() = dirs;
 }
 
 /// Extract the first semver-looking token (`major.minor` or

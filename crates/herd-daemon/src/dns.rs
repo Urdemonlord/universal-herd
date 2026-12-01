@@ -736,10 +736,13 @@ pub fn set_test_networkd_dir(dir: Option<std::path::PathBuf>) {
     *TEST_NETWORKD_DIR.lock().unwrap() = dir;
 }
 
-/// Hand the herd-dns dummy link to systemd-networkd, so
-/// resolved assigns it a DNS scope and actually routes `*.test`
-/// to the daemon. Writes the unit, then `networkctl reload` so
-/// networkd picks it up for the link that already exists.
+/// Hand the herd-dns dummy link to systemd-networkd, so the
+/// address and the DNS/Domains settings stay applied when
+/// networkd takes over the link. (The DNS scope itself comes
+/// from the link's global-scope address, with or without
+/// networkd; see `docs/daemon-dns-pr2.md`.) Writes the unit,
+/// then `networkctl reload` so networkd picks it up for the
+/// link that already exists.
 ///
 /// Best effort only, and the returned note says which outcome
 /// happened: when networkd is not there (no `networkctl`, no
@@ -758,15 +761,52 @@ fn manage_dummy_link_with_networkd() -> String {
     }
     let dir = networkd_dir();
     let path = dir.join(NETWORKD_FILE);
+    // Write the complete unit to a temporary file in the same
+    // directory first, then rename it over the destination, so
+    // a concurrent `networkctl reload` never reads a truncated
+    // or empty unit (systemd treats an empty `.network` file
+    // as masked). The rename is atomic on the same filesystem,
+    // and a failed write or rename leaves the previous unit in
+    // place. The error string is unchanged from the direct
+    // write it replaces.
+    let temp = dir.join(format!(".{NETWORKD_FILE}.tmp-{}", std::process::id()));
     if let Err(error) =
-        std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, NETWORKD_CONTENTS))
+        std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&temp, NETWORKD_CONTENTS))
     {
+        let _ = std::fs::remove_file(&temp);
+        return format!("networkd unit not written ({error}); registration is resolvectl-only");
+    }
+    if let Err(error) = std::fs::rename(&temp, &path) {
+        let _ = std::fs::remove_file(&temp);
         return format!("networkd unit not written ({error}); registration is resolvectl-only");
     }
     match run_command("networkctl", &["reload"]) {
         Ok(_) => format!("networkd manages {DUMMY_LINK} via {}", path.display()),
         Err(error) => format!("networkd reload failed ({error}); registration is resolvectl-only"),
     }
+}
+
+/// Whether the networkd unit Herd wrote for herd-dns is present
+/// with the contents install would write: the signal that a
+/// previous install already handed the link to networkd, so the
+/// resolvectl setters would be refused ("Link herd-dns is
+/// managed"). A missing, unreadable, or different unit is not
+/// current, and install takes the resolvectl path as before.
+#[cfg(target_os = "linux")]
+fn networkd_unit_is_current() -> bool {
+    let path = networkd_dir().join(NETWORKD_FILE);
+    // Only a regular file Herd wrote can be current: a symlink
+    // (or anything else) at the path is foreign, and reading
+    // through one is unbounded (a link to /dev/full never ends,
+    // so `read_to_string` would grow forever). The length check
+    // bounds the read that follows.
+    let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if !metadata.is_file() || metadata.len() != NETWORKD_CONTENTS.len() as u64 {
+        return false;
+    }
+    std::fs::read_to_string(path).map(|contents| contents == NETWORKD_CONTENTS).unwrap_or(false)
 }
 
 /// Stop networkd managing the herd-dns dummy link: remove the
@@ -866,7 +906,10 @@ fn assign_dummy_link_address() -> Result<(), String> {
 /// string describes what happened to the link, for the uninstall
 /// detail. When `ip` is not installed the inert link, if any,
 /// is left in place and the detail says so, instead of failing
-/// an uninstall whose registration is already gone.
+/// an uninstall whose registration is already gone. A failed
+/// link query is not proof of absence either: only the
+/// iproute2 "does not exist" signal confirms it (see
+/// `link_query_reports_absent`), any other failure is reported.
 #[cfg(target_os = "linux")]
 fn remove_dummy_link() -> Result<String, String> {
     if find_program("ip", &path_dirs()).is_none() {
@@ -875,8 +918,14 @@ fn remove_dummy_link() -> Result<String, String> {
                 .into(),
         );
     }
-    if run_command("ip", &["link", "show", DUMMY_LINK]).is_err() {
-        return Ok("herd-dns dummy link already absent".into());
+    match run_command("ip", &["link", "show", DUMMY_LINK]) {
+        Ok(_) => {}
+        Err(error) if link_query_reports_absent(&error) => {
+            return Ok("herd-dns dummy link already absent".into());
+        }
+        Err(error) => {
+            return Err(format!("cannot check whether the {DUMMY_LINK} link exists: {error}"));
+        }
     }
     run_command("ip", &["link", "del", DUMMY_LINK]).map_err(|error| {
         format!(
@@ -935,6 +984,25 @@ pub fn install_resolver() -> Result<(ResolverMethod, String), String> {
                 .into());
         }
         ensure_dummy_link()?;
+        // A link networkd already manages refuses the
+        // resolvectl setters ("Link herd-dns is managed",
+        // resolved-link-bus.c: `verify_unmanaged_link`): on a
+        // second install, refresh the networkd unit and verify
+        // instead of setting via resolvectl. The unit Herd
+        // wrote is the signal (see `networkd_unit_is_current`).
+        // If the managed path verifies nothing (stale unit: the
+        // link was recreated by hand, networkd is not running,
+        // ...), fall through to the setters, which either
+        // register the link or fail loudly.
+        if networkd_unit_is_current() {
+            let networkd_note = manage_dummy_link_with_networkd();
+            if verify_resolver_registration().is_ok() {
+                return Ok((
+                    ResolverMethod::Resolvectl,
+                    format!("link already managed by networkd; refreshed unit; {networkd_note}"),
+                ));
+            }
+        }
         run_command("resolvectl", &["dns", DUMMY_LINK, "127.0.0.1"]).map_err(|error| {
             format!(
                 "{error}. Registration needs privilege: run as root, or run \
@@ -1097,12 +1165,46 @@ pub fn uninstall_resolver() -> Result<(ResolverMethod, String), String> {
             }
         }
         let networkd_note = unmanage_dummy_link_with_networkd();
-        run_command("resolvectl", &["revert", DUMMY_LINK]).map_err(|error| {
-            format!(
+        if let Err(error) = run_command("resolvectl", &["revert", DUMMY_LINK]) {
+            // A link networkd still manages refuses revert
+            // ("Link herd-dns is managed", resolved-link-bus.c:
+            // `bus_link_method_revert` calls
+            // `verify_unmanaged_link` first): deleting the link
+            // drops the registration with it, so removal still
+            // completes the uninstall instead of leaving the
+            // registration behind. Any other revert failure is
+            // reported as before.
+            if error.contains("is managed") {
+                // The revert already failed, so deleting the
+                // link is the only path that can drop the
+                // registration: success here must mean the link
+                // was actually deleted or confirmed absent. A
+                // missing `ip` binary leaves the link (and its
+                // registration) in place, so that is an error
+                // here, not the "left in place" success the
+                // normal path reports after revert already
+                // removed the registration.
+                if find_program("ip", &path_dirs()).is_none() {
+                    return Err(format!(
+                        "{error}; then link removal failed: `ip` (iproute2) is not installed, \
+                        so the managed link could not be deleted and the registration may still be in place"
+                    ));
+                }
+                let link_note = remove_dummy_link().map_err(|link_error| {
+                    format!("{error}; then link removal failed: {link_error}")
+                })?;
+                return Ok((
+                    ResolverMethod::Resolvectl,
+                    format!(
+                        "resolvectl revert skipped (link still managed by networkd); {networkd_note}; {link_note}"
+                    ),
+                ));
+            }
+            return Err(format!(
                 "{error}. Uninstall needs privilege: run as root, or run \
                 `sudo resolvectl revert {DUMMY_LINK}` yourself"
-            )
-        })?;
+            ));
+        }
         let link_note = remove_dummy_link()?;
         Ok((
             ResolverMethod::Resolvectl,
@@ -2050,7 +2152,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     mod resolver_shim_tests {
         use super::*;
-        use crate::runtimes::{clear_test_path_prepend, set_test_path_prepend};
+        use crate::runtimes::{
+            clear_test_path_prepend, set_test_path_override, set_test_path_prepend,
+        };
         use std::os::unix::fs::PermissionsExt;
         use std::sync::Mutex;
 
@@ -2161,6 +2265,76 @@ mod tests {
                 shims
             }
 
+            /// A shim whose `resolvectl` setters refuse a managed
+            /// link ("Link herd-dns is managed"), as systemd does
+            /// once networkd owns it, and whose networkd unit is
+            /// already in place with the contents install would
+            /// write: a second install over a networkd-managed
+            /// link. The address is already on the link (networkd
+            /// put it there), so `ip addr add` answers "File
+            /// exists" as it would on a real managed link.
+            fn new_with_managed_link() -> Self {
+                let shims = Self::new_inner(true, None);
+                std::fs::write(shims.dir.join("managed"), "").unwrap();
+                std::fs::write(shims.dir.join("addr-exists"), "").unwrap();
+                let unit_dir = shims.dir.join("networkd");
+                std::fs::create_dir_all(&unit_dir).unwrap();
+                std::fs::write(unit_dir.join(NETWORKD_FILE), NETWORKD_CONTENTS).unwrap();
+                shims
+            }
+
+            /// A shim whose `networkctl reload` fails (networkd
+            /// not reachable) and whose `resolvectl revert`
+            /// refuses a managed link: uninstall must still
+            /// delete the link instead of leaving the
+            /// registration behind.
+            fn new_with_managed_revert() -> Self {
+                let shims = Self::new_inner(true, None);
+                std::fs::write(shims.dir.join("managed"), "").unwrap();
+                std::fs::write(shims.dir.join("networkctl-fails"), "").unwrap();
+                let unit_dir = shims.dir.join("networkd");
+                std::fs::create_dir_all(&unit_dir).unwrap();
+                std::fs::write(unit_dir.join(NETWORKD_FILE), NETWORKD_CONTENTS).unwrap();
+                shims
+            }
+
+            /// A managed-revert shim whose `ip` binary is
+            /// missing entirely: the F6 fallback cannot delete
+            /// the link, so uninstall must fail instead of
+            /// reporting success. The sandbox ships a real
+            /// `ip`, so removing the fake alone would still
+            /// resolve it; the PATH override hides the whole
+            /// system PATH and leaves only the shim dir visible.
+            fn new_with_managed_revert_no_ip() -> Self {
+                let shims = Self::new_with_managed_revert();
+                std::fs::remove_file(shims.dir.join("ip")).unwrap();
+                clear_test_path_prepend();
+                set_test_path_override(Some(vec![shims.dir.clone()]));
+                shims
+            }
+
+            /// Plain shims without an `ip` binary at all: the
+            /// normal uninstall path, where revert already
+            /// removed the registration, must still succeed and
+            /// say the link was left in place.
+            fn new_without_ip() -> Self {
+                let shims = Self::new_inner(false, None);
+                std::fs::remove_file(shims.dir.join("ip")).unwrap();
+                clear_test_path_prepend();
+                set_test_path_override(Some(vec![shims.dir.clone()]));
+                shims
+            }
+
+            /// A shim whose `resolvectl` queries answer nothing
+            /// until a setter ran: the registration is not
+            /// visible back yet, so a managed-path verify fails
+            /// and install must fall back to the setters.
+            fn new_with_gated_verify() -> Self {
+                let shims = Self::new_inner(true, None);
+                std::fs::write(shims.dir.join("set-marks-verify"), "").unwrap();
+                shims
+            }
+
             /// A shim whose `ip link show` fails with an error
             /// that is not the missing-device signal (a netlink
             /// error, no permission, ...).
@@ -2205,7 +2379,16 @@ mod tests {
                     dir.join("resolvectl"),
                     format!(
                         "#!/bin/sh\necho \"resolvectl $*\" >> \"{log}\"\n\
-                        if [ ! -f \"{dir}/bad-verify\" ]; then\n  \
+                        if [ -f \"{dir}/managed\" ]; then\n  \
+                        if [ \"$1\" = dns ] && [ $# -eq 3 ]; then echo 'Link herd-dns is managed.' >&2; exit 1; fi\n  \
+                        if [ \"$1\" = domain ] && [ $# -eq 3 ]; then echo 'Link herd-dns is managed.' >&2; exit 1; fi\n  \
+                        if [ \"$1\" = revert ]; then echo 'Link herd-dns is managed.' >&2; exit 1; fi\nfi\n\
+                        if [ \"$1\" = dns ] && [ $# -eq 3 ]; then touch \"{dir}/set-done\"; fi\n\
+                        if [ \"$1\" = domain ] && [ $# -eq 3 ]; then touch \"{dir}/set-done\"; fi\n\
+                        verified=1\n\
+                        if [ -f \"{dir}/bad-verify\" ]; then verified=0; fi\n\
+                        if [ -f \"{dir}/set-marks-verify\" ] && [ ! -f \"{dir}/set-done\" ]; then verified=0; fi\n\
+                        if [ \"$verified\" = 1 ]; then\n  \
                         if [ \"$1\" = dns ] && [ $# -eq 2 ]; then echo \"Link 2 (herd-dns): 127.0.0.1\"; fi\n  \
                         if [ \"$1\" = domain ] && [ $# -eq 2 ]; then echo \"Link 2 (herd-dns): ~test\"; fi\nfi\n\
                         exit 0\n",
@@ -2247,6 +2430,7 @@ mod tests {
         impl Drop for Shims {
             fn drop(&mut self) {
                 clear_test_path_prepend();
+                set_test_path_override(None);
                 set_test_networkd_dir(None);
                 let _ = std::fs::remove_dir_all(&self.dir);
             }
@@ -2379,6 +2563,91 @@ mod tests {
         }
 
         #[test]
+        fn install_publishes_the_networkd_unit_atomically() {
+            // The unit path is a symlink to /dev/full: writing
+            // through it fails (ENOSPC), so a truncate-in-place
+            // publish leaves no usable unit, while a
+            // write-to-temp-then-rename publish replaces the
+            // symlink with the complete unit.
+            let shims = Shims::new(false);
+            let unit_dir = shims.dir.join("networkd");
+            std::fs::create_dir_all(&unit_dir).unwrap();
+            std::os::unix::fs::symlink("/dev/full", unit_dir.join(NETWORKD_FILE)).unwrap();
+            let (method, detail) = install_resolver().expect("install with shims");
+            assert_eq!(method, ResolverMethod::Resolvectl);
+            assert!(detail.contains("networkd manages herd-dns"), "{detail}");
+            let unit = unit_dir.join(NETWORKD_FILE);
+            assert!(!unit.is_symlink(), "unit must be a real file after the atomic publish");
+            assert_eq!(std::fs::read_to_string(&unit).unwrap(), NETWORKD_CONTENTS);
+            // No temp file is left behind in the networkd dir.
+            let leftovers: Vec<_> = std::fs::read_dir(&unit_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name != NETWORKD_FILE)
+                .collect();
+            assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+        }
+
+        #[test]
+        fn install_succeeds_when_the_link_is_already_networkd_managed() {
+            // A second install after networkd took over the link:
+            // the resolvectl setters refuse a managed link
+            // ("Link herd-dns is managed", resolved-link-bus.c:
+            // `verify_unmanaged_link`), so install must refresh
+            // the networkd unit and verify instead of calling
+            // the setters at all.
+            let shims = Shims::new_with_managed_link();
+            let (method, detail) = install_resolver().expect("install on a managed link");
+            assert_eq!(method, ResolverMethod::Resolvectl);
+            assert_eq!(
+                shims.calls(),
+                [
+                    "ip link show herd-dns",
+                    "ip link set herd-dns up",
+                    "ip addr add 10.254.254.1/32 dev herd-dns",
+                    "networkctl reload",
+                    "resolvectl dns herd-dns",
+                    "resolvectl domain herd-dns",
+                ]
+            );
+            assert!(detail.contains("already managed by networkd"), "{detail}");
+            let unit = shims.dir.join("networkd").join(NETWORKD_FILE);
+            assert_eq!(std::fs::read_to_string(&unit).unwrap(), NETWORKD_CONTENTS);
+        }
+
+        #[test]
+        fn install_falls_back_to_resolvectl_when_the_managed_unit_is_stale() {
+            // The unit is there but the registration is not
+            // visible back (networkd not running, link recreated
+            // by hand, ...): the managed path verifies nothing,
+            // so install must fall back to the resolvectl
+            // setters instead of failing.
+            let shims = Shims::new_with_gated_verify();
+            let unit_dir = shims.dir.join("networkd");
+            std::fs::create_dir_all(&unit_dir).unwrap();
+            std::fs::write(unit_dir.join(NETWORKD_FILE), NETWORKD_CONTENTS).unwrap();
+            let (method, detail) = install_resolver().expect("install with a stale unit");
+            assert_eq!(method, ResolverMethod::Resolvectl);
+            assert_eq!(
+                shims.calls(),
+                [
+                    "ip link show herd-dns",
+                    "ip link set herd-dns up",
+                    "ip addr add 10.254.254.1/32 dev herd-dns",
+                    "networkctl reload",
+                    "resolvectl dns herd-dns",
+                    "resolvectl domain herd-dns",
+                    "resolvectl dns herd-dns 127.0.0.1",
+                    "resolvectl domain herd-dns ~test",
+                    "resolvectl dns herd-dns",
+                    "resolvectl domain herd-dns",
+                    "networkctl reload",
+                ]
+            );
+            assert!(detail.contains("resolvectl dns herd-dns 127.0.0.1"), "{detail}");
+        }
+
+        #[test]
         fn uninstall_removes_the_networkd_unit() {
             // A previous install left the unit behind; uninstall
             // removes it and reloads so networkd releases the
@@ -2420,6 +2689,73 @@ mod tests {
                 ]
             );
             assert!(detail.contains("herd-dns"), "{detail}");
+        }
+
+        #[test]
+        fn uninstall_still_removes_the_link_when_revert_refuses_a_managed_link() {
+            // networkd still manages the link (networkctl is
+            // gone, so the release reload never ran) and
+            // `resolvectl revert` refuses a managed link ("Link
+            // herd-dns is managed", resolved-link-bus.c:
+            // `bus_link_method_revert` calls
+            // `verify_unmanaged_link` first): deleting the link
+            // drops the registration with it, so uninstall must
+            // still remove the link instead of leaving the
+            // registration behind.
+            let shims = Shims::new_with_managed_revert();
+            let (method, detail) = uninstall_resolver().expect("uninstall with a managed link");
+            assert_eq!(method, ResolverMethod::Resolvectl);
+            assert_eq!(
+                shims.calls(),
+                [
+                    "ip link show herd-dns",
+                    "networkctl reload",
+                    "resolvectl revert herd-dns",
+                    "ip link show herd-dns",
+                    "ip link del herd-dns",
+                ]
+            );
+            assert!(detail.contains("managed"), "{detail}");
+            assert!(detail.contains("removed the herd-dns dummy link"), "{detail}");
+        }
+
+        #[test]
+        fn uninstall_reports_failure_when_ip_is_missing_on_a_managed_link() {
+            // The F6 fallback is the only path that can drop
+            // the registration once revert refused a managed
+            // link. With no `ip` binary the link cannot be
+            // deleted, so uninstall must fail with both errors
+            // instead of reporting success while the
+            // registration is live (CodeRabbit PR #21).
+            let shims = Shims::new_with_managed_revert_no_ip();
+            let error = uninstall_resolver().expect_err("uninstall without ip on a managed link");
+            assert!(error.contains("is managed"), "{error}");
+            assert!(error.contains("iproute2"), "{error}");
+            assert_eq!(shims.calls(), ["networkctl reload", "resolvectl revert herd-dns"]);
+        }
+
+        #[test]
+        fn remove_dummy_link_propagates_an_inconclusive_link_query() {
+            // A failed `ip link show` is not proof the link is
+            // gone (same distinction as the uninstall
+            // pre-check): a netlink error must surface instead
+            // of a false "already absent" (CodeRabbit PR #21).
+            let _shims = Shims::new_with_link_error("RTNETLINK answers: Operation not permitted");
+            let error = remove_dummy_link().expect_err("link query must not read as absence");
+            assert!(error.contains("Operation not permitted"), "{error}");
+        }
+
+        #[test]
+        fn uninstall_succeeds_without_ip_once_revert_removed_the_registration() {
+            // Guard for the F6 fix: the "left in place"
+            // outcome stays a success on the normal path,
+            // where revert already removed the registration
+            // and the inert link is harmless.
+            let shims = Shims::new_without_ip();
+            let (method, detail) = uninstall_resolver().expect("uninstall without ip");
+            assert_eq!(method, ResolverMethod::Resolvectl);
+            assert_eq!(shims.calls(), ["resolvectl revert herd-dns"]);
+            assert!(detail.contains("left in place"), "{detail}");
         }
 
         #[test]

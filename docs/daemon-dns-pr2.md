@@ -124,6 +124,11 @@ a private one with global scope, 10.254.254.1/32; the earlier
 127.0.0.2/8 had scope host and was never counted (live-verify
 dry-runs 5-6). 10.254.254.1 has no listener and the link
 carries no traffic; the address only satisfies the scope gate.
+networkd is not a prerequisite for that scope: an unmanaged link
+with carrier and a global-scope address gets a DNS scope too
+(`link_relevant` skips the managed check for unmanaged links).
+networkd only keeps the address and the DNS/Domains settings
+applied once it takes over the link, so they are not stripped.
 The link is then handed to systemd-networkd with
 a unit at `/run/systemd/network/10-herd-dns.network`
 (`[Match] Name=herd-dns`, `[Network] DNS=127.0.0.1`,
@@ -169,7 +174,10 @@ then `resolvectl revert herd-dns` and `ip link del herd-dns`
 link drops its 10.254.254.1/32 address with it, so uninstall
 removes nothing else; a link deleted by hand leaves the unit
 behind, and the already-absent path drops that file too, with
-no reload since there is no link to release), macOS removes
+no reload since there is no link to release). If revert is
+refused because networkd still manages the link, uninstall
+deletes the link instead, which drops the registration with
+it. macOS removes
 `/etc/resolver/test`, Windows removes the Herd NRPT rule.
 Returns `{"installed": false, "method": "resolvectl",
 "detail": "..."}`. Idempotent: a missing registration is not
