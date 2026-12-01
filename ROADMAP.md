@@ -4,6 +4,10 @@ Items marked **Diputuskan** come from Arya's recorded decisions. Items marked
 **Usulan** are my proposal, not decided. Nothing here is a promise;
 versions move when the work is actually done and verified.
 
+The four Laravel Herd parity items (park folder, runtime provisioning,
+managed databases, dump viewer) came from a 1 Dec 2026 gap analysis
+against Laravel Herd, not from the original G-feature plan.
+
 ## Where v0.1.0 stands
 
 v0.1.0 (1 Dec 2026) is the foundation: daemon, CLI,
@@ -24,9 +28,12 @@ laptop. The project stays open source (MIT) and follows Pakem
   machine with networkd.
 - Install the Windows MSI on a real laptop and click through the
   desktop, including the create-service form. **Usulan**, never done.
-- Refresh README.md, which is stale since PR #5. **Usulan**.
+- Refresh README.md. Done in PR #24 (merged 1 Dec 2026).
 - Decide the `resolver_registered` false positive (reports "yes" while
   `system_resolves` is "no"). **Usulan**, needs Arya's call.
+- Park folder auto-serve: every project inside a parked folder is served
+  automatically as folder-name.test (Laravel Herd ~/Herd behavior).
+  **Usulan**, today Herd needs scan + link per project.
 
 ## v0.3.0 (usulan: close the daily-use gaps)
 
@@ -38,12 +45,20 @@ laptop. The project stays open source (MIT) and follows Pakem
   artifacts attached. **Usulan**, no release workflow exists today.
 - Code-sign the Windows installers to remove the SmartScreen warning.
   **Usulan**, needs a certificate, never discussed with Arya.
+- Runtime provisioning: install + per-site switch for PHP/Node/etc.
+  (Laravel Herd parity: Herd bundles PHP 7.4-8.5, per-site pin via
+  isolate). **Usulan**, today runtimes install covers Rust via rustup,
+  Node is only detected, and pin is CLI-only.
+- Managed database services: download + manage MySQL, PostgreSQL, Redis
+  as named services (Herd Pro parity). **Usulan**, today services only
+  run binaries that already exist on the machine.
 
 ## v0.4.0 (usulan: the remaining G-features)
 
 - Mail (G6) and share (G7). **Usulan**, planned features, never built.
 - Dark theme. **Usulan**, never built.
 - Runtime pin UI (pin is CLI-only today). **Usulan**, never built.
+- Dump viewer for dump()/dd() output. **Usulan**, never built.
 
 ## Later (usulan, no version attached)
 
