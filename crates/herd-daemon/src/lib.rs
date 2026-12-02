@@ -1899,6 +1899,23 @@ mod tests {
         );
     }
 
+    /// A corrupt database is an internal state error (-32010),
+    /// not invalid params (-32602): the client sent a valid
+    /// request, the server's own persisted state is broken.
+    /// `validate_schema` returns `StateError::Db`; this pins
+    /// the mapping end of that chain (the variant end is pinned
+    /// by the state tests asserting `StateError::Db`).
+    #[test]
+    fn state_error_maps_db_to_internal_error() {
+        let id = json!(1);
+        let response = state_error(id.clone(), StateError::Db("state database is corrupt".into()));
+        let error = response.error.expect("a Db error must produce an error response");
+        assert_eq!(error.code, -32010, "{}", error.message);
+        let response = state_error(id, StateError::Invalid("bad input".into()));
+        let error = response.error.expect("an Invalid error must produce an error response");
+        assert_eq!(error.code, -32602, "{}", error.message);
+    }
+
     /// A present but non-string `version` is a -32602 type error,
     /// not an omission: `"version": 185` must not silently pin
     /// no version (`projects.set_runtime`) or install the

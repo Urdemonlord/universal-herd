@@ -766,7 +766,7 @@ fn validate_schema(conn: &Connection) -> StateResult<()> {
         .filter(|table| !present.iter().any(|name| name == table))
         .collect();
     if !missing.is_empty() {
-        return Err(invalid(format!(
+        return Err(StateError::Db(format!(
             "state database is corrupt: missing table(s) {}; refusing to load",
             missing.join(", ")
         )));
@@ -776,10 +776,10 @@ fn validate_schema(conn: &Connection) -> StateResult<()> {
         .optional()?;
     match version.as_deref() {
         Some("1") => Ok(()),
-        Some(other) => Err(invalid(format!(
+        Some(other) => Err(StateError::Db(format!(
             "unsupported state schema version {other} (expected {SCHEMA_VERSION}); refusing to load"
         ))),
-        None => Err(invalid(
+        None => Err(StateError::Db(
             "state database is corrupt: schema version is missing; refusing to load".to_string(),
         )),
     }
@@ -1391,7 +1391,10 @@ mod tests {
         conn.execute("UPDATE meta SET value = '99' WHERE key = 'schema_version'", []).unwrap();
         drop(conn);
         let before = fs::read(dir.join(STATE_FILE)).unwrap();
-        assert!(StateStore::load(&dir).is_err());
+        let err = StateStore::load(&dir).expect_err("load must reject an unknown schema version");
+        // A corrupt schema is an internal state error (-32010),
+        // not invalid params: the client sent a valid request.
+        assert!(matches!(err, StateError::Db(_)), "unexpected error variant: {err}");
         // Validation runs only SELECTs: the rejected database is
         // left byte-identical, not modified before its version
         // was rejected.
@@ -1552,7 +1555,10 @@ mod tests {
         // initialize as empty.
         let dir = tmp_dir("sqlite-zero-byte");
         fs::write(dir.join(STATE_FILE), b"").unwrap();
-        assert!(StateStore::load(&dir).is_err());
+        let err = StateStore::load(&dir).expect_err("load must reject a zero-byte database");
+        // A corrupt schema is an internal state error (-32010),
+        // not invalid params: the client sent a valid request.
+        assert!(matches!(err, StateError::Db(_)), "unexpected error variant: {err}");
         assert_eq!(fs::read(dir.join(STATE_FILE)).unwrap().len(), 0);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1572,6 +1578,9 @@ mod tests {
         drop(conn);
         let err = StateStore::load(&dir).expect_err("load must reject a database missing a table");
         assert!(err.to_string().contains("services"), "unexpected error: {err}");
+        // The rejection is an internal state error (-32010),
+        // not invalid params: the database itself is corrupt.
+        assert!(matches!(err, StateError::Db(_)), "unexpected error variant: {err}");
         // The table is still missing: load did not repair it.
         let conn = rusqlite::Connection::open(dir.join(STATE_FILE)).unwrap();
         let count: i64 = conn
