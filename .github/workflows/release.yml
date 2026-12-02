@@ -212,46 +212,72 @@ jobs:
             exit 1
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-      - name: Reject a tag pointing at another commit
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ steps.tag.outputs.tag }}
-        run: |
-          # gh ignores --target for a tag that already exists
-          # (gh release create manual: --target only applies when
-          # the tag is created), so a dispatch to an existing tag
-          # would attach this run's artifacts to a release pointing
-          # at another commit. Fail loudly instead. A tag already
-          # pointing at this run's commit is fine (idempotent
-          # re-run after a failed release creation).
-          if ! REF_JSON=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" 2>&1); then
-            if printf '%s' "$REF_JSON" | grep -q 'HTTP 404'; then
-              echo "tag $TAG does not exist yet; gh will create it at this commit."
-              exit 0
-            fi
-            echo "failed to check tag $TAG:" >&2
-            printf '%s\n' "$REF_JSON" >&2
-            exit 1
-          fi
-          TYPE=$(printf '%s' "$REF_JSON" | jq -r '.object.type')
-          SHA=$(printf '%s' "$REF_JSON" | jq -r '.object.sha')
-          if [ "$TYPE" = "tag" ]; then
-            # Annotated tag: the ref points at a tag object, follow
-            # it to the commit it points at (GET /git/tags/:sha).
-            SHA=$(gh api "repos/$GH_REPO/git/tags/$SHA" --jq '.object.sha')
-          fi
-          if [ "$SHA" != "$GITHUB_SHA" ]; then
-            echo "tag $TAG already points at $SHA, not this run's commit $GITHUB_SHA; refusing to attach these artifacts to it." >&2
-            exit 1
-          fi
-          echo "tag $TAG already points at this commit; re-run is safe."
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
         with:
           pattern: herd-*
           merge-multiple: true
           path: release-assets
+      - name: Create or verify the release tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          # Claim the tag at this run's commit immediately before
+          # the draft is created. The check must live here, not at
+          # the start of the job: between an early check and the
+          # draft step (artifact download takes minutes) someone
+          # could push the tag at another commit, and gh ignores
+          # --target for a tag that already exists (gh release
+          # create manual: --target only applies when the tag is
+          # created), so the draft would point at that commit while
+          # holding this run's artifacts. POST /git/refs is
+          # create-only (422 "Reference already exists" when the
+          # ref exists), so creating the tag here closes that
+          # window; if it already exists, resolve it and stop
+          # unless it points at this run's commit.
+          resolve_tag_commit() {
+            # Follow the tag ref to the commit it points at,
+            # peeling annotated tags one level at a time (a tag
+            # may point at another tag). Bounded so pathological
+            # data cannot loop forever. Prints the commit SHA.
+            local ref_json type sha tag_json i
+            ref_json=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" 2>&1) || return 1
+            type=$(printf '%s' "$ref_json" | jq -r '.object.type') || return 1
+            sha=$(printf '%s' "$ref_json" | jq -r '.object.sha') || return 1
+            i=0
+            while [ "$type" = "tag" ]; do
+              i=$((i + 1))
+              if [ "$i" -gt 10 ]; then
+                echo "tag $TAG dereferences more than 10 levels; refusing." >&2
+                return 1
+              fi
+              tag_json=$(gh api "repos/$GH_REPO/git/tags/$sha" 2>&1) || return 1
+              type=$(printf '%s' "$tag_json" | jq -r '.object.type') || return 1
+              sha=$(printf '%s' "$tag_json" | jq -r '.object.sha') || return 1
+            done
+            if [ "$type" != "commit" ]; then
+              echo "tag $TAG resolves to a $type, not a commit; refusing." >&2
+              return 1
+            fi
+            printf '%s' "$sha"
+          }
+          if CREATE_OUT=$(gh api "repos/$GH_REPO/git/refs" -X POST -f "ref=refs/tags/$TAG" -f "sha=$GITHUB_SHA" 2>&1); then
+            echo "created tag $TAG at this run's commit."
+          elif printf '%s' "$CREATE_OUT" | grep -q 'Reference already exists'; then
+            echo "tag $TAG already exists; checking it points at this run's commit."
+            EXISTING_SHA=$(resolve_tag_commit) || exit 1
+            if [ "$EXISTING_SHA" != "$GITHUB_SHA" ]; then
+              echo "tag $TAG already points at $EXISTING_SHA, not this run's commit $GITHUB_SHA; refusing to attach these artifacts to it." >&2
+              exit 1
+            fi
+            echo "tag $TAG already points at this commit; re-run is safe."
+          else
+            echo "failed to create tag $TAG:" >&2
+            printf '%s\n' "$CREATE_OUT" >&2
+            exit 1
+          fi
       - name: Create draft release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -270,11 +296,10 @@ jobs:
             echo "Assets:"
             ls -1 release-assets | sed 's/^/- /'
           } > release-notes.md
-          # --target pins the tag to this run's commit when the tag
-          # does not exist yet (manual dispatch); the previous step
-          # already rejected a tag pointing at another commit, so
-          # reaching here with an existing tag means it points at
-          # this commit. If a release for this tag already exists,
+          # The previous step just created the tag at this run's
+          # commit, or verified an existing tag points at it, so
+          # --target (ignored for an existing tag) is consistent
+          # either way. If a release for this tag already exists,
           # this fails loudly instead of overwriting it: delete the
           # draft and re-run.
           gh release create "$TAG" --draft --title "$TAG" --target "${{ github.sha }}" --notes-file release-notes.md release-assets/*
