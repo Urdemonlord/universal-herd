@@ -27,6 +27,13 @@ on:
 # releaseName and releaseId to build without uploading to a release).
 jobs:
   build:
+    # Only contents: read: actions/checkout is the only step here
+    # that uses GITHUB_TOKEN, and it only reads the repo. The cache
+    # and artifact actions take no token input (their action.yml
+    # files define none) and authenticate with the runner-issued
+    # runtime token instead, so this does not break them.
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -82,11 +89,17 @@ jobs:
           cp target/release/herd apps/desktop/src-tauri/binaries/herd-${{ matrix.target }}
       - name: Build Tauri app
         uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           projectPath: apps/desktop
-          tauriScript: npx --yes @tauri-apps/cli@2
+          # Pinned to the exact CLI matching the locked tauri 2.13.0
+          # in apps/desktop/src-tauri/Cargo.lock (npm latest 2.13.0
+          # at the time of writing). A floating @2 would let the
+          # same source tag produce different artifacts over time.
+          # No GITHUB_TOKEN env: tauri-action only uses a token for
+          # its own release upload (src/index.ts: only when tagName
+          # or releaseId is set), and this workflow uploads with
+          # the gh CLI instead.
+          tauriScript: npx --yes @tauri-apps/cli@2.13.0
           args: ${{ matrix.args }}
       # upload-artifact stores every file as 0644, so executables
       # must be archived first: a tar preserves their modes.
@@ -176,20 +189,63 @@ jobs:
     steps:
       - name: Resolve release tag
         id: tag
+        env:
+          # Inputs arrive via env, not interpolated into the shell:
+          # GitHub substitutes ${{ }} expressions into run: text
+          # before the shell starts, so a crafted tag could inject
+          # commands before the v* check (security hardening guide,
+          # "Understanding the risk of script injections").
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
           else
-            TAG="${{ github.ref_name }}"
+            TAG="$REF_NAME"
           fi
-          case "$TAG" in
-            v*) ;;
-            *)
-              echo "release tag must start with 'v', got: $TAG" >&2
-              exit 1
-              ;;
-          esac
+          # Strict charset as well as the v* prefix: the tag flows
+          # into GITHUB_OUTPUT and gh release create, so reject
+          # anything that could smuggle a newline or shell syntax.
+          if ! [[ "$TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "release tag must look like v0.2.0, got: $TAG" >&2
+            exit 1
+          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - name: Reject a tag pointing at another commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          # gh ignores --target for a tag that already exists
+          # (gh release create manual: --target only applies when
+          # the tag is created), so a dispatch to an existing tag
+          # would attach this run's artifacts to a release pointing
+          # at another commit. Fail loudly instead. A tag already
+          # pointing at this run's commit is fine (idempotent
+          # re-run after a failed release creation).
+          if ! REF_JSON=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" 2>&1); then
+            if printf '%s' "$REF_JSON" | grep -q 'HTTP 404'; then
+              echo "tag $TAG does not exist yet; gh will create it at this commit."
+              exit 0
+            fi
+            echo "failed to check tag $TAG:" >&2
+            printf '%s\n' "$REF_JSON" >&2
+            exit 1
+          fi
+          TYPE=$(printf '%s' "$REF_JSON" | jq -r '.object.type')
+          SHA=$(printf '%s' "$REF_JSON" | jq -r '.object.sha')
+          if [ "$TYPE" = "tag" ]; then
+            # Annotated tag: the ref points at a tag object, follow
+            # it to the commit it points at (GET /git/tags/:sha).
+            SHA=$(gh api "repos/$GH_REPO/git/tags/$SHA" --jq '.object.sha')
+          fi
+          if [ "$SHA" != "$GITHUB_SHA" ]; then
+            echo "tag $TAG already points at $SHA, not this run's commit $GITHUB_SHA; refusing to attach these artifacts to it." >&2
+            exit 1
+          fi
+          echo "tag $TAG already points at this commit; re-run is safe."
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
         with:
@@ -199,6 +255,10 @@ jobs:
       - name: Create draft release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # No checkout in this job, so gh has no local repo to
+          # infer the repository from; GH_REPO supplies it
+          # (gh help environment).
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
           {
@@ -211,8 +271,10 @@ jobs:
             ls -1 release-assets | sed 's/^/- /'
           } > release-notes.md
           # --target pins the tag to this run's commit when the tag
-          # does not exist yet (manual dispatch); on a tag push the
-          # tag already exists and --target is ignored. If a release
-          # for this tag already exists, this fails loudly instead
-          # of overwriting it: delete the draft and re-run.
+          # does not exist yet (manual dispatch); the previous step
+          # already rejected a tag pointing at another commit, so
+          # reaching here with an existing tag means it points at
+          # this commit. If a release for this tag already exists,
+          # this fails loudly instead of overwriting it: delete the
+          # draft and re-run.
           gh release create "$TAG" --draft --title "$TAG" --target "${{ github.sha }}" --notes-file release-notes.md release-assets/*

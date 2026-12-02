@@ -51,15 +51,17 @@ laptop. The project stays open source (MIT) and follows Pakem
 - Linux and macOS installers from CI. **Usulan**, implemented:
   `.github/workflows/linux-macos.yml` builds `.deb` + `.AppImage`
   on `ubuntu-latest` and `.dmg` + `.app` on `macos-15` (PR #31),
-  uploaded as CI artifacts; the release workflow below now attaches
-  them to draft GitHub releases. Installers are unsigned, like
+  uploaded as CI artifacts; the release workflow below rebuilds
+  the same installers in its own run and attaches them to draft
+  GitHub releases. Installers are unsigned, like
   the Windows ones; signing is a separate item.
 - Release automation: tag pushes a draft GitHub release with CI
   artifacts attached. **Usulan**, implemented:
   `.github/workflows/release.yml` builds the Windows, Linux, and
   macOS installers plus the herd CLI in one run and creates a draft
   GitHub release with all of them attached on a `v*` tag push (manual
-  dispatch with a tag input also works, PR #32). No release has been
+  dispatch with a tag input is also supported but not yet run live,
+  PR #32). No release has been
   cut with it yet; the first real tag push is the live test.
 - Code-sign the Windows installers to remove the SmartScreen warning.
   **Usulan**, needs a certificate, never discussed with Arya.
