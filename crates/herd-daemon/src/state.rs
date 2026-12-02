@@ -430,7 +430,16 @@ impl StateStore {
     /// caller told the operation failed never observes its effects.
     /// The database file is created mode 0600 on Unix, like
     /// `daemon.token`.
+    ///
+    /// A first save publishes through a temporary file instead:
+    /// if schema creation or the write fails, no partial
+    /// `state.db` is left behind for validation to reject on
+    /// every later retry and restart. A database that already
+    /// exists is rewritten in place.
     pub fn save(&self) -> StateResult<()> {
+        if !self.path.exists() {
+            return self.save_new_via_temp();
+        }
         let (mut conn, created) = open_connection(&self.path)?;
         write_state(&mut conn, &self.state, created)
     }
@@ -440,10 +449,12 @@ impl StateStore {
     /// transaction commits, so a failed or interrupted migration
     /// never leaves a database behind: the next load retries from
     /// the intact JSON instead of finding an empty database that
-    /// shadows it. The temporary file is removed on failure
-    /// (best-effort); a stale one from a crashed run is removed
-    /// before opening, since no live process can share this
-    /// process id.
+    /// shadows it. First saves use the same path, so a failure
+    /// during schema creation leaves no partial database for
+    /// validation to reject on every later retry. The temporary
+    /// file is removed on failure (best-effort); a stale one from
+    /// a crashed run is removed before opening, since no live
+    /// process can share this process id.
     fn save_new_via_temp(&self) -> StateResult<()> {
         let dir = self.path.parent().unwrap_or(Path::new("."));
         let temp_path = dir.join(format!("{STATE_FILE}.tmp.{}", std::process::id()));
@@ -1620,6 +1631,32 @@ mod tests {
         assert!(dir.join(STATE_FILE).exists());
         assert!(dir.join(MIGRATED_MARKER).exists());
         assert!(!temp_files_left(&dir));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_first_save_leaves_no_db_and_retries() {
+        // A first save that fails (here: the temporary path is
+        // blocked by a directory, so the temp database cannot be
+        // created) must not leave a partial state.db behind: the
+        // next save retries from scratch instead of hitting
+        // validation on a half-initialized file.
+        let dir = tmp_dir("sqlite-first-save-retry");
+        let mut store = StateStore::load(&dir).unwrap();
+        store.state = full_state();
+        let temp_path = dir.join(format!("{STATE_FILE}.tmp.{}", std::process::id()));
+        fs::create_dir(&temp_path).unwrap();
+        assert!(store.save().is_err());
+        assert!(!dir.join(STATE_FILE).exists());
+        fs::remove_dir(&temp_path).unwrap();
+        assert!(!temp_files_left(&dir));
+        store.save().unwrap();
+        assert!(dir.join(STATE_FILE).exists());
+        assert!(!temp_files_left(&dir));
+        let reloaded = StateStore::load(&dir).unwrap();
+        assert_eq!(reloaded.state.parked_paths, store.state.parked_paths);
+        assert_eq!(reloaded.state.links.len(), store.state.links.len());
+        assert_eq!(reloaded.state.services.len(), store.state.services.len());
         fs::remove_dir_all(dir).unwrap();
     }
 
