@@ -1,0 +1,218 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag for the draft release (for example v0.2.0). Created at this commit if it does not exist yet.'
+        required: true
+        type: string
+
+# A tag push does not trigger windows.yml or linux-macos.yml (they run
+# on pushes to main, pull requests, and manual dispatch), and workflow
+# artifacts only exist inside the run that uploaded them
+# (download-artifact v4 defaults to the current run; other runs need a
+# run-id plus a PAT), so this workflow builds all three platforms in
+# its own run and then creates the draft release from those artifacts.
+# The build steps intentionally mirror windows.yml and
+# linux-macos.yml; extracting a shared reusable workflow is a separate
+# refactor.
+#
+# tauri-action's own release upload is deliberately NOT used: it only
+# uploads the bundles it builds, not the herd CLI or the tarballs, and
+# three parallel jobs would race to find-or-create the same release.
+# The release is created exactly once, in the release job, with the
+# gh CLI (tauri-action README, "Tips and Caveats": omit tagName,
+# releaseName and releaseId to build without uploading to a release).
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            args: ''
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            # rpm is not in scope: deb + AppImage only (PR #31).
+            args: --bundles deb,appimage
+          - os: macos-15
+            # macos-15 runners are Apple Silicon; the app and the
+            # sidecar build for the host arch (aarch64-apple-darwin).
+            # No Intel build in this PR. No --bundles flag: the
+            # default builds the .dmg and the .app.
+            target: aarch64-apple-darwin
+            args: ''
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri -> target
+      - name: Install system dependencies (Linux)
+        if: runner.os == 'Linux'
+        # List from the tauri-action README: WebKitGTK is the
+        # WebView engine, the rest are tray/SVG/AppImage tooling.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils
+      - name: Install frontend dependencies
+        working-directory: apps/desktop/ui
+        run: npm ci
+      - name: Build herd CLI
+        run: cargo build --release --bin herd
+      - name: Stage herd as Tauri sidecar (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path apps/desktop/src-tauri/binaries
+          Copy-Item target/release/herd.exe apps/desktop/src-tauri/binaries/herd-${{ matrix.target }}.exe
+      - name: Stage herd as Tauri sidecar (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p apps/desktop/src-tauri/binaries
+          cp target/release/herd apps/desktop/src-tauri/binaries/herd-${{ matrix.target }}
+      - name: Build Tauri app
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/desktop
+          tauriScript: npx --yes @tauri-apps/cli@2
+          args: ${{ matrix.args }}
+      # upload-artifact stores every file as 0644, so executables
+      # must be archived first: a tar preserves their modes.
+      - name: Archive Linux CLI and AppImage
+        if: runner.os == 'Linux'
+        run: |
+          tar -czf herd-linux-cli.tar.gz -C target/release herd
+          for appimage in apps/desktop/src-tauri/target/release/bundle/appimage/*.AppImage; do
+            tar -czf "${appimage%.AppImage}.tar.gz" -C "$(dirname "$appimage")" "$(basename "$appimage")"
+          done
+      - name: Archive macOS CLI
+        if: runner.os == 'macOS'
+        run: tar -czf herd-macos-cli.tar.gz -C target/release herd
+      - name: Upload Windows MSI
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: herd-windows-msi
+          path: apps/desktop/src-tauri/target/release/bundle/msi/*.msi
+          if-no-files-found: error
+      - name: Upload Windows NSIS installer
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: herd-windows-nsis
+          path: apps/desktop/src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error
+      - name: Upload Windows CLI
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: herd-windows-cli
+          path: target/release/herd.exe
+          if-no-files-found: error
+      - name: Upload Linux .deb
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: herd-linux-deb
+          path: apps/desktop/src-tauri/target/release/bundle/deb/*.deb
+          if-no-files-found: error
+      - name: Upload Linux AppImage
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: herd-linux-appimage
+          path: apps/desktop/src-tauri/target/release/bundle/appimage/*.tar.gz
+          if-no-files-found: error
+      - name: Upload Linux CLI
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: herd-linux-cli
+          path: herd-linux-cli.tar.gz
+          if-no-files-found: error
+      - name: Upload macOS DMG
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: herd-macos-dmg
+          path: apps/desktop/src-tauri/target/release/bundle/dmg/*.dmg
+          if-no-files-found: error
+      - name: Upload macOS app
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: herd-macos-app
+          # tauri-action creates this archive beside the .app
+          # (src/index.ts, macOS branch), whether or not a
+          # release is uploaded; the bare .app directory would
+          # lose its executables' modes to upload-artifact.
+          path: apps/desktop/src-tauri/target/release/bundle/macos/*.app.tar.gz
+          if-no-files-found: error
+      - name: Upload macOS CLI
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: herd-macos-cli
+          path: herd-macos-cli.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve release tag
+        id: tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          case "$TAG" in
+            v*) ;;
+            *)
+              echo "release tag must start with 'v', got: $TAG" >&2
+              exit 1
+              ;;
+          esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: herd-*
+          merge-multiple: true
+          path: release-assets
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          {
+            echo "Draft release $TAG."
+            echo
+            echo "Installers for Windows, Linux, and macOS, plus the herd CLI for each platform."
+            echo "All installers are unsigned."
+            echo
+            echo "Assets:"
+            ls -1 release-assets | sed 's/^/- /'
+          } > release-notes.md
+          # --target pins the tag to this run's commit when the tag
+          # does not exist yet (manual dispatch); on a tag push the
+          # tag already exists and --target is ignored. If a release
+          # for this tag already exists, this fails loudly instead
+          # of overwriting it: delete the draft and re-run.
+          gh release create "$TAG" --draft --title "$TAG" --target "${{ github.sha }}" --notes-file release-notes.md release-assets/*

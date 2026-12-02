@@ -18,6 +18,15 @@ in spirit: one section per release, grouped by area.
   tarballs, so their executable permissions survive upload-artifact
   (which stores every file as 0644).
 
+### CI and quality
+
+- Release automation (PR #32): a new `release` workflow builds the
+  Windows, Linux, and macOS installers plus the herd CLI in one run
+  and creates a draft GitHub release with all of them attached when a
+  `v*` tag is pushed (or on manual dispatch with a tag input). No
+  release has been cut with it yet; the first real tag push is the
+  live test.
+
 ### Known issues
 
 - The Linux and macOS installers are unsigned, like the Windows ones.
