@@ -243,7 +243,7 @@ jobs:
             # may point at another tag). Bounded so pathological
             # data cannot loop forever. Prints the commit SHA.
             local ref_json type sha tag_json i
-            ref_json=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" 2>&1) || return 1
+            ref_json=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" 2>&1) || { printf '%s\n' "$ref_json" >&2; return 1; }
             type=$(printf '%s' "$ref_json" | jq -r '.object.type') || return 1
             sha=$(printf '%s' "$ref_json" | jq -r '.object.sha') || return 1
             i=0
@@ -253,7 +253,7 @@ jobs:
                 echo "tag $TAG dereferences more than 10 levels; refusing." >&2
                 return 1
               fi
-              tag_json=$(gh api "repos/$GH_REPO/git/tags/$sha" 2>&1) || return 1
+              tag_json=$(gh api "repos/$GH_REPO/git/tags/$sha" 2>&1) || { printf '%s\n' "$tag_json" >&2; return 1; }
               type=$(printf '%s' "$tag_json" | jq -r '.object.type') || return 1
               sha=$(printf '%s' "$tag_json" | jq -r '.object.sha') || return 1
             done
