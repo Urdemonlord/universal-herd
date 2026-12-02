@@ -58,6 +58,18 @@ jobs:
           projectPath: apps/desktop
           tauriScript: npx --yes @tauri-apps/cli@2
           args: ${{ matrix.args }}
+      # upload-artifact stores every file as 0644, so executables
+      # must be archived first: a tar preserves their modes.
+      - name: Archive Linux CLI and AppImage
+        if: runner.os == 'Linux'
+        run: |
+          tar -czf herd-linux-cli.tar.gz -C target/release herd
+          for appimage in apps/desktop/src-tauri/target/release/bundle/appimage/*.AppImage; do
+            tar -czf "${appimage%.AppImage}.tar.gz" -C "$(dirname "$appimage")" "$(basename "$appimage")"
+          done
+      - name: Archive macOS CLI
+        if: runner.os == 'macOS'
+        run: tar -czf herd-macos-cli.tar.gz -C target/release herd
       - name: Upload Linux .deb
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@v4
@@ -70,14 +82,14 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: herd-linux-appimage
-          path: apps/desktop/src-tauri/target/release/bundle/appimage/*.AppImage
+          path: apps/desktop/src-tauri/target/release/bundle/appimage/*.tar.gz
           if-no-files-found: error
       - name: Upload Linux CLI
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with:
           name: herd-linux-cli
-          path: target/release/herd
+          path: herd-linux-cli.tar.gz
           if-no-files-found: error
       - name: Upload macOS DMG
         if: runner.os == 'macOS'
@@ -91,12 +103,16 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: herd-macos-app
-          path: apps/desktop/src-tauri/target/release/bundle/macos/*.app
+          # tauri-action creates this archive beside the .app
+          # (src/index.ts, macOS branch), whether or not a
+          # release is uploaded; the bare .app directory would
+          # lose its executables' modes to upload-artifact.
+          path: apps/desktop/src-tauri/target/release/bundle/macos/*.app.tar.gz
           if-no-files-found: error
       - name: Upload macOS CLI
         if: runner.os == 'macOS'
         uses: actions/upload-artifact@v4
         with:
           name: herd-macos-cli
-          path: target/release/herd
+          path: herd-macos-cli.tar.gz
           if-no-files-found: error
