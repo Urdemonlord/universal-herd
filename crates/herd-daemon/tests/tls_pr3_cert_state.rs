@@ -2,11 +2,11 @@
 //! a failed `domains.unsecure` / re-`domains.secure` must not destroy
 //! the certificate pair that was working before the call.
 //!
-//! Save failure is forced by replacing `state.json` with a directory:
-//! `StateStore::save` writes its temp file fine, then the rename over
-//! the directory fails, while certificate creation (which only writes
-//! under `certs/`) keeps working. The in-memory state rolls back via
-//! `StateStore::apply`, so the file pair is what decides the verdict.
+//! Save failure is forced by replacing `state.db` with a directory:
+//! `StateStore::save` fails to open a connection, while certificate
+//! creation (which only writes under `certs/`) keeps working. The
+//! in-memory state rolls back via `StateStore::apply`, so the file
+//! pair is what decides the verdict.
 
 use herd_daemon::{
     DaemonState,
@@ -146,21 +146,22 @@ impl Fixture {
         Self { config_dir, client, _guard: guard }
     }
 
-    /// Make every state save fail (rename over a directory) and keep
-    /// the previous state text, so the fixture can be repaired after
-    /// the failing call. Returns the saved state text.
-    fn break_state_save(&self) -> String {
-        let state_path = self.config_dir.join("state.json");
-        let text = fs::read_to_string(&state_path).unwrap();
+    /// Make every state save fail (opening a connection to a
+    /// directory fails) and keep the previous database bytes, so the
+    /// fixture can be repaired after the failing call. Returns the
+    /// saved database bytes.
+    fn break_state_save(&self) -> Vec<u8> {
+        let state_path = self.config_dir.join("state.db");
+        let bytes = fs::read(&state_path).unwrap();
         fs::remove_file(&state_path).unwrap();
         fs::create_dir(&state_path).unwrap();
-        text
+        bytes
     }
 
-    fn repair_state_save(&self, text: &str) {
-        let state_path = self.config_dir.join("state.json");
+    fn repair_state_save(&self, bytes: &[u8]) {
+        let state_path = self.config_dir.join("state.db");
         fs::remove_dir(&state_path).unwrap();
-        fs::write(&state_path, text).unwrap();
+        fs::write(&state_path, bytes).unwrap();
     }
 }
 

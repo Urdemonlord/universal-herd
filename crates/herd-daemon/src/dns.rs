@@ -1,6 +1,6 @@
 //! Embedded DNS server for known `.test` domains (PR-2,
 //! protocol 1.4). Answers `*.test` from the known domains in
-//! `state.json` (linked domains plus the auto-domains of projects
+//! `state.db` (linked domains plus the auto-domains of projects
 //! at or directly inside a parked folder) and forwards everything
 //! else to the system resolver. Answers are computed from state
 //! every time they are needed; nothing DNS specific is stored,

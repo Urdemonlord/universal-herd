@@ -338,8 +338,10 @@ async fn g2_runtime_pin_and_g3_local_https() {
         reloaded.domain_cert("myapp.test").expect("certificate record must survive a state reload");
     assert_eq!(record.expires_at, secured2["expires_at"].as_u64().unwrap());
     drop(reloaded);
-    let text = fs::read_to_string(config_dir.join("state.json")).unwrap();
-    assert!(text.contains("Herd Local CA"));
+    // The certificate record is in the database file, not in a
+    // readable text file anymore: the reloaded record above already
+    // proves it, here only the file's existence is asserted.
+    assert!(config_dir.join("state.db").exists());
 
     // Unsecure removes the record and the files.
     assert_eq!(
@@ -468,9 +470,9 @@ async fn unsecure_failure_keeps_the_record() {
     fs::remove_file(&leaf_key).unwrap();
     fs::create_dir(&leaf_key).unwrap();
     assert_eq!(client.err_code("domains.unsecure", json!({"domain": "myapp.test"})).await, -32010);
-    // The record is still in the state file...
-    let text = fs::read_to_string(config_dir.join("state.json")).unwrap();
-    assert!(text.contains("myapp.test"));
+    // The record is still in the state...
+    let store = herd_daemon::state::StateStore::load(&config_dir).unwrap();
+    assert!(store.domain_cert("myapp.test").is_some());
     // ...and the retry works once the blocker is gone.
     fs::remove_dir(&leaf_key).unwrap();
     assert_eq!(
