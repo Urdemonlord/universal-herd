@@ -49,7 +49,10 @@ laptop. The project stays open source (MIT) and follows Pakem
   entity); a config dir holding only `state.json` migrates once on
   first load and keeps the JSON as a backup.
 - Linux and macOS installers from CI, so a release is not
-  Windows-only. **Usulan**, no workflow exists for either today.
+  Windows-only. **Usulan**, implemented: `.github/workflows/
+  linux-macos.yml` builds `.deb` + `.AppImage` on `ubuntu-latest`
+  and `.dmg` + `.app` on `macos-15` (PR #31). Installers are
+  unsigned, like the Windows ones; signing is a separate item.
 - Release automation: tag pushes a draft GitHub release with CI
   artifacts attached. **Usulan**, no release workflow exists today.
 - Code-sign the Windows installers to remove the SmartScreen warning.

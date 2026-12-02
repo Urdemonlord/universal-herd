@@ -1,0 +1,102 @@
+name: Linux and macOS build
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            # rpm is not in scope: deb + AppImage only (PR #31).
+            args: --bundles deb,appimage
+          - os: macos-15
+            # macos-15 runners are Apple Silicon; the app and the
+            # sidecar build for the host arch (aarch64-apple-darwin).
+            # No Intel build in this PR. No --bundles flag: the
+            # default builds the .dmg and the .app.
+            target: aarch64-apple-darwin
+            args: ''
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri -> target
+      - name: Install system dependencies (Linux)
+        if: runner.os == 'Linux'
+        # List from the tauri-action README: WebKitGTK is the
+        # WebView engine, the rest are tray/SVG/AppImage tooling.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils
+      - name: Install frontend dependencies
+        working-directory: apps/desktop/ui
+        run: npm ci
+      - name: Build herd CLI
+        run: cargo build --release --bin herd
+      - name: Stage herd as Tauri sidecar
+        run: |
+          mkdir -p apps/desktop/src-tauri/binaries
+          cp target/release/herd apps/desktop/src-tauri/binaries/herd-${{ matrix.target }}
+      - name: Build Tauri app
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/desktop
+          tauriScript: npx --yes @tauri-apps/cli@2
+          args: ${{ matrix.args }}
+      - name: Upload Linux .deb
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: herd-linux-deb
+          path: apps/desktop/src-tauri/target/release/bundle/deb/*.deb
+          if-no-files-found: error
+      - name: Upload Linux AppImage
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: herd-linux-appimage
+          path: apps/desktop/src-tauri/target/release/bundle/appimage/*.AppImage
+          if-no-files-found: error
+      - name: Upload Linux CLI
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: herd-linux-cli
+          path: target/release/herd
+          if-no-files-found: error
+      - name: Upload macOS DMG
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: herd-macos-dmg
+          path: apps/desktop/src-tauri/target/release/bundle/dmg/*.dmg
+          if-no-files-found: error
+      - name: Upload macOS app
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: herd-macos-app
+          path: apps/desktop/src-tauri/target/release/bundle/macos/*.app
+          if-no-files-found: error
+      - name: Upload macOS CLI
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: herd-macos-cli
+          path: target/release/herd
+          if-no-files-found: error
