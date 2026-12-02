@@ -95,6 +95,13 @@ pub struct DaemonState {
     supervisor: Mutex<Supervisor>,
     /// The config directory (state.db, daemon.token, certs/, logs/).
     config_dir: PathBuf,
+    /// The config-dir lock file (`daemon.lock`), held exclusively
+    /// for the daemon's lifetime. Never read; its only job is to
+    /// be open and locked, so the OS releases it when this daemon
+    /// exits or crashes and a second daemon fails to start instead
+    /// of racing this one's migration. See
+    /// `state::acquire_daemon_lock`.
+    _daemon_lock: fs::File,
     /// Serializes certificate creation (G3): `create_leaf` and
     /// `ensure_ca` share fixed temp paths, so two concurrent
     /// `domains.secure` calls could overwrite each other's key/CSR.
@@ -127,12 +134,21 @@ pub struct DaemonState {
 
 impl DaemonState {
     pub fn load(dir: &std::path::Path) -> Result<Arc<Self>, StateError> {
+        // The lock comes first, before any existence check inside
+        // the store load: two daemons starting in the same config
+        // dir must serialize here, not after one of them has
+        // already migrated. The guard is stored in the struct, so
+        // it lives as long as the daemon; on any error below it
+        // drops and the lock is released.
+        fs::create_dir_all(dir).map_err(StateError::Io)?;
+        let daemon_lock = state::acquire_daemon_lock(dir)?;
         let store = StateStore::load(dir)?;
         let supervisor = Supervisor::new(dir.join("logs")).map_err(StateError::Io)?;
         Ok(Arc::new(Self {
             store: RwLock::new(store),
             supervisor: Mutex::new(supervisor),
             config_dir: dir.to_path_buf(),
+            _daemon_lock: daemon_lock,
             certs: Mutex::new(()),
             trust: Mutex::new(()),
             proxy: Mutex::new(None),

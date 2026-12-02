@@ -6,18 +6,22 @@
 //! per entity plus a `meta` table holding the schema version. The
 //! field and column names match the BSD §7 table columns. A config
 //! dir that still holds `state.json` and no `state.db` is migrated
-//! once on load: the JSON is read with the same validation it always
-//! had, every row is inserted in one transaction into a temporary
-//! database file, and that file is renamed into place only after the
+//! once on load, unless the `state.json.migrated` marker is present:
+//! the JSON is read with the same validation it always had, every
+//! row is inserted in one transaction into a temporary database
+//! file, and that file is renamed into place only after the
 //! transaction commits, so a failed migration leaves no database
 //! behind and the next load retries from the intact JSON. A
-//! `state.json.migrated` marker is written after the rename. The JSON
-//! file itself is left untouched as a human-readable backup and never
-//! read again once the database exists. If the database is missing
-//! but the marker is present, it was deleted after a successful
-//! migration, and load refuses to re-migrate from the stale JSON:
-//! that would silently roll the state back, so it fails loudly
-//! instead.
+//! `state.json.migrated` marker is written after the rename. The
+//! marker is checked whenever the database is missing, even when
+//! the JSON itself is gone (an operator may archive it after
+//! migrating), so a lost database never restarts empty by accident.
+//! The JSON file itself is left untouched as a human-readable backup
+//! and never read again once the database exists. If the database is
+//! missing but the marker is present, it was deleted after a
+//! successful migration, and load refuses to re-migrate from the
+//! stale JSON: that would silently roll the state back, so it fails
+//! loudly instead.
 //!
 //! The in-memory `State` struct is still the read model: callers
 //! read `store.state.<field>` under the Tokio read lock, exactly as
@@ -28,6 +32,7 @@
 //! did. Row-level write-through is future work if the state ever
 //! grows enough for the rewrite cost to matter.
 
+use fs2::FileExt;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -43,6 +48,11 @@ pub const STATE_FILE: &str = "state.db";
 pub const LEGACY_STATE_FILE: &str = "state.json";
 /// Marker written after a successful JSON migration.
 pub const MIGRATED_MARKER: &str = "state.json.migrated";
+/// Lock file proving at most one daemon owns this config dir.
+/// Held with an exclusive non-blocking flock for the daemon's
+/// lifetime (see `acquire_daemon_lock`); a second daemon fails to
+/// start instead of racing the first one's migration.
+pub const DAEMON_LOCK_FILE: &str = "daemon.lock";
 /// Current SQLite schema version, stored in the `meta` table.
 pub const SCHEMA_VERSION: u32 = 1;
 /// Version of the legacy JSON format, still checked while migrating.
@@ -237,6 +247,71 @@ pub fn auto_domain(name: &str) -> Option<String> {
     if cleaned.is_empty() || cleaned.len() > 63 { None } else { Some(format!("{cleaned}.test")) }
 }
 
+/// Open (creating it mode 0600 on Unix when missing) and
+/// exclusively lock the daemon lock file. The lock is advisory and
+/// OS-enforced: `flock(LOCK_EX|LOCK_NB)` on Unix,
+/// `LockFileEx(FAIL_IMMEDIATELY)` on Windows (fs2). The returned
+/// `File` is the guard: dropping it closes the file and releases
+/// the lock, so it must be stored in `DaemonState` for the daemon's
+/// lifetime. A second daemon in the same config dir gets a clear
+/// error instead of racing the first one's migration and
+/// overwriting its database.
+pub fn acquire_daemon_lock(dir: &Path) -> StateResult<fs::File> {
+    let lock_path = dir.join(DAEMON_LOCK_FILE);
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&lock_path)?;
+    if let Err(error) = file.try_lock_exclusive() {
+        if is_lock_contention(&error) {
+            return Err(invalid(format!(
+                "another Herd daemon is already running with config dir {}; refusing to start a second one",
+                dir.display()
+            )));
+        }
+        return Err(StateError::Io(error));
+    }
+    // Best-effort owner hint for the operator: the pid of the
+    // daemon holding the lock. A stale pid from a crashed run is
+    // overwritten on the next acquire; the lock itself, not this
+    // text, is what excludes the second daemon.
+    {
+        use std::io::Write;
+        let _ = file.set_len(0);
+        let _ = file.write_all(format!("{}\n", std::process::id()).as_bytes());
+    }
+    Ok(file)
+}
+
+/// Whether an fs2 lock error means "already locked" rather than a
+/// real I/O failure. fs2 defines the contended error per platform
+/// (EWOULDBLOCK on Unix, ERROR_LOCK_VIOLATION on Windows);
+/// comparing raw OS codes keeps this correct on both.
+fn is_lock_contention(error: &io::Error) -> bool {
+    error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+}
+
+/// Record that the legacy JSON was migrated. The marker is the
+/// rollback guard: load refuses to re-migrate from the stale JSON
+/// while it exists. A failure here must fail the load loudly (the
+/// caller uses `?`), because serving mutations from a migrated
+/// database without a durable guard risks silently rolling them
+/// back if the database is lost later. The next start then loads
+/// the database that is already there and repairs the marker.
+fn write_marker(dir: &Path) -> StateResult<()> {
+    fs::write(
+        dir.join(MIGRATED_MARKER),
+        format!(
+            "migrated from {LEGACY_STATE_FILE} by herd-daemon; schema version {SCHEMA_VERSION}\n"
+        ),
+    )?;
+    Ok(())
+}
+
 /// Owns the on-disk state file and the in-memory copy.
 #[derive(Debug)]
 pub struct StateStore {
@@ -250,49 +325,77 @@ impl StateStore {
     /// start empty when neither file exists. A corrupt database, a
     /// corrupt JSON file, or an unknown version of either is an
     /// error: never silently discard user state. A missing database
-    /// with the migration marker present is an error too: the
-    /// database was deleted after a successful migration, and
-    /// re-migrating from the stale JSON would silently roll the
-    /// state back.
+    /// with the migration marker present is an error too, checked
+    /// even when the JSON itself is gone: the database was deleted
+    /// after a successful migration, and re-migrating from the
+    /// stale JSON (or starting empty over the loss) would silently
+    /// roll the state back.
     pub fn load(dir: &Path) -> StateResult<Self> {
         let path = dir.join(STATE_FILE);
         if path.exists() {
-            let conn = open_connection(&path)?;
+            let (conn, _created) = open_connection(&path)?;
             let state = read_state(&conn)?;
+            // Repair a marker lost to a crash between the migration
+            // rename and the marker write, or to a failed marker
+            // write the operator retried past: the database is
+            // authoritative, and a later loss of it must not
+            // re-import the stale JSON. The database is only
+            // repaired, never re-migrated. When the JSON is gone
+            // there is nothing stale to re-import, so no repair
+            // is needed either.
+            let marker = dir.join(MIGRATED_MARKER);
+            if dir.join(LEGACY_STATE_FILE).exists() && !marker.exists() {
+                let _ = write_marker(dir);
+            }
             return Ok(Self { path, state });
         }
-        let legacy = dir.join(LEGACY_STATE_FILE);
-        if legacy.exists() {
-            if dir.join(MIGRATED_MARKER).exists() {
+        // The marker is checked whenever the database is missing,
+        // before looking at the JSON: an operator may archive or
+        // delete the JSON after a migration, and a missing database
+        // with the marker present still means "migrated once, then
+        // deleted", never "start empty".
+        let marker = dir.join(MIGRATED_MARKER);
+        if marker.exists() {
+            let legacy = dir.join(LEGACY_STATE_FILE);
+            if legacy.exists() {
                 // The marker proves a migration already succeeded.
                 // The database is gone now, so re-migrating from
                 // the stale JSON would silently roll the state back
                 // to migration time. Refuse loudly instead of
                 // guessing: the operator restores the database from
-                // backup, or deletes the marker and the JSON to
-                // start over from the JSON on purpose.
+                // backup, or keeps the JSON and deletes ONLY the
+                // marker while the daemon is stopped to start over
+                // from the JSON on purpose. Deleting the JSON too
+                // would destroy the very source the recovery
+                // starts from.
                 return Err(invalid(format!(
-                    "state database {} is missing but migration marker {} exists; refusing to re-migrate from stale {}. Restore {} from backup, or delete {} and {} to start over from the JSON",
+                    "state database {} is missing but migration marker {} exists; refusing to re-migrate from stale {}. Restore {} from backup, or keep {} and delete only {} while the daemon is stopped to start over from the JSON on purpose",
                     path.display(),
-                    dir.join(MIGRATED_MARKER).display(),
+                    marker.display(),
                     LEGACY_STATE_FILE,
                     path.display(),
-                    MIGRATED_MARKER,
-                    LEGACY_STATE_FILE
+                    LEGACY_STATE_FILE,
+                    MIGRATED_MARKER
                 )));
             }
+            return Err(invalid(format!(
+                "state database {} is missing but migration marker {} exists; the migrated state is gone and there is no {} to recover from. Restore {} from backup",
+                path.display(),
+                marker.display(),
+                LEGACY_STATE_FILE,
+                path.display()
+            )));
+        }
+        let legacy = dir.join(LEGACY_STATE_FILE);
+        if legacy.exists() {
             let state = load_legacy_json(&legacy)?;
             let store = Self { path: path.clone(), state };
             store.save_new_via_temp()?;
-            // Best-effort marker: the database is authoritative
-            // from here on, so a failed marker write must not fail
-            // a migration that already succeeded.
-            let _ = fs::write(
-                dir.join(MIGRATED_MARKER),
-                format!(
-                    "migrated from {LEGACY_STATE_FILE} by herd-daemon; schema version {SCHEMA_VERSION}\n"
-                ),
-            );
+            // Loud marker write: without a durable rollback guard
+            // the daemon must not serve mutations from this
+            // database. The next start loads the database that is
+            // already there and repairs the marker.
+            write_marker(dir)?;
             return Ok(store);
         }
         Ok(Self { path, state: State { version: STATE_VERSION, ..Default::default() } })
@@ -328,8 +431,8 @@ impl StateStore {
     /// The database file is created mode 0600 on Unix, like
     /// `daemon.token`.
     pub fn save(&self) -> StateResult<()> {
-        let mut conn = open_connection(&self.path)?;
-        write_state(&mut conn, &self.state)
+        let (mut conn, created) = open_connection(&self.path)?;
+        write_state(&mut conn, &self.state, created)
     }
 
     /// Write the state to a temporary database file in the same
@@ -346,8 +449,17 @@ impl StateStore {
         let temp_path = dir.join(format!("{STATE_FILE}.tmp.{}", std::process::id()));
         let _ = fs::remove_file(&temp_path);
         let result = (|| {
-            let mut conn = open_connection(&temp_path)?;
-            write_state(&mut conn, &self.state)?;
+            {
+                let (mut conn, created) = open_connection(&temp_path)?;
+                write_state(&mut conn, &self.state, created)?;
+            }
+            // The connection is dropped (and its SQLite handles
+            // closed) before the rename: on Windows the bundled
+            // SQLite VFS opens without FILE_SHARE_DELETE, so
+            // renaming a file with an open connection fails with
+            // ERROR_SHARING_VIOLATION (32) and every migration
+            // fails. Unix allows the rename with open handles,
+            // which is why this only showed up on Windows CI.
             fs::rename(&temp_path, &self.path)?;
             Ok(())
         })();
@@ -484,8 +596,8 @@ CREATE TABLE IF NOT EXISTS domains(domain TEXT PRIMARY KEY, cert_file TEXT NOT N
 /// the schema version, commit. A failure rolls the transaction
 /// back. Used by `save()` for the live database and by the
 /// migration path for the temporary database.
-fn write_state(conn: &mut Connection, state: &State) -> StateResult<()> {
-    ensure_schema(conn)?;
+fn write_state(conn: &mut Connection, state: &State, created: bool) -> StateResult<()> {
+    ensure_schema(conn, created)?;
     let tx = conn.transaction()?;
     tx.execute_batch(
         "DELETE FROM parked_paths; DELETE FROM links; DELETE FROM services; \
@@ -572,9 +684,12 @@ fn write_state(conn: &mut Connection, state: &State) -> StateResult<()> {
 /// mode 0600 on Unix first when it does not exist yet (rusqlite
 /// would create it with the default mode). The daemon is a single
 /// process with a single writer, so no connection pooling: each
-/// save opens its own connection and closes it.
-fn open_connection(path: &Path) -> StateResult<Connection> {
-    if !path.exists() {
+/// save opens its own connection and closes it. Returns whether
+/// the file was newly created by this call: callers that write
+/// must know, because only a genuinely new database may have its
+/// schema created (see `ensure_schema`).
+fn open_connection(path: &Path) -> StateResult<(Connection, bool)> {
+    let created = if !path.exists() {
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -583,17 +698,30 @@ fn open_connection(path: &Path) -> StateResult<Connection> {
             options.mode(0o600);
         }
         drop(options.open(path)?);
-    }
+        true
+    } else {
+        false
+    };
     let conn = Connection::open(path)?;
     conn.busy_timeout(Duration::from_millis(5000))?;
-    Ok(conn)
+    Ok((conn, created))
 }
 
 /// Create the tables when missing and check the stored schema
 /// version. A newer version than this build knows is an error: the
 /// database may belong to a newer daemon, and guessing at its rows
 /// would silently discard user state.
-fn ensure_schema(conn: &Connection) -> StateResult<()> {
+///
+/// `created` says whether the file was just created by this
+/// process: only then may the schema be created. For a database
+/// that already existed, creation is forbidden and the schema is
+/// validated instead (see `validate_schema`): a database missing a
+/// table, or a zero-byte file, is corrupt and must fail loudly,
+/// never be silently repaired into an empty state.
+fn ensure_schema(conn: &Connection, created: bool) -> StateResult<()> {
+    if !created {
+        return validate_schema(conn);
+    }
     conn.execute_batch(SCHEMA_SQL)?;
     let version: Option<String> = conn
         .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |row| row.get(0))
@@ -615,11 +743,55 @@ fn ensure_schema(conn: &Connection) -> StateResult<()> {
     Ok(())
 }
 
+/// Check an existing database without modifying it: every expected
+/// table must exist and the stored schema version must be the one
+/// this build knows. Runs only SELECTs, so a rejected database is
+/// left byte-identical. A zero-byte file has no tables and is
+/// rejected as corrupt, not initialized as empty.
+fn validate_schema(conn: &Connection) -> StateResult<()> {
+    const EXPECTED_TABLES: [&str; 6] =
+        ["meta", "parked_paths", "links", "services", "runtime_pins", "domains"];
+    let mut stmt = conn.prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN \
+         ('meta', 'parked_paths', 'links', 'services', 'runtime_pins', 'domains')",
+    )?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut present = Vec::new();
+    for row in rows {
+        present.push(row?);
+    }
+    let missing: Vec<&str> = EXPECTED_TABLES
+        .iter()
+        .copied()
+        .filter(|table| !present.iter().any(|name| name == table))
+        .collect();
+    if !missing.is_empty() {
+        return Err(invalid(format!(
+            "state database is corrupt: missing table(s) {}; refusing to load",
+            missing.join(", ")
+        )));
+    }
+    let version: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |row| row.get(0))
+        .optional()?;
+    match version.as_deref() {
+        Some("1") => Ok(()),
+        Some(other) => Err(invalid(format!(
+            "unsupported state schema version {other} (expected {SCHEMA_VERSION}); refusing to load"
+        ))),
+        None => Err(invalid(
+            "state database is corrupt: schema version is missing; refusing to load".to_string(),
+        )),
+    }
+}
+
 /// Read the whole state out of an open database. Rows come back in
 /// insertion order (`ORDER BY rowid`), matching the in-memory order
 /// the JSON file preserved.
 fn read_state(conn: &Connection) -> StateResult<State> {
-    ensure_schema(conn)?;
+    // A database that already exists is validated, never created:
+    // `load` only calls this after the file was found on disk.
+    ensure_schema(conn, false)?;
     let mut state = State { version: STATE_VERSION, ..Default::default() };
     {
         let mut stmt = conn.prepare("SELECT path FROM parked_paths ORDER BY rowid")?;
@@ -1218,7 +1390,12 @@ mod tests {
         let conn = rusqlite::Connection::open(dir.join(STATE_FILE)).unwrap();
         conn.execute("UPDATE meta SET value = '99' WHERE key = 'schema_version'", []).unwrap();
         drop(conn);
+        let before = fs::read(dir.join(STATE_FILE)).unwrap();
         assert!(StateStore::load(&dir).is_err());
+        // Validation runs only SELECTs: the rejected database is
+        // left byte-identical, not modified before its version
+        // was rejected.
+        assert_eq!(fs::read(dir.join(STATE_FILE)).unwrap(), before);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1279,9 +1456,133 @@ mod tests {
         let err =
             StateStore::load(&dir).expect_err("load must refuse to re-migrate from stale JSON");
         assert!(err.to_string().contains("state.db"), "unexpected error: {err}");
+        // The message must tell the operator to keep the JSON and
+        // delete only the marker, never to delete the JSON itself:
+        // deleting the JSON would destroy the very source the
+        // recovery starts from.
+        assert!(
+            err.to_string().contains("keep state.json and delete only state.json.migrated"),
+            "unexpected error: {err}"
+        );
         // Nothing was created and the JSON is untouched.
         assert!(!dir.join(STATE_FILE).exists());
         assert_eq!(fs::read_to_string(dir.join(LEGACY_STATE_FILE)).unwrap(), legacy_json_text());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn load_refuses_start_when_marker_exists_but_json_is_gone() {
+        // The marker is checked whenever the database is missing,
+        // not only when the JSON is still there: an operator may
+        // archive the JSON after migrating and lose the database
+        // later, and that must still fail loudly, never start
+        // empty over the loss.
+        let dir = tmp_dir("sqlite-no-remigrate-nojson");
+        fs::write(dir.join(LEGACY_STATE_FILE), legacy_json_text()).unwrap();
+        let store = StateStore::load(&dir).unwrap();
+        assert_eq!(store.state.parked_paths.len(), 2);
+        drop(store);
+        fs::remove_file(dir.join(LEGACY_STATE_FILE)).unwrap();
+        fs::remove_file(dir.join(STATE_FILE)).unwrap();
+        assert!(dir.join(MIGRATED_MARKER).exists());
+        let err = StateStore::load(&dir)
+            .expect_err("load must refuse to start empty when the marker proves a migration");
+        assert!(err.to_string().contains("state.db"), "unexpected error: {err}");
+        // With no JSON left there is nothing to recover from, so
+        // the message must only name the backup restore.
+        assert!(err.to_string().contains("Restore"), "unexpected error: {err}");
+        assert!(
+            err.to_string().contains("no state.json to recover from"),
+            "unexpected error: {err}"
+        );
+        assert!(!dir.join(STATE_FILE).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn load_repairs_marker_when_db_exists_but_marker_lost() {
+        // A crash between the migration rename and the marker
+        // write (or a failed marker write the operator retried
+        // past) leaves a good database with no marker. The next
+        // load repairs the marker instead of leaving the rollback
+        // guard missing for a later database loss.
+        let dir = tmp_dir("sqlite-marker-repair");
+        fs::write(dir.join(LEGACY_STATE_FILE), legacy_json_text()).unwrap();
+        let store = StateStore::load(&dir).unwrap();
+        assert_eq!(store.state.parked_paths.len(), 2);
+        drop(store);
+        fs::remove_file(dir.join(MIGRATED_MARKER)).unwrap();
+        let reloaded = StateStore::load(&dir).unwrap();
+        assert_eq!(reloaded.state.parked_paths.len(), 2);
+        assert!(dir.join(MIGRATED_MARKER).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn migration_marker_write_failure_fails_loudly() {
+        // A dangling symlink at the marker path makes the marker
+        // write fail (fs::write follows it to a missing target)
+        // while the marker check still sees "no marker", so the
+        // migration runs and then must fail loudly instead of
+        // returning success without a durable rollback guard.
+        use std::os::unix::fs::symlink;
+        let dir = tmp_dir("sqlite-marker-fail");
+        fs::write(dir.join(LEGACY_STATE_FILE), legacy_json_text()).unwrap();
+        symlink("/definitely/not/a/herd-target", dir.join(MIGRATED_MARKER)).unwrap();
+        assert!(StateStore::load(&dir).is_err());
+        // The migration itself did publish the database; only the
+        // marker is missing, and the JSON is untouched.
+        assert!(dir.join(STATE_FILE).exists());
+        assert!(!dir.join(MIGRATED_MARKER).exists());
+        assert_eq!(fs::read_to_string(dir.join(LEGACY_STATE_FILE)).unwrap(), legacy_json_text());
+        // The next start loads the database that is already there
+        // and repairs the marker.
+        fs::remove_file(dir.join(MIGRATED_MARKER)).unwrap();
+        let store = StateStore::load(&dir).unwrap();
+        assert_eq!(store.state.parked_paths.len(), 2);
+        assert!(dir.join(MIGRATED_MARKER).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn zero_byte_db_is_rejected_not_initialized() {
+        // A zero-byte database file is corrupt (truncated, or a
+        // first save killed mid-schema), never a fresh database to
+        // initialize as empty.
+        let dir = tmp_dir("sqlite-zero-byte");
+        fs::write(dir.join(STATE_FILE), b"").unwrap();
+        assert!(StateStore::load(&dir).is_err());
+        assert_eq!(fs::read(dir.join(STATE_FILE)).unwrap().len(), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn db_missing_a_table_is_rejected_not_repaired() {
+        // A database that lost a table is corrupt: load must fail
+        // loudly, not silently recreate the empty table and return
+        // a state without those rows.
+        let dir = tmp_dir("sqlite-missing-table");
+        let mut store = StateStore::load(&dir).unwrap();
+        store.state = full_state();
+        store.save().unwrap();
+        drop(store);
+        let conn = rusqlite::Connection::open(dir.join(STATE_FILE)).unwrap();
+        conn.execute("DROP TABLE services", []).unwrap();
+        drop(conn);
+        let err = StateStore::load(&dir).expect_err("load must reject a database missing a table");
+        assert!(err.to_string().contains("services"), "unexpected error: {err}");
+        // The table is still missing: load did not repair it.
+        let conn = rusqlite::Connection::open(dir.join(STATE_FILE)).unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'services'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+        drop(conn);
         fs::remove_dir_all(dir).unwrap();
     }
 

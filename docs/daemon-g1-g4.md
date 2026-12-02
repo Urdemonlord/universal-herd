@@ -21,7 +21,11 @@ me-reset state secara diam-diam.
 
 Migrasi dari JSON sudah selesai: config dir yang masih memegang
 `state.json` dan belum punya `state.db` dibaca sekali saat load,
-setiap baris dimasukkan dalam satu transaksi, lalu ditulis
+kecuali penanda `state.json.migrated` sudah ada. Kalau penanda ada
+dan `state.db` hilang, load gagal keras daripada migrasi ulang dari
+JSON basi, dan penanda dicek juga kalau `state.json` sudah tidak ada
+(misalnya operator mengarsipnya setelah migrasi). Setiap baris
+dimasukkan dalam satu transaksi, lalu ditulis
 `state.json.migrated` sebagai penanda. File JSON-nya sendiri
 dibiarkan utuh sebagai backup dan tidak dibaca lagi setelah
 database ada. Tidak ada data yang hilang dalam proses itu: path,

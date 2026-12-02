@@ -146,9 +146,11 @@ async fn g1_park_link_list_and_g4_service_lifecycle() {
     assert_eq!(by_name("outside")["domain"], "myapp.test");
     assert_eq!(by_name("outside")["source"], "Linked");
 
-    // State survives a reload from disk.
-    let reloaded = DaemonState::load(&config_dir).unwrap();
-    drop(reloaded);
+    // State survives a reload from disk. Only the store is
+    // reloaded, not a second DaemonState: the serving daemon holds
+    // the config-dir lock for its lifetime, so a second
+    // DaemonState::load here would fail, and the reload check only
+    // needs the persisted rows.
     let state_file = config_dir.join("state.db");
     assert!(state_file.exists());
     let store = herd_daemon::state::StateStore::load(&config_dir).unwrap();

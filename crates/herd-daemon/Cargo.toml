@@ -8,6 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 directories.workspace = true
+fs2.workspace = true
 herd-core = { path = "../herd-core" }
 hickory-proto.workspace = true
 hickory-resolver.workspace = true
