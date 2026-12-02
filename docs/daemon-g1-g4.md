@@ -24,8 +24,10 @@ Migrasi dari JSON sudah selesai: config dir yang masih memegang
 setiap baris dimasukkan dalam satu transaksi, lalu ditulis
 `state.json.migrated` sebagai penanda. File JSON-nya sendiri
 dibiarkan utuh sebagai backup dan tidak dibaca lagi setelah
-database ada. Tidak ada data yang hilang dalam proses itu: token,
-path, dan definisi service semuanya punya kolom padanan di BSD §7.
+database ada. Tidak ada data yang hilang dalam proses itu: path,
+link, definisi service, runtime pin, dan sertifikat domain semuanya
+punya kolom padanan di BSD §7. Token tidak tersentuh migrasi karena
+tersimpan terpisah di `daemon.token`.
 
 Log service tinggal di `<config>/logs/<name>.log` (append, stdout dan
 stderr digabung). PID dan status running hanya ada di memori: daemon

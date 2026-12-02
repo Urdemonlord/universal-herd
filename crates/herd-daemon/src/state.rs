@@ -7,10 +7,17 @@
 //! field and column names match the BSD §7 table columns. A config
 //! dir that still holds `state.json` and no `state.db` is migrated
 //! once on load: the JSON is read with the same validation it always
-//! had, every row is inserted in one transaction, and a
-//! `state.json.migrated` marker is written. The JSON file itself is
-//! left untouched as a human-readable backup and never read again
-//! once the database exists.
+//! had, every row is inserted in one transaction into a temporary
+//! database file, and that file is renamed into place only after the
+//! transaction commits, so a failed migration leaves no database
+//! behind and the next load retries from the intact JSON. A
+//! `state.json.migrated` marker is written after the rename. The JSON
+//! file itself is left untouched as a human-readable backup and never
+//! read again once the database exists. If the database is missing
+//! but the marker is present, it was deleted after a successful
+//! migration, and load refuses to re-migrate from the stale JSON:
+//! that would silently roll the state back, so it fails loudly
+//! instead.
 //!
 //! The in-memory `State` struct is still the read model: callers
 //! read `store.state.<field>` under the Tokio read lock, exactly as
@@ -242,7 +249,11 @@ impl StateStore {
     /// `dir/state.json` when the database does not exist yet, or
     /// start empty when neither file exists. A corrupt database, a
     /// corrupt JSON file, or an unknown version of either is an
-    /// error: never silently discard user state.
+    /// error: never silently discard user state. A missing database
+    /// with the migration marker present is an error too: the
+    /// database was deleted after a successful migration, and
+    /// re-migrating from the stale JSON would silently roll the
+    /// state back.
     pub fn load(dir: &Path) -> StateResult<Self> {
         let path = dir.join(STATE_FILE);
         if path.exists() {
@@ -252,9 +263,27 @@ impl StateStore {
         }
         let legacy = dir.join(LEGACY_STATE_FILE);
         if legacy.exists() {
+            if dir.join(MIGRATED_MARKER).exists() {
+                // The marker proves a migration already succeeded.
+                // The database is gone now, so re-migrating from
+                // the stale JSON would silently roll the state back
+                // to migration time. Refuse loudly instead of
+                // guessing: the operator restores the database from
+                // backup, or deletes the marker and the JSON to
+                // start over from the JSON on purpose.
+                return Err(invalid(format!(
+                    "state database {} is missing but migration marker {} exists; refusing to re-migrate from stale {}. Restore {} from backup, or delete {} and {} to start over from the JSON",
+                    path.display(),
+                    dir.join(MIGRATED_MARKER).display(),
+                    LEGACY_STATE_FILE,
+                    path.display(),
+                    MIGRATED_MARKER,
+                    LEGACY_STATE_FILE
+                )));
+            }
             let state = load_legacy_json(&legacy)?;
             let store = Self { path: path.clone(), state };
-            store.save()?;
+            store.save_new_via_temp()?;
             // Best-effort marker: the database is authoritative
             // from here on, so a failed marker write must not fail
             // a migration that already succeeded.
@@ -300,71 +329,32 @@ impl StateStore {
     /// `daemon.token`.
     pub fn save(&self) -> StateResult<()> {
         let mut conn = open_connection(&self.path)?;
-        ensure_schema(&conn)?;
-        let tx = conn.transaction()?;
-        tx.execute_batch(
-            "DELETE FROM parked_paths; DELETE FROM links; DELETE FROM services; \
-             DELETE FROM runtime_pins; DELETE FROM domains;",
-        )?;
-        {
-            let mut stmt = tx.prepare("INSERT INTO parked_paths(path) VALUES (?1)")?;
-            for path in &self.state.parked_paths {
-                stmt.execute([path])?;
-            }
+        write_state(&mut conn, &self.state)
+    }
+
+    /// Write the state to a temporary database file in the same
+    /// directory and rename it into place only after the
+    /// transaction commits, so a failed or interrupted migration
+    /// never leaves a database behind: the next load retries from
+    /// the intact JSON instead of finding an empty database that
+    /// shadows it. The temporary file is removed on failure
+    /// (best-effort); a stale one from a crashed run is removed
+    /// before opening, since no live process can share this
+    /// process id.
+    fn save_new_via_temp(&self) -> StateResult<()> {
+        let dir = self.path.parent().unwrap_or(Path::new("."));
+        let temp_path = dir.join(format!("{STATE_FILE}.tmp.{}", std::process::id()));
+        let _ = fs::remove_file(&temp_path);
+        let result = (|| {
+            let mut conn = open_connection(&temp_path)?;
+            write_state(&mut conn, &self.state)?;
+            fs::rename(&temp_path, &self.path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp_path);
         }
-        {
-            let mut stmt = tx.prepare("INSERT INTO links(path, domain) VALUES (?1, ?2)")?;
-            for link in &self.state.links {
-                stmt.execute([&link.path, &link.domain])?;
-            }
-        }
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO services(name, command, args, port, workdir, kind) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?;
-            for service in &self.state.services {
-                let args = serde_json::to_string(&service.args)
-                    .map_err(|error| invalid(format!("cannot serialize service args: {error}")))?;
-                stmt.execute(rusqlite::params![
-                    service.name,
-                    service.command,
-                    args,
-                    service.port.map(i64::from),
-                    service.workdir,
-                    service.kind,
-                ])?;
-            }
-        }
-        {
-            let mut stmt =
-                tx.prepare("INSERT INTO runtime_pins(path, runtime, version) VALUES (?1, ?2, ?3)")?;
-            for pin in &self.state.runtime_pins {
-                stmt.execute(rusqlite::params![pin.path, pin.runtime, pin.version])?;
-            }
-        }
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO domains(domain, cert_file, key_file, created_at, expires_at, issuer) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?;
-            for domain in &self.state.domains {
-                stmt.execute(rusqlite::params![
-                    domain.domain,
-                    domain.cert_file,
-                    domain.key_file,
-                    domain.created_at as i64,
-                    domain.expires_at as i64,
-                    domain.issuer,
-                ])?;
-            }
-        }
-        tx.execute(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?1)",
-            [SCHEMA_VERSION.to_string()],
-        )?;
-        tx.commit()?;
-        Ok(())
+        result
     }
 
     pub fn park(&mut self, path: &str) -> StateResult<()> {
@@ -488,6 +478,95 @@ CREATE TABLE IF NOT EXISTS services(name TEXT PRIMARY KEY, command TEXT NOT NULL
 CREATE TABLE IF NOT EXISTS runtime_pins(path TEXT PRIMARY KEY, runtime TEXT NOT NULL, version TEXT);
 CREATE TABLE IF NOT EXISTS domains(domain TEXT PRIMARY KEY, cert_file TEXT NOT NULL, key_file TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, issuer TEXT NOT NULL);
 ";
+
+/// Write the whole state into an open connection inside one
+/// transaction: delete every row, insert the current rows, update
+/// the schema version, commit. A failure rolls the transaction
+/// back. Used by `save()` for the live database and by the
+/// migration path for the temporary database.
+fn write_state(conn: &mut Connection, state: &State) -> StateResult<()> {
+    ensure_schema(conn)?;
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "DELETE FROM parked_paths; DELETE FROM links; DELETE FROM services; \
+         DELETE FROM runtime_pins; DELETE FROM domains;",
+    )?;
+    {
+        let mut stmt = tx.prepare("INSERT INTO parked_paths(path) VALUES (?1)")?;
+        for path in &state.parked_paths {
+            stmt.execute([path])?;
+        }
+    }
+    {
+        let mut stmt = tx.prepare("INSERT INTO links(path, domain) VALUES (?1, ?2)")?;
+        for link in &state.links {
+            stmt.execute([&link.path, &link.domain])?;
+        }
+    }
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO services(name, command, args, port, workdir, kind) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        for service in &state.services {
+            let args = serde_json::to_string(&service.args)
+                .map_err(|error| invalid(format!("cannot serialize service args: {error}")))?;
+            stmt.execute(rusqlite::params![
+                service.name,
+                service.command,
+                args,
+                service.port.map(i64::from),
+                service.workdir,
+                service.kind,
+            ])?;
+        }
+    }
+    {
+        let mut stmt =
+            tx.prepare("INSERT INTO runtime_pins(path, runtime, version) VALUES (?1, ?2, ?3)")?;
+        for pin in &state.runtime_pins {
+            stmt.execute(rusqlite::params![pin.path, pin.runtime, pin.version])?;
+        }
+    }
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO domains(domain, cert_file, key_file, created_at, expires_at, issuer) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        for domain in &state.domains {
+            // Checked conversion, mirroring the read side: the read
+            // rejects a negative stored value, so the write must
+            // reject a value that does not fit instead of wrapping
+            // it silently with `as`.
+            let created_at = i64::try_from(domain.created_at).map_err(|_| {
+                invalid(format!(
+                    "domain {} created_at {} is out of range for storage",
+                    domain.domain, domain.created_at
+                ))
+            })?;
+            let expires_at = i64::try_from(domain.expires_at).map_err(|_| {
+                invalid(format!(
+                    "domain {} expires_at {} is out of range for storage",
+                    domain.domain, domain.expires_at
+                ))
+            })?;
+            stmt.execute(rusqlite::params![
+                domain.domain,
+                domain.cert_file,
+                domain.key_file,
+                created_at,
+                expires_at,
+                domain.issuer,
+            ])?;
+        }
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?1)",
+        [SCHEMA_VERSION.to_string()],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
 
 /// Open a connection to the database file, creating the file with
 /// mode 0600 on Unix first when it does not exist yet (rusqlite
@@ -1175,6 +1254,80 @@ mod tests {
         fs::write(&db_path, bytes).unwrap();
         assert!(store.apply(|s| s.park("/srv/other")).is_ok());
         assert_eq!(store.state.parked_paths.len(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn temp_files_left(dir: &Path) -> bool {
+        fs::read_dir(dir)
+            .map(|entries| {
+                entries.flatten().any(|entry| {
+                    entry.file_name().to_string_lossy().starts_with(&format!("{STATE_FILE}.tmp."))
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn load_refuses_remigrate_when_marker_exists_but_db_missing() {
+        let dir = tmp_dir("sqlite-no-remigrate");
+        fs::write(dir.join(LEGACY_STATE_FILE), legacy_json_text()).unwrap();
+        fs::write(
+            dir.join(MIGRATED_MARKER),
+            "migrated from state.json by herd-daemon; schema version 1\n",
+        )
+        .unwrap();
+        let err =
+            StateStore::load(&dir).expect_err("load must refuse to re-migrate from stale JSON");
+        assert!(err.to_string().contains("state.db"), "unexpected error: {err}");
+        // Nothing was created and the JSON is untouched.
+        assert!(!dir.join(STATE_FILE).exists());
+        assert_eq!(fs::read_to_string(dir.join(LEGACY_STATE_FILE)).unwrap(), legacy_json_text());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_migration_leaves_no_db_and_retries_from_json() {
+        let dir = tmp_dir("sqlite-migrate-fail");
+        // Duplicate domain: the JSON parses fine (no validation on
+        // read), but the migration insert violates the UNIQUE
+        // constraint, so the save fails deterministically, after
+        // the temporary database was created and before any rename.
+        let mut broken = full_state();
+        broken.links.push(Link { path: "/srv/projects/api".into(), domain: "web.test".into() });
+        let broken_text = serde_json::to_string_pretty(&broken).unwrap();
+        fs::write(dir.join(LEGACY_STATE_FILE), &broken_text).unwrap();
+        assert!(StateStore::load(&dir).is_err());
+        // No database was left behind, no marker, no temp file,
+        // and the JSON is byte-identical, so the next load retries.
+        assert!(!dir.join(STATE_FILE).exists());
+        assert!(!dir.join(MIGRATED_MARKER).exists());
+        assert!(!temp_files_left(&dir));
+        assert_eq!(fs::read_to_string(dir.join(LEGACY_STATE_FILE)).unwrap(), broken_text);
+        // Repair the JSON and the retry migrates cleanly.
+        fs::write(dir.join(LEGACY_STATE_FILE), legacy_json_text()).unwrap();
+        let store = StateStore::load(&dir).unwrap();
+        assert_eq!(store.state.links[0].domain, "web.test");
+        assert!(dir.join(STATE_FILE).exists());
+        assert!(dir.join(MIGRATED_MARKER).exists());
+        assert!(!temp_files_left(&dir));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_rejects_domain_timestamp_above_i64_max() {
+        let dir = tmp_dir("sqlite-timestamp-range");
+        let mut store = StateStore::load(&dir).unwrap();
+        store.state = full_state();
+        store.state.domains[0].created_at = u64::MAX;
+        assert!(store.save().is_err());
+        store.state.domains[0].created_at = 1_700_000_000;
+        store.state.domains[0].expires_at = u64::MAX;
+        assert!(store.save().is_err());
+        store.state.domains[0].expires_at = 1_800_000_000;
+        assert!(store.save().is_ok());
+        let reloaded = StateStore::load(&dir).unwrap();
+        assert_eq!(reloaded.state.domains[0].created_at, 1_700_000_000);
+        assert_eq!(reloaded.state.domains[0].expires_at, 1_800_000_000);
         fs::remove_dir_all(dir).unwrap();
     }
 }
