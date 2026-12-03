@@ -2202,6 +2202,40 @@ mod tests {
         encoder.finish().unwrap()
     }
 
+    /// Same 3-entry shape as `fake_node_tar_gz`, but with no
+    /// symlink entry: the tar extractor refuses symlinks on
+    /// non-Unix platforms by design, so a test that asserts a
+    /// generous budget succeeds (the budget test) must not feed
+    /// it a symlink. The symlink itself is covered by the
+    /// Unix-gated roundtrip test.
+    fn fake_plain_tar_gz(root: &str) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        let script = b"#!/bin/sh\necho \"v22.23.5\"\n";
+        let mut header = tar::Header::new_gnu();
+        header.set_path(format!("{root}/bin/node")).unwrap();
+        header.set_size(script.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        builder.append(&header, &mut Cursor::new(script)).unwrap();
+        let mut header = tar::Header::new_gnu();
+        header.set_path(format!("{root}/README.md")).unwrap();
+        header.set_size(5);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append(&header, &mut Cursor::new(b"hello")).unwrap();
+        let npm = b"#!/bin/sh\necho npm\n";
+        let mut header = tar::Header::new_gnu();
+        header.set_path(format!("{root}/bin/npm")).unwrap();
+        header.set_size(npm.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        builder.append(&header, &mut Cursor::new(npm)).unwrap();
+        let bytes = builder.into_inner().unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        io::copy(&mut Cursor::new(bytes), &mut encoder).unwrap();
+        encoder.finish().unwrap()
+    }
+
     /// The fixture archive's root dir and filename on this
     /// platform, derived from the filename the installer itself
     /// picks, so the fixture tests run on every target instead of
@@ -2881,8 +2915,8 @@ chmod +x "$DIR/bin/php"
     fn extract_budgets_refuse_oversize_and_overcount_archives() {
         let dir = TempDirGuard::new("extract-budget");
         let archive = dir.join("node.tar.gz");
-        fs::write(&archive, fake_node_tar_gz(&current_node_fixture().0)).unwrap();
-        // The fake archive holds ~35 bytes of content in 3
+        fs::write(&archive, fake_plain_tar_gz(&current_node_fixture().0)).unwrap();
+        // The plain archive holds ~50 bytes of content in 3
         // entries: a 10 byte total budget refuses it, a generous
         // budget takes it, a 2-entry cap refuses it.
         let dest = dir.join("out");
