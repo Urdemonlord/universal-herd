@@ -836,7 +836,7 @@ pub fn resolve_installed_version(
 ) -> Result<Option<(PathBuf, String, &'static str)>, ResolveError> {
     let missing_binary = |version: &str, binary: &Path| {
         ResolveError::Internal(format!(
-            "version {version:?} of {runtime} is recorded as installed but its binary is missing at {}; run `runtimes.uninstall` and then `runtimes.install` to reinstall it",
+            "version {version:?} of {runtime} is recorded as installed but its binary is missing at {}; run `runtimes.uninstall` and then `runtimes.install` to reinstall it (if the version is pinned by a project or is the global default, clear the pin with `projects.clear_runtime` or the default with `runtimes.use` first)",
             binary.display()
         ))
     };
@@ -895,22 +895,35 @@ pub fn resolve_installed_version(
     Ok(None)
 }
 
+/// Probe the version of one runtime in one bin dir, without
+/// touching the other runtimes there. `detect_runtimes_in` runs
+/// every known binary in the dir, which is wasteful (and slow
+/// when an unrelated binary hangs) for a resolve that only needs
+/// one runtime.
+fn probe_runtime_version(runtime: &str, bin_dir: &Path) -> Option<String> {
+    let spec = known_runtime(runtime)?;
+    let bin_dir = bin_dir.to_path_buf();
+    let binary = find_program(spec.binary, std::slice::from_ref(&bin_dir))?;
+    run_version(spec, &binary)
+}
+
 /// Probe the live version of a system-manager row. The binary
 /// lives in a shared bin dir the package manager can upgrade in
 /// place, so the recorded version is only trustworthy while the
 /// binary still reports it. An `Internal` error when the binary
-/// reports nothing at all: the install is broken, not absent.
+/// reports nothing at all: the install may be broken, or the
+/// probe may just have timed out under load, so the message
+/// says to retry before reinstalling.
 fn live_system_manager_version(
     row: &RuntimeInstall,
     runtime: &str,
 ) -> Result<String, ResolveError> {
     let dir = Path::new(&row.path);
     let bin_dir = bin_dir_for_install(&row.source, runtime, dir);
-    let probed = detect_runtimes_in(std::slice::from_ref(&bin_dir));
-    match probed.iter().find(|info| info.name == runtime) {
-        Some(info) => Ok(info.version.clone()),
+    match probe_runtime_version(runtime, &bin_dir) {
+        Some(version) => Ok(version),
         None => Err(ResolveError::Internal(format!(
-            "version {:?} of {runtime} is recorded as installed but its binary at {} did not report a version; run `runtimes.uninstall` and then `runtimes.install` to reinstall it",
+            "version {:?} of {runtime} is recorded as installed but its binary at {} did not report a version; retry the request, the probe may have timed out, and run `runtimes.uninstall` and then `runtimes.install` to reinstall it only if the problem persists (if the version is pinned by a project or is the global default, clear the pin with `projects.clear_runtime` or the default with `runtimes.use` first)",
             row.version,
             binary_path_for_install(&row.source, runtime, dir).display()
         ))),
@@ -2084,7 +2097,10 @@ mod tests {
         let row = install_row(dir, "node", "22.23.5", SOURCE_NODE_ARCHIVE);
         // npm ships inside the Herd Node archive: no row of its
         // own, but its binary lives in the Node row's bin dir.
-        let npm_bin = dir.join("node").join("22.23.5").join("bin").join("npm");
+        // The bin dir comes from `bin_dir_for_install`, not a
+        // hard-coded `bin/`: a Node archive is flat on Windows.
+        let row_dir = dir.join("node").join("22.23.5");
+        let npm_bin = bin_dir_for_install(SOURCE_NODE_ARCHIVE, "node", &row_dir).join("npm");
         let detected = vec![detected_info("npm", "10.9.2", npm_bin.to_str().unwrap())];
         let resolved = resolve_installed_version(&[row], &detected, "npm", "10.9.2")
             .unwrap()
@@ -2096,5 +2112,26 @@ mod tests {
             .unwrap()
             .expect("npm resolves");
         assert_eq!(resolved.2, "system");
+    }
+
+    /// The live probe runs only the requested runtime's binary:
+    /// an unrelated binary in the same bin dir is never
+    /// executed, even when it would hang or fail.
+    #[test]
+    #[cfg(unix)]
+    fn live_probe_runs_only_the_requested_runtime() {
+        use std::os::unix::fs::PermissionsExt;
+        let guard = TempDirGuard::new("herd-live-probe-single");
+        let dir = guard.path();
+        let row = system_manager_php_row(dir, "8.3.37", "8.3.37");
+        // A node binary that records every execution: if the
+        // probe ran it, the marker appears.
+        let marker = dir.join("node-was-probed");
+        let node = dir.join("fake-bin").join("node");
+        fs::write(&node, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
+        let live = live_system_manager_version(&row, "php").unwrap();
+        assert_eq!(live, "8.3.37");
+        assert!(!marker.exists(), "the probe must not execute other runtimes");
     }
 }

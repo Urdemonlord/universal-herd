@@ -47,6 +47,17 @@ in spirit: one section per release, grouped by area.
   minor default protects the unique patch it resolves to (and the
   uninstall guard no longer traps the repair when the line is
   ambiguous); the missing-binary hint names uninstall-then-install.
+- Review round 2 (5 findings, all fixed): a concurrent install
+  can no longer leave a registry row pointing at files another
+  install's failed-save cleanup deleted (the store lock is held
+  across the cleanup, and a row is only saved while its
+  directory still exists); the missing-binary and probe-failure
+  hints name the pin/default to clear first and say to retry a
+  failed probe before reinstalling; the system-manager probe
+  runs only the requested runtime's binary, and resolution runs
+  on a blocking thread instead of a Tokio worker; the
+  detected-source test no longer hard-codes the Unix `bin/`
+  layout, so it passes on Windows.
 - Not in this PR: per-site serve and `herd php`/`composer`
   (PR-C), desktop UI, auto-start, per-version php.ini, disk
   size in `runtimes.list`.

@@ -322,7 +322,12 @@ async fn detect_runtimes_path_only() -> Vec<RuntimeInfo> {
 /// and deleting that would remove files the daemon did not
 /// install. A failed removal is reported, not discarded: the
 /// error names the path that is still there and what to do with
-/// it before retrying.
+/// it before retrying. Two concurrent installs for the same
+/// version cannot leave a row pointing at deleted files: the
+/// store write lock is held from the row save through the
+/// removal below, so a second install cannot save its row while
+/// this cleanup runs, and a row is only saved while its
+/// directory still exists (checked below, under the same lock).
 async fn record_installed(
     state: &DaemonState,
     installed: install::Installed,
@@ -338,6 +343,21 @@ async fn record_installed(
             .unwrap_or(0),
     };
     let mut store = state.store.write().await;
+    // A concurrent install for the same version may be cleaning
+    // up this directory after its own registry-save failure
+    // (finding R2-A): refuse to record a row whose files are
+    // gone, instead of leaving a registry row that points at
+    // nothing. Checked under the store lock, so it cannot race
+    // with the cleanup below, which holds the same lock while
+    // it removes the directory.
+    if !installed.path.exists() {
+        return Err(format!(
+            "installed {} {} but its directory {} is no longer there; retry `runtimes.install`",
+            installed.runtime,
+            installed.version,
+            installed.path.display()
+        ));
+    }
     if let Err(error) = store.apply(|s| s.set_runtime_install(row)) {
         let dir = installed.path.clone();
         let dir_display = dir.display().to_string();
@@ -349,7 +369,13 @@ async fn record_installed(
         // below is the pre-existing one.
         let already_registered =
             store.runtime_install(&installed.runtime, &installed.version).is_some();
-        drop(store);
+        // No `drop(store)` here: the lock is held across the
+        // removal below, so the check above and the removal are
+        // one critical section. A concurrent install for the
+        // same version cannot save its row in between (its
+        // `record_installed` blocks on this lock), and when it
+        // runs afterwards the directory check above refuses a
+        // row for the removed files.
         if installed.source == SOURCE_SYSTEM_MANAGER {
             return Err(format!(
                 "installed {} {} but could not record it in the registry: {error}; the package-manager files were kept at {dir_display} (remove them by hand, or leave them: the install is not recorded, so a retry reinstalls them)",
@@ -363,6 +389,10 @@ async fn record_installed(
             ));
         }
         let removal = tokio::task::spawn_blocking(move || fs::remove_dir_all(&dir)).await;
+        // The directory is gone (or the removal failed); the
+        // lock can go before the marker cleanup below, which
+        // only touches a file next to the removed directory.
+        drop(store);
         match removal {
             Ok(Ok(())) => {
                 // The directory is gone, so nothing is left to
@@ -1275,7 +1305,31 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     // PATH-only: a Herd install must not shadow
                     // the system version this validation is about.
                     let detected = detect_runtimes_path_only().await;
-                    match resolve_installed_version(&installs, &detected, &runtime, &wanted) {
+                    // Resolve on a blocking thread: for a
+                    // system-manager row the probe runs the
+                    // binary, and a Tokio worker must not block
+                    // on a child process (see finding R2-E).
+                    let runtime_for_resolve = runtime.clone();
+                    let wanted_for_resolve = wanted.clone();
+                    let resolved = tokio::task::spawn_blocking(move || {
+                        resolve_installed_version(
+                            &installs,
+                            &detected,
+                            &runtime_for_resolve,
+                            &wanted_for_resolve,
+                        )
+                    })
+                    .await;
+                    let resolved = match resolved {
+                        Ok(resolved) => resolved,
+                        Err(error) => {
+                            return internal_error(
+                                request.id,
+                                format!("resolve task failed: {error}"),
+                            );
+                        }
+                    };
+                    match resolved {
                         Ok(Some(_)) => {}
                         Ok(None) => {
                             return invalid_params(
@@ -1348,13 +1402,26 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             // the real system versions, not a Herd install
             // shadowing them.
             let detected = detect_runtimes_path_only().await;
-            match resolve_runtime_for_project(
-                &installs,
-                &defaults,
-                pin.as_ref(),
-                &detected,
-                &runtime,
-            ) {
+            // Resolve on a blocking thread (see `runtimes.use`):
+            // the system-manager probe runs the binary.
+            let runtime_for_resolve = runtime.clone();
+            let resolved = tokio::task::spawn_blocking(move || {
+                resolve_runtime_for_project(
+                    &installs,
+                    &defaults,
+                    pin.as_ref(),
+                    &detected,
+                    &runtime_for_resolve,
+                )
+            })
+            .await;
+            let resolved = match resolved {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    return internal_error(request.id, format!("resolve task failed: {error}"));
+                }
+            };
+            match resolved {
                 Ok(resolved) => Response::success(
                     request.id,
                     json!({
@@ -2867,5 +2934,29 @@ mod tests {
         assert!(err.contains(&file.display().to_string()), "{err}");
         assert!(err.contains("remove it by hand"), "{err}");
         assert!(file.exists(), "the path must still be there for the operator to remove");
+    }
+
+    #[tokio::test]
+    async fn record_installed_refuses_a_missing_directory() {
+        let dir = TempDirGuard::new("record-missing-dir");
+        let state = DaemonState::load(dir.path()).unwrap();
+        // The directory vanished between the install and the
+        // registry save (a concurrent install's cleanup removed
+        // it after its own save failed): recording a row for it
+        // would leave the registry pointing at nothing.
+        let missing = dir.path().join("runtimes").join("node").join("22.23.5");
+        let installed = install::Installed {
+            runtime: "node".to_string(),
+            version: "22.23.5".to_string(),
+            path: missing.clone(),
+            source: crate::runtimes::SOURCE_NODE_ARCHIVE,
+        };
+        let err = record_installed(&state, installed).await.unwrap_err();
+        assert!(err.contains("no longer there"), "{err}");
+        let store = StateStore::load(dir.path()).unwrap();
+        assert!(
+            store.runtime_install("node", "22.23.5").is_none(),
+            "no row must be recorded for a missing directory"
+        );
     }
 }
