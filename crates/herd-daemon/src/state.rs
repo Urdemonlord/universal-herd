@@ -653,9 +653,10 @@ impl StateStore {
 
     /// Set (or replace) the global default version for a runtime.
     /// The version string is stored verbatim: a minor/major
-    /// ("8.4", "22") resolves at resolve-time against the
-    /// installed versions, so the default follows a newer patch
-    /// install of the same line.
+    /// ("8.4", "22") resolves at resolve-time to the unique
+    /// installed patch of that line, so installing a newer patch
+    /// moves the default to it. Resolution fails when two patches
+    /// of the line are installed (ambiguous) or none is.
     pub fn set_runtime_default(&mut self, default: RuntimeDefault) -> StateResult<()> {
         if default.runtime.trim().is_empty() || default.version.trim().is_empty() {
             return Err(invalid("runtime default must name a runtime and a version"));

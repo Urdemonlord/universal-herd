@@ -16,8 +16,8 @@ use install::{
 use proxy::ProxyHandle;
 use runtimes::{
     InstallAction, InstallEnv, ResolveError, RuntimeInfo, SOURCE_SYSTEM_MANAGER,
-    bin_dir_for_install, binary_path_for_install, detect_runtimes_in, find_program,
-    herd_search_dirs, install_plan, known_runtime, known_runtime_names, path_dirs,
+    bin_dir_for_install, binary_path_for_install, detect_runtimes, detect_runtimes_in,
+    find_program, herd_search_dirs, install_plan, known_runtime, known_runtime_names, path_dirs,
     query_toolchain_version, report_installed_version, resolve_installed_version,
     resolve_runtime_for_project, runtimes_root,
 };
@@ -304,6 +304,14 @@ async fn detect_runtimes_herd_aware(state: &DaemonState) -> Vec<RuntimeInfo> {
         .unwrap_or_default()
 }
 
+/// Detect runtimes from PATH only, without Herd installs
+/// prepended. Used by `runtimes.which` and `runtimes.use`, so the
+/// system step of §4.4 sees the real system versions instead of a
+/// Herd install shadowing them.
+async fn detect_runtimes_path_only() -> Vec<RuntimeInfo> {
+    tokio::task::spawn_blocking(detect_runtimes).await.unwrap_or_default()
+}
+
 /// Record a finished install in the registry. On a registry-save
 /// failure the installed directory is removed again, so the row
 /// and the files never disagree: a caller told the install failed
@@ -333,10 +341,24 @@ async fn record_installed(
     if let Err(error) = store.apply(|s| s.set_runtime_install(row)) {
         let dir = installed.path.clone();
         let dir_display = dir.display().to_string();
+        // A retry of an already-registered version (finding #25
+        // adoption with a leftover marker) must not delete the
+        // registered files when the save fails: the row is still
+        // there, so the directory belongs to a recorded install.
+        // `apply` rolled the in-memory state back, so the row
+        // below is the pre-existing one.
+        let already_registered =
+            store.runtime_install(&installed.runtime, &installed.version).is_some();
         drop(store);
         if installed.source == SOURCE_SYSTEM_MANAGER {
             return Err(format!(
                 "installed {} {} but could not record it in the registry: {error}; the package-manager files were kept at {dir_display} (remove them by hand, or leave them: the install is not recorded, so a retry reinstalls them)",
+                installed.runtime, installed.version
+            ));
+        }
+        if already_registered {
+            return Err(format!(
+                "installed {} {} but could not record it in the registry: {error}; the existing install at {dir_display} was kept because it is already registered",
                 installed.runtime, installed.version
             ));
         }
@@ -1138,8 +1160,24 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                         ),
                     );
                 }
+                // A minor default ("22") protects the patch it
+                // resolves to: the unique installed version of
+                // that line. It protects nothing when the line is
+                // ambiguous (two patches): the default is already
+                // broken there, and blocking the uninstall would
+                // trap the repair (uninstall one patch).
+                let default_uses = |default: &RuntimeDefault, version: &str| {
+                    default.version == version
+                        || version.starts_with(&format!("{}.", default.version))
+                };
                 if let Some(default) = store.state.runtime_defaults.iter().find(|default| {
-                    default.runtime == runtime && default.version == install.version
+                    default.runtime == runtime
+                        && default_uses(default, &install.version)
+                        && !store.state.runtime_installs.iter().any(|other| {
+                            other.runtime == runtime
+                                && other.version != install.version
+                                && default_uses(default, &other.version)
+                        })
                 }) {
                     return invalid_params(
                         request.id,
@@ -1234,7 +1272,9 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                         let store = state.store.read().await;
                         store.state.runtime_installs.clone()
                     };
-                    let detected = detect_runtimes_herd_aware(&state).await;
+                    // PATH-only: a Herd install must not shadow
+                    // the system version this validation is about.
+                    let detected = detect_runtimes_path_only().await;
                     match resolve_installed_version(&installs, &detected, &runtime, &wanted) {
                         Ok(Some(_)) => {}
                         Ok(None) => {
@@ -1304,7 +1344,10 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     store.runtime_pin(&path).cloned(),
                 )
             };
-            let detected = detect_runtimes_herd_aware(&state).await;
+            // PATH-only: the system step (§4.4 step 4) must see
+            // the real system versions, not a Herd install
+            // shadowing them.
+            let detected = detect_runtimes_path_only().await;
             match resolve_runtime_for_project(
                 &installs,
                 &defaults,
@@ -2763,6 +2806,45 @@ mod tests {
         assert!(err.contains("kept"), "{err}");
         assert!(err.contains(&bin_dir.display().to_string()), "{err}");
         assert!(marker.exists(), "system-manager files must survive a failed save");
+    }
+
+    #[tokio::test]
+    async fn record_installed_keeps_registered_files_on_save_failure() {
+        let dir = TempDirGuard::new("record-registered");
+        // Seed a registry row for the version first, then break
+        // the save: a retry of this already-registered version
+        // (finding #25 adoption with a leftover marker) must not
+        // delete the registered files when the row cannot be
+        // re-saved.
+        let install_dir = dir.path().join("runtimes").join("node").join("22.23.5");
+        fs::create_dir_all(install_dir.join("bin")).unwrap();
+        let marker = install_dir.join("bin").join("node");
+        fs::write(&marker, b"fake").unwrap();
+        {
+            let mut store = StateStore::load(dir.path()).unwrap();
+            store
+                .apply(|s| {
+                    s.set_runtime_install(RuntimeInstall {
+                        runtime: "node".to_string(),
+                        version: "22.23.5".to_string(),
+                        path: install_dir.to_string_lossy().into_owned(),
+                        source: crate::runtimes::SOURCE_NODE_ARCHIVE.to_string(),
+                        installed_at: 1_700_000_000,
+                    })
+                })
+                .unwrap();
+        }
+        let state = DaemonState::load(dir.path()).unwrap();
+        break_state_db(dir.path());
+        let installed = install::Installed {
+            runtime: "node".to_string(),
+            version: "22.23.5".to_string(),
+            path: install_dir.clone(),
+            source: crate::runtimes::SOURCE_NODE_ARCHIVE,
+        };
+        let err = record_installed(&state, installed).await.unwrap_err();
+        assert!(err.contains("already registered"), "{err}");
+        assert!(marker.exists(), "a registered install must survive a failed save");
     }
 
     #[tokio::test]

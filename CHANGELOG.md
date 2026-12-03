@@ -37,6 +37,16 @@ in spirit: one section per release, grouped by area.
   with a message naming the directory. Reinstalling over an
   orphaned directory adopts it instead of re-downloading.
   No schema change (schema stays 2).
+- Review round 1 (12 findings, all fixed): `runtimes.which` and
+  `runtimes.use` now resolve against PATH-only detection, so a Herd
+  install no longer shadows the system version; a pin for another
+  runtime is ignored; system-manager rows are probed for their live
+  version instead of trusting the recorded one; marker discovery
+  reads only `.json` files; a retry of a registered version no
+  longer deletes its directory when the registry save fails; a
+  minor default protects the unique patch it resolves to (and the
+  uninstall guard no longer traps the repair when the line is
+  ambiguous); the missing-binary hint names uninstall-then-install.
 - Not in this PR: per-site serve and `herd php`/`composer`
   (PR-C), desktop UI, auto-start, per-version php.ini, disk
   size in `runtimes.list`.

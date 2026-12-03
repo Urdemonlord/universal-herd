@@ -1597,9 +1597,12 @@ fn pending_marker_path(config_dir: &Path, runtime: &str, version: &str) -> PathB
 }
 
 /// Persist a pending install before the rename. Written via a
-/// temp file + rename, so a torn marker never parses as a real
-/// one. A write failure is a hard install error: proceeding
-/// without the marker would silently reopen the #25 gap.
+/// temp file + rename, so a partially written marker never parses
+/// as a real one. A temp file left by a crash after the write holds
+/// valid JSON, which is why discovery (`read_pending_installs`)
+/// only reads `.json` files. A write failure is a hard install
+/// error: proceeding without the marker would silently reopen the
+/// #25 gap.
 pub fn write_pending_install(
     config_dir: &Path,
     runtime: &str,
@@ -1642,12 +1645,18 @@ pub fn read_pending_install(
     serde_json::from_str(&body).ok()
 }
 
-/// All pending markers, skipping ones that do not parse.
+/// All pending markers, skipping ones that do not parse. Only
+/// canonical `.json` files are read: a crash after writing the
+/// temp file leaves a `.tmp` with valid JSON, and treating it as
+/// pending would re-adopt the orphan on every startup.
 pub fn read_pending_installs(config_dir: &Path) -> Vec<PendingInstall> {
     let dir = pending_marker_dir(config_dir);
     let Ok(entries) = fs::read_dir(&dir) else { return Vec::new() };
     let mut out = Vec::new();
     for entry in entries.flatten() {
+        if entry.path().extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
         let Ok(body) = fs::read_to_string(entry.path()) else { continue };
         if let Ok(pending) = serde_json::from_str::<PendingInstall>(&body) {
             out.push(pending);
@@ -2694,6 +2703,24 @@ mod tests {
         fs::write(marker_dir.join("node-22.23.5.json"), "{not json").unwrap();
         assert!(read_pending_install(&dir, "node", "22.23.5").is_none());
         assert!(read_pending_installs(&dir).is_empty());
+    }
+
+    /// A temp file left by a crash after the write holds valid
+    /// marker JSON, but discovery only reads canonical `.json`
+    /// files, so it is ignored instead of re-adopted on every
+    /// startup.
+    #[test]
+    fn pending_temp_marker_is_ignored_by_discovery() {
+        let dir = TempDirGuard::new("pending-temp");
+        let marker_dir = dir.join("runtimes").join(".pending");
+        fs::create_dir_all(&marker_dir).unwrap();
+        fs::write(
+            marker_dir.join(".node-22.23.5-abc123.tmp"),
+            r#"{"runtime":"node","version":"22.23.5","source":"node-archive"}"#,
+        )
+        .unwrap();
+        assert!(read_pending_installs(&dir).is_empty());
+        assert!(read_pending_install(&dir, "node", "22.23.5").is_none());
     }
 
     #[test]

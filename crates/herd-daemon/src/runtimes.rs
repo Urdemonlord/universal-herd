@@ -824,7 +824,10 @@ impl ResolveError {
 /// nowhere. A row whose binary is gone is an `Internal` error, not
 /// a silent fall-through: the install is broken, not absent. An
 /// ambiguous prefix is an `Invalid` error naming the versions,
-/// never a silent pick.
+/// never a silent pick. A system-manager row is trusted only when
+/// its binary still reports the recorded version: the package
+/// manager can upgrade it in place, so a stale row falls through
+/// to the detected versions as if it were not there.
 pub fn resolve_installed_version(
     installs: &[RuntimeInstall],
     detected: &[RuntimeInfo],
@@ -833,7 +836,7 @@ pub fn resolve_installed_version(
 ) -> Result<Option<(PathBuf, String, &'static str)>, ResolveError> {
     let missing_binary = |version: &str, binary: &Path| {
         ResolveError::Internal(format!(
-            "version {version:?} of {runtime} is recorded as installed but its binary is missing at {}; reinstall it with `runtimes.install`",
+            "version {version:?} of {runtime} is recorded as installed but its binary is missing at {}; run `runtimes.uninstall` and then `runtimes.install` to reinstall it",
             binary.display()
         ))
     };
@@ -842,7 +845,17 @@ pub fn resolve_installed_version(
         if !binary.is_file() {
             return Err(missing_binary(&row.version, &binary));
         }
-        return Ok(Some((binary, row.version.clone(), "herd")));
+        if row.source == SOURCE_SYSTEM_MANAGER {
+            let live = live_system_manager_version(row, runtime)?;
+            if live == row.version {
+                return Ok(Some((binary, row.version.clone(), "herd")));
+            }
+            // Stale: the recorded version is gone. Fall through
+            // to the detected versions below instead of claiming
+            // the row.
+        } else {
+            return Ok(Some((binary, row.version.clone(), "herd")));
+        }
     }
     let prefix = format!("{wanted}.");
     let matches: Vec<&RuntimeInstall> = installs
@@ -861,15 +874,63 @@ pub fn resolve_installed_version(
         if !binary.is_file() {
             return Err(missing_binary(&row.version, &binary));
         }
-        return Ok(Some((binary, row.version.clone(), "herd")));
+        if row.source == SOURCE_SYSTEM_MANAGER {
+            let live = live_system_manager_version(row, runtime)?;
+            if live.starts_with(&prefix) {
+                return Ok(Some((binary, live, "herd")));
+            }
+            // Stale for this prefix: fall through to detection.
+        } else {
+            return Ok(Some((binary, row.version.clone(), "herd")));
+        }
     }
     if let Some(info) = detected.iter().find(|i| i.name == runtime)
         && (info.version == wanted || info.version.starts_with(&prefix))
         && let Some(path) = &info.path
     {
-        return Ok(Some((PathBuf::from(path), info.version.clone(), "system")));
+        let binary = PathBuf::from(path);
+        let source = detected_source(installs, &binary);
+        return Ok(Some((binary, info.version.clone(), source)));
     }
     Ok(None)
+}
+
+/// Probe the live version of a system-manager row. The binary
+/// lives in a shared bin dir the package manager can upgrade in
+/// place, so the recorded version is only trustworthy while the
+/// binary still reports it. An `Internal` error when the binary
+/// reports nothing at all: the install is broken, not absent.
+fn live_system_manager_version(
+    row: &RuntimeInstall,
+    runtime: &str,
+) -> Result<String, ResolveError> {
+    let dir = Path::new(&row.path);
+    let bin_dir = bin_dir_for_install(&row.source, runtime, dir);
+    let probed = detect_runtimes_in(std::slice::from_ref(&bin_dir));
+    match probed.iter().find(|info| info.name == runtime) {
+        Some(info) => Ok(info.version.clone()),
+        None => Err(ResolveError::Internal(format!(
+            "version {:?} of {runtime} is recorded as installed but its binary at {} did not report a version; run `runtimes.uninstall` and then `runtimes.install` to reinstall it",
+            row.version,
+            binary_path_for_install(&row.source, runtime, dir).display()
+        ))),
+    }
+}
+
+/// Derive the `source` of a detected binary from the registry bin
+/// dirs, as `runtimes.list` does: a binary living in a Herd
+/// install's bin dir (npm inside a Herd Node archive, or a Herd
+/// bin dir the operator added to PATH by hand) is "herd", anything
+/// else detected on PATH is "system".
+fn detected_source(installs: &[RuntimeInstall], binary: &Path) -> &'static str {
+    let bin_dir = binary.parent().map(|parent| parent.to_path_buf()).unwrap_or_default();
+    if installs.iter().any(|install| {
+        bin_dir_for_install(&install.source, &install.runtime, Path::new(&install.path)) == bin_dir
+    }) {
+        "herd"
+    } else {
+        "system"
+    }
 }
 
 /// Resolve the global default (steps 2-3): the stored default
@@ -893,19 +954,21 @@ fn resolve_default(
 }
 
 /// Resolve the system version (step 4): the detected entry for the
-/// runtime, whatever version it reports.
+/// runtime, whatever version it reports. The `source` is derived
+/// from the registry bin dirs, not hard-coded: a Herd bin dir on
+/// PATH by hand still reports "herd", as `runtimes.list` does.
 fn resolve_system(
+    installs: &[RuntimeInstall],
     detected: &[RuntimeInfo],
     runtime: &str,
 ) -> Result<ResolvedRuntime, ResolveError> {
     match detected.iter().find(|i| i.name == runtime) {
         Some(info) => match &info.path {
-            Some(path) => Ok(ResolvedRuntime {
-                binary: PathBuf::from(path),
-                version: info.version.clone(),
-                source: "system",
-                via: "system",
-            }),
+            Some(path) => {
+                let binary = PathBuf::from(path);
+                let source = detected_source(installs, &binary);
+                Ok(ResolvedRuntime { binary, version: info.version.clone(), source, via: "system" })
+            }
             None => Err(ResolveError::Invalid(format!(
                 "runtime {runtime:?} is not installed on this machine; install it with `runtimes.install`"
             ))),
@@ -922,10 +985,12 @@ fn resolve_system(
 /// version → the global default; (3) no pin → the global default;
 /// (4) no default → the system version on PATH; (5) nothing at all
 /// → an error naming `runtimes.install`. A silent fallback to
-/// another version never happens. Detection reports only the first
-/// binary per runtime in search order, so a system version shadowed
-/// by a Herd install is not resolvable here, same as the
-/// `set_runtime` check.
+/// another version never happens. A pin belongs to one runtime: a
+/// pin for another runtime is not a pin for this resolution (a
+/// project holds a single pin, `runtime_pins` is keyed by path).
+/// `detected` is PATH-only detection: Herd installs are covered by
+/// the registry rows, so a Herd binary never shadows a system
+/// version here.
 pub fn resolve_runtime_for_project(
     installs: &[RuntimeInstall],
     defaults: &[RuntimeDefault],
@@ -933,6 +998,7 @@ pub fn resolve_runtime_for_project(
     detected: &[RuntimeInfo],
     runtime: &str,
 ) -> Result<ResolvedRuntime, ResolveError> {
+    let pin = pin.filter(|pin| pin.runtime == runtime);
     if let Some(pin) = pin {
         if let Some(wanted) = &pin.version {
             return match resolve_installed_version(installs, detected, runtime, wanted)? {
@@ -947,12 +1013,12 @@ pub fn resolve_runtime_for_project(
         if let Some(default) = defaults.iter().find(|d| d.runtime == runtime) {
             return resolve_default(installs, detected, runtime, default);
         }
-        return resolve_system(detected, runtime);
+        return resolve_system(installs, detected, runtime);
     }
     if let Some(default) = defaults.iter().find(|d| d.runtime == runtime) {
         return resolve_default(installs, detected, runtime, default);
     }
-    resolve_system(detected, runtime)
+    resolve_system(installs, detected, runtime)
 }
 
 /// Resolve the version reported after `runtimes.install`.
@@ -1938,5 +2004,97 @@ mod tests {
         assert_eq!(resolved.via, "pin");
         assert_eq!(resolved.source, "system");
         assert_eq!(resolved.version, "20.0.0");
+    }
+
+    #[test]
+    fn resolve_pin_for_another_runtime_is_ignored() {
+        // A Node pin on the project must not steer a PHP
+        // resolution: with no PHP default, the system PHP wins.
+        let detected = vec![detected_info("php", "8.3.37", "/usr/bin/php")];
+        let pin = pin_for("/srv/web", "node", Some("22.23.5"));
+        let resolved = resolve_runtime_for_project(&[], &[], Some(&pin), &detected, "php").unwrap();
+        assert_eq!(resolved.via, "system");
+        assert_eq!(resolved.source, "system");
+        assert_eq!(resolved.version, "8.3.37");
+        assert_eq!(resolved.binary, PathBuf::from("/usr/bin/php"));
+        // With a PHP default, the pin falls through to it.
+        let guard = TempDirGuard::new("herd-resolve-pin-other-runtime");
+        let dir = guard.path();
+        let row = install_row(dir, "php", "8.3.37", SOURCE_PHP_ZIP);
+        let defaults = vec![default_for("php", "8.3")];
+        let resolved =
+            resolve_runtime_for_project(&[row], &defaults, Some(&pin), &[], "php").unwrap();
+        assert_eq!(resolved.via, "default");
+        assert_eq!(resolved.version, "8.3.37");
+    }
+
+    /// A fake system-manager PHP install: the binary is a shell
+    /// script reporting the given live version, in the bin dir
+    /// the registry row points at.
+    #[cfg(unix)]
+    fn system_manager_php_row(dir: &Path, recorded: &str, live: &str) -> RuntimeInstall {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("fake-bin");
+        fs::create_dir_all(&bin).unwrap();
+        let php = bin.join("php");
+        fs::write(&php, format!("#!/bin/sh\necho \"PHP {live} (cli)\"\n")).unwrap();
+        fs::set_permissions(&php, fs::Permissions::from_mode(0o755)).unwrap();
+        RuntimeInstall {
+            runtime: "php".to_string(),
+            version: recorded.to_string(),
+            path: bin.to_string_lossy().into_owned(),
+            source: SOURCE_SYSTEM_MANAGER.to_string(),
+            installed_at: 1_700_000_000,
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resolve_system_manager_row_uses_live_version() {
+        let guard = TempDirGuard::new("herd-resolve-sysmgr");
+        let dir = guard.path();
+        let row = system_manager_php_row(dir, "8.3.36", "8.3.37");
+        // The stale recorded version is gone, not installed.
+        let pin = pin_for("/srv/web", "php", Some("8.3.36"));
+        let error =
+            resolve_runtime_for_project(std::slice::from_ref(&row), &[], Some(&pin), &[], "php")
+                .unwrap_err();
+        assert!(error.message().contains("not installed"), "{error:?}");
+        // A prefix pin resolves to the live version.
+        let pin = pin_for("/srv/web", "php", Some("8.3"));
+        let resolved =
+            resolve_runtime_for_project(std::slice::from_ref(&row), &[], Some(&pin), &[], "php")
+                .unwrap();
+        assert_eq!(resolved.version, "8.3.37");
+        assert_eq!(resolved.source, "herd");
+        assert_eq!(resolved.via, "pin");
+        // A recorded version the binary still reports resolves.
+        let row_live = system_manager_php_row(dir, "8.3.37", "8.3.37");
+        let pin = pin_for("/srv/web", "php", Some("8.3.37"));
+        let resolved =
+            resolve_runtime_for_project(&[row_live], &[], Some(&pin), &[], "php").unwrap();
+        assert_eq!(resolved.version, "8.3.37");
+        assert_eq!(resolved.source, "herd");
+    }
+
+    #[test]
+    fn resolve_detected_binary_in_herd_bin_dir_is_herd() {
+        let guard = TempDirGuard::new("herd-resolve-detected-source");
+        let dir = guard.path();
+        let row = install_row(dir, "node", "22.23.5", SOURCE_NODE_ARCHIVE);
+        // npm ships inside the Herd Node archive: no row of its
+        // own, but its binary lives in the Node row's bin dir.
+        let npm_bin = dir.join("node").join("22.23.5").join("bin").join("npm");
+        let detected = vec![detected_info("npm", "10.9.2", npm_bin.to_str().unwrap())];
+        let resolved = resolve_installed_version(&[row], &detected, "npm", "10.9.2")
+            .unwrap()
+            .expect("npm resolves");
+        assert_eq!(resolved.2, "herd");
+        // The same version on plain PATH stays "system".
+        let detected = vec![detected_info("npm", "10.9.2", "/usr/bin/npm")];
+        let resolved = resolve_installed_version(&[], &detected, "npm", "10.9.2")
+            .unwrap()
+            .expect("npm resolves");
+        assert_eq!(resolved.2, "system");
     }
 }

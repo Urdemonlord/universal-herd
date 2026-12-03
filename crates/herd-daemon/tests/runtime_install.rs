@@ -15,7 +15,7 @@
 //! when `HERD_LIVE_DOWNLOAD=1` is set.
 
 #[cfg(unix)]
-use herd_daemon::state::{RuntimeInstall, StateStore};
+use herd_daemon::state::{RuntimeDefault, RuntimeInstall, StateStore};
 use herd_daemon::{DaemonState, serve};
 use herd_protocol::{Request, Response};
 use serde_json::{Value, json};
@@ -567,6 +567,14 @@ async fn runtimes_use_and_which_end_to_end() {
             assert_eq!(which["source"], "system");
             assert_eq!(which["via"], "system");
             assert!(!which["version"].as_str().unwrap().is_empty());
+            // The binary must be a real PATH binary, outside the
+            // seeded Herd install: Herd-first detection used to
+            // return the Herd binary mislabelled as system.
+            let binary = which["binary"].as_str().unwrap();
+            assert!(
+                !std::path::Path::new(binary).starts_with(config_dir.join("runtimes")),
+                "the system case must return a PATH binary, not the seeded Herd install: {binary}"
+            );
         }
         Some(error) => {
             // A runner with no Node at all: the error must name
@@ -659,6 +667,69 @@ async fn runtimes_use_rejects_uninstalled_and_ambiguous() {
             .await,
         -32602
     );
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn runtimes_uninstall_protects_minor_default() {
+    let dir_guard = TempDirGuard::new("herd-runtime-minor-default-test");
+    let config_dir = dir_guard.path().join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    seed_fake_install(&config_dir, "node", "22.23.5", "node-archive");
+    let (mut client, _port) = start_daemon(&config_dir).await;
+
+    // A minor default protects the unique patch it resolves to.
+    client.ok("runtimes.use", json!({"runtime": "node", "version": "22"})).await;
+    let message = client
+        .err_message("runtimes.uninstall", json!({"runtime": "node", "version": "22.23.5"}))
+        .await;
+    assert!(message.contains("global default"), "{message}");
+    let listed = client.ok("runtimes.list", json!({})).await;
+    assert!(
+        listed["runtimes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["name"] == "node" && r["version"] == "22.23.5"),
+        "the protected install must still be listed: {:?}",
+        listed["runtimes"]
+    );
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn runtimes_uninstall_of_ambiguous_minor_default_is_the_repair() {
+    let dir_guard = TempDirGuard::new("herd-runtime-ambiguous-default-test");
+    let config_dir = dir_guard.path().join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    seed_fake_install(&config_dir, "node", "22.23.5", "node-archive");
+    seed_fake_install(&config_dir, "node", "22.22.0", "node-archive");
+    // A minor default set when one patch existed, then a second
+    // patch installed: the default is ambiguous. Set it directly
+    // in the store (`runtimes.use` would refuse the ambiguous
+    // minor); uninstalling one patch is the repair, so the guard
+    // must not block it.
+    {
+        let mut store = StateStore::load(&config_dir).unwrap();
+        store
+            .apply(|s| {
+                s.set_runtime_default(RuntimeDefault {
+                    runtime: "node".to_string(),
+                    version: "22".to_string(),
+                })
+            })
+            .unwrap();
+    }
+    let (mut client, _port) = start_daemon(&config_dir).await;
+    let uninstalled =
+        client.ok("runtimes.uninstall", json!({"runtime": "node", "version": "22.23.5"})).await;
+    assert_eq!(uninstalled["uninstalled"], true);
+    // The default now resolves to the remaining patch.
+    let web = dir_guard.path().join("web");
+    fs::create_dir_all(&web).unwrap();
+    let which = client.ok("runtimes.which", json!({"path": web, "runtime": "node"})).await;
+    assert_eq!(which["version"], "22.22.0");
+    assert_eq!(which["via"], "default");
 }
 
 #[tokio::test]
