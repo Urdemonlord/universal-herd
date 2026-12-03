@@ -297,10 +297,14 @@ async fn set_runtime_rejects_uninstalled_version_naming_install() {
 
     client.ok("projects.link", json!({"path": web, "domain": "myapp"})).await;
     // Q4: the rejection names `runtimes.install`.
+    // The version must not exist on any CI runner: `set_runtime`
+    // accepts a pin when detection finds that version on PATH,
+    // and windows-latest ships Node 22.23.5, so pinning 22.23.5
+    // succeeds there instead of erroring.
     let message = client
         .err_message(
             "projects.set_runtime",
-            json!({"path": web, "runtime": "node", "version": "22.23.5"}),
+            json!({"path": web, "runtime": "node", "version": "99.99.99"}),
         )
         .await;
     assert!(message.contains("runtimes.install"), "{message}");
