@@ -1,0 +1,394 @@
+//! End-to-end tests for the PR-A runtime registry (`runtimes.list`
+//! `source`/`defaults`, `runtimes.uninstall`, and the `set_runtime`
+//! rejection) against a real daemon served on a port 0 listener,
+//! with the state file pointed at a temp dir. Follows the
+//! `g2_g3.rs` pattern: one test function runs the whole flow
+//! sequentially.
+//!
+//! The registry rows are seeded directly through `StateStore`
+//! (with a fake `node` binary in the install dir), so no test
+//! here touches the network: the real download path is covered by
+//! the `install.rs` unit tests (fixture bytes) and by the
+//! env-gated `live_node_install_and_uninstall` test below, which
+//! downloads a real Node archive from nodejs.org and only runs
+//! when `HERD_LIVE_DOWNLOAD=1` is set.
+
+use herd_daemon::state::{RuntimeInstall, StateStore};
+use herd_daemon::{DaemonState, serve};
+use herd_protocol::{Request, Response};
+use serde_json::{Value, json};
+use std::{fs, sync::Arc};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+};
+
+struct Client {
+    stream: tokio::net::tcp::OwnedWriteHalf,
+    reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
+    next_id: u64,
+}
+
+impl Client {
+    async fn connect(port: u16) -> Self {
+        let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (read, write) = stream.into_split();
+        Self { stream: write, reader: BufReader::new(read), next_id: 1 }
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Response {
+        let id = self.next_id;
+        self.next_id += 1;
+        let request = Request {
+            jsonrpc: "2.0".into(),
+            id: json!(id),
+            method: method.into(),
+            params,
+            token: Some("test-token".to_string()),
+        };
+        let mut bytes = serde_json::to_vec(&request).unwrap();
+        bytes.push(b'\n');
+        self.stream.write_all(&bytes).await.unwrap();
+        let mut line = String::new();
+        self.reader.read_line(&mut line).await.unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    async fn ok(&mut self, method: &str, params: Value) -> Value {
+        let response = self.call(method, params).await;
+        assert!(response.error.is_none(), "{method} failed: {:?}", response.error);
+        response.result.unwrap()
+    }
+
+    async fn err_code(&mut self, method: &str, params: Value) -> i32 {
+        let response = self.call(method, params).await;
+        response.error.expect("expected an error").code
+    }
+
+    async fn err_message(&mut self, method: &str, params: Value) -> String {
+        let response = self.call(method, params).await;
+        let error = response.error.expect("expected an error");
+        assert_ne!(error.code, 0);
+        error.message
+    }
+}
+
+/// A temp dir that is removed on drop. Same exclusive-name pattern
+/// as `g2_g3.rs` (each integration test is its own crate, so the
+/// guard is duplicated per file).
+struct TempDirGuard {
+    path: std::path::PathBuf,
+}
+
+static TEMP_DIR_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        for _ in 0..100 {
+            let n = TEMP_DIR_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path =
+                std::env::temp_dir().join(format!("{prefix}-{}-{nanos}-{n}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self { path },
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("cannot create temp dir {}: {error}", path.display()),
+            }
+        }
+        panic!("cannot create an exclusive temp dir for {prefix}");
+    }
+
+    fn path(&self) -> &std::path::PathBuf {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+async fn start_daemon(config_dir: &std::path::Path) -> (Client, u16) {
+    let state = DaemonState::load(config_dir).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let serve_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        serve(listener, serve_state, "test-token".to_string()).await.unwrap();
+    });
+    (Client::connect(port).await, port)
+}
+
+/// A fake installed runtime: a `bin/node` shell script that prints
+/// the given version, plus the registry row pointing at it.
+#[cfg(unix)]
+fn seed_fake_install(config_dir: &std::path::Path, runtime: &str, version: &str, source: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = config_dir.join("runtimes").join(runtime).join(version);
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let script = bin.join(runtime);
+    let printed =
+        if runtime == "node" { format!("v{version}") } else { format!("{runtime} {version}") };
+    fs::write(&script, format!("#!/bin/sh\necho {printed}\n")).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut store = StateStore::load(config_dir).unwrap();
+    store
+        .apply(|s| {
+            s.set_runtime_install(RuntimeInstall {
+                runtime: runtime.to_string(),
+                version: version.to_string(),
+                path: dir.to_string_lossy().into_owned(),
+                source: source.to_string(),
+                installed_at: 1_700_000_000,
+            })
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn runtimes_list_reports_source_and_defaults() {
+    let dir_guard = TempDirGuard::new("herd-runtime-list-test");
+    let base = dir_guard.path().clone();
+    let config_dir = base.join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    #[cfg(unix)]
+    seed_fake_install(&config_dir, "node", "22.23.5", "node-archive");
+    let (mut client, _port) = start_daemon(&config_dir).await;
+
+    let listed = client.ok("runtimes.list", json!({})).await;
+    // `defaults` is present (empty in PR-A; PR-B writes it).
+    assert_eq!(listed["defaults"], json!({}));
+    let runtimes = listed["runtimes"].as_array().unwrap();
+    for runtime in runtimes {
+        let source = runtime["source"].as_str().expect("every entry has a source");
+        assert!(source == "herd" || source == "system", "unexpected source {source}");
+    }
+    #[cfg(unix)]
+    {
+        let node = runtimes.iter().find(|r| r["name"] == "node").expect("seeded node listed");
+        assert_eq!(node["version"], "22.23.5");
+        assert_eq!(node["source"], "herd");
+    }
+}
+
+#[tokio::test]
+async fn runtimes_install_rejects_unknown_and_out_of_catalog() {
+    let dir_guard = TempDirGuard::new("herd-runtime-install-reject-test");
+    let config_dir = dir_guard.path().join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    let (mut client, _port) = start_daemon(&config_dir).await;
+
+    let message = client.err_message("runtimes.install", json!({"runtime": "zig"})).await;
+    assert!(message.contains("unknown runtime"), "{message}");
+    // Node 18 is EOL and outside the PR-A catalog: refused before
+    // any network access, with the supported majors named.
+    let message =
+        client.err_message("runtimes.install", json!({"runtime": "node", "version": "18"})).await;
+    assert!(message.contains("20, 22, 24"), "{message}");
+    // PHP 8.6 is too new for the catalog.
+    let message =
+        client.err_message("runtimes.install", json!({"runtime": "php", "version": "8.6"})).await;
+    assert!(message.contains("8.1"), "{message}");
+}
+
+#[tokio::test]
+async fn runtimes_uninstall_flow_with_pin_guard() {
+    let dir_guard = TempDirGuard::new("herd-runtime-uninstall-test");
+    let base = dir_guard.path().clone();
+    let config_dir = base.join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    let web = base.join("web");
+    fs::create_dir_all(&web).unwrap();
+    fs::write(web.join("package.json"), "{}").unwrap();
+    #[cfg(unix)]
+    seed_fake_install(&config_dir, "node", "22.23.5", "node-archive");
+    let (mut client, _port) = start_daemon(&config_dir).await;
+
+    // Unknown versions are a caller error, not a silent no-op.
+    assert_eq!(
+        client
+            .err_code("runtimes.uninstall", json!({"runtime": "node", "version": "20.0.0"}))
+            .await,
+        -32602
+    );
+    // A missing `version` param is a caller error too.
+    assert_eq!(client.err_code("runtimes.uninstall", json!({"runtime": "node"})).await, -32602);
+
+    #[cfg(unix)]
+    {
+        // The seeded version pins: the daemon sees it through the
+        // Herd-aware detection, so set_runtime accepts it.
+        client.ok("projects.link", json!({"path": web, "domain": "myapp"})).await;
+        client
+            .ok(
+                "projects.set_runtime",
+                json!({"path": web, "runtime": "node", "version": "22.23.5"}),
+            )
+            .await;
+        // Uninstall refuses while the pin exists.
+        let message = client
+            .err_message("runtimes.uninstall", json!({"runtime": "node", "version": "22.23.5"}))
+            .await;
+        assert!(message.contains("pinned"), "{message}");
+        client.ok("projects.clear_runtime", json!({"path": web})).await;
+        // A minor prefix resolves when it names exactly one row.
+        let removed =
+            client.ok("runtimes.uninstall", json!({"runtime": "node", "version": "22"})).await;
+        assert_eq!(removed["uninstalled"], true);
+        assert_eq!(removed["version"], "22.23.5");
+        assert_eq!(removed["files_kept"], false);
+        // Files and row are both gone.
+        assert!(!config_dir.join("runtimes").join("node").join("22.23.5").exists());
+        let listed = client.ok("runtimes.list", json!({})).await;
+        assert!(
+            !listed["runtimes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["name"] == "node" && r["version"] == "22.23.5")
+        );
+        // A second uninstall of the same version is an error again.
+        assert_eq!(
+            client
+                .err_code("runtimes.uninstall", json!({"runtime": "node", "version": "22.23.5"}))
+                .await,
+            -32602
+        );
+    }
+}
+
+#[tokio::test]
+async fn runtimes_uninstall_prefix_ambiguity() {
+    let dir_guard = TempDirGuard::new("herd-runtime-uninstall-ambig-test");
+    let config_dir = dir_guard.path().join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    #[cfg(unix)]
+    {
+        seed_fake_install(&config_dir, "node", "22.23.5", "node-archive");
+        seed_fake_install(&config_dir, "node", "22.22.0", "node-archive");
+    }
+    let (mut client, _port) = start_daemon(&config_dir).await;
+
+    #[cfg(unix)]
+    {
+        // "22" names two installs: refused, with both named.
+        let message = client
+            .err_message("runtimes.uninstall", json!({"runtime": "node", "version": "22"}))
+            .await;
+        assert!(message.contains("22.23.5") && message.contains("22.22.0"), "{message}");
+        // A full version uninstalls exactly one.
+        let removed =
+            client.ok("runtimes.uninstall", json!({"runtime": "node", "version": "22.22.0"})).await;
+        assert_eq!(removed["version"], "22.22.0");
+    }
+}
+
+#[tokio::test]
+async fn set_runtime_rejects_uninstalled_version_naming_install() {
+    let dir_guard = TempDirGuard::new("herd-runtime-set-runtime-test");
+    let base = dir_guard.path().clone();
+    let config_dir = base.join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    let web = base.join("web");
+    fs::create_dir_all(&web).unwrap();
+    fs::write(web.join("package.json"), "{}").unwrap();
+    let (mut client, _port) = start_daemon(&config_dir).await;
+
+    client.ok("projects.link", json!({"path": web, "domain": "myapp"})).await;
+    // Q4: the rejection names `runtimes.install`.
+    let message = client
+        .err_message(
+            "projects.set_runtime",
+            json!({"path": web, "runtime": "node", "version": "22.23.5"}),
+        )
+        .await;
+    assert!(message.contains("runtimes.install"), "{message}");
+}
+
+#[tokio::test]
+async fn schema_v1_database_loads_through_the_daemon() {
+    let dir_guard = TempDirGuard::new("herd-runtime-v1-db-test");
+    let config_dir = dir_guard.path().join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    // A version-1 database (the PR #30 schema), built by hand:
+    // the daemon must start on it and migrate it to version 2.
+    let db_path = config_dir.join("state.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL); \
+             CREATE TABLE parked_paths(path TEXT PRIMARY KEY); \
+             CREATE TABLE links(path TEXT PRIMARY KEY, domain TEXT NOT NULL UNIQUE); \
+             CREATE TABLE services(name TEXT PRIMARY KEY, command TEXT NOT NULL, args TEXT NOT NULL, port INTEGER, workdir TEXT, kind TEXT); \
+             CREATE TABLE runtime_pins(path TEXT PRIMARY KEY, runtime TEXT NOT NULL, version TEXT); \
+             CREATE TABLE domains(domain TEXT PRIMARY KEY, cert_file TEXT NOT NULL, key_file TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, issuer TEXT NOT NULL); \
+             INSERT INTO meta(key, value) VALUES ('schema_version', '1'); \
+             INSERT INTO parked_paths(path) VALUES ('/srv/projects');",
+        )
+        .unwrap();
+    }
+    let (mut client, _port) = start_daemon(&config_dir).await;
+    let status = client.ok("system.status", json!({})).await;
+    assert_eq!(status["protocol"], "1.7");
+    let listed = client.ok("runtimes.list", json!({})).await;
+    assert!(listed["runtimes"].is_array());
+    // The database on disk is version 2 now.
+    let version: String = {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(version, "2");
+}
+
+/// A real Node.js install from nodejs.org, end to end through the
+/// RPC: download, SHA-256 verify, extract, probe, registry row,
+/// pin, uninstall. Only runs when `HERD_LIVE_DOWNLOAD=1` is set,
+/// so CI never downloads ~25 MB per run; run it in the sandbox
+/// with the variable set before opening the PR.
+#[tokio::test]
+async fn live_node_install_and_uninstall() {
+    if std::env::var("HERD_LIVE_DOWNLOAD").is_err() {
+        eprintln!("skipping live Node download test (set HERD_LIVE_DOWNLOAD=1 to run it)");
+        return;
+    }
+    let dir_guard = TempDirGuard::new("herd-runtime-live-test");
+    let base = dir_guard.path().clone();
+    let config_dir = base.join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    let web = base.join("web");
+    fs::create_dir_all(&web).unwrap();
+    fs::write(web.join("package.json"), "{}").unwrap();
+    let (mut client, _port) = start_daemon(&config_dir).await;
+
+    let installed =
+        client.ok("runtimes.install", json!({"runtime": "node", "version": "22"})).await;
+    let version = installed["version"].as_str().unwrap().to_string();
+    assert!(version.starts_with("22."), "installed {version}");
+    assert_eq!(installed["installed"], true);
+    let install_dir = std::path::PathBuf::from(installed["path"].as_str().unwrap());
+    assert!(install_dir.join("bin").join("node").exists());
+    // The installed version is listed as Herd-managed and pins.
+    let listed = client.ok("runtimes.list", json!({})).await;
+    let node = listed["runtimes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "node" && r["version"] == version)
+        .expect("installed node listed");
+    assert_eq!(node["source"], "herd");
+    client.ok("projects.link", json!({"path": web, "domain": "myapp"})).await;
+    client
+        .ok("projects.set_runtime", json!({"path": web, "runtime": "node", "version": version}))
+        .await;
+    client.ok("projects.clear_runtime", json!({"path": web})).await;
+    let removed =
+        client.ok("runtimes.uninstall", json!({"runtime": "node", "version": version})).await;
+    assert_eq!(removed["uninstalled"], true);
+    assert!(!install_dir.exists());
+}

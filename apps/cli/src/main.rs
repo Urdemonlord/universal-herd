@@ -101,12 +101,29 @@ enum ProjectCommand {
 enum RuntimeCommand {
     /// List runtimes detected on this machine.
     List,
-    /// Install a runtime version. Only Rust (via rustup) is installed
-    /// by the daemon; anything else fails with a manual-install hint.
+    /// Install a runtime version: Rust (via rustup), Node (official
+    /// archive from nodejs.org), or PHP (official Windows zip, or
+    /// Homebrew/apt/dnf on macOS/Linux). The version is positional
+    /// (`herd runtimes install php 8.3`); `--version` still works.
     Install {
         runtime: String,
-        #[arg(long)]
+        /// Version to install: a Node major ("22") or full version
+        /// ("22.23.5"), a PHP minor ("8.3") or full version
+        /// ("8.3.37"), a Rust toolchain ("stable", "1.85.0").
+        /// Defaults: Node 22, PHP 8.4, Rust stable.
         version: Option<String>,
+        #[arg(long = "version")]
+        version_flag: Option<String>,
+    },
+    /// Uninstall a runtime version the daemon installed. Refuses
+    /// versions a project pins, the global default, and versions
+    /// installed through the OS package manager (those stay the
+    /// manager's to remove).
+    Uninstall {
+        runtime: String,
+        /// Full version ("22.23.5", "8.3.37"); a minor/major
+        /// ("8.3", "22") works when it names exactly one install.
+        version: String,
     },
 }
 
@@ -292,12 +309,30 @@ async fn main() -> Result<()> {
         Command::Runtimes { command: RuntimeCommand::List } => {
             print_call("runtimes.list", json!({})).await
         }
-        Command::Runtimes { command: RuntimeCommand::Install { runtime, version } } => {
+        Command::Runtimes {
+            command: RuntimeCommand::Install { runtime, version, version_flag },
+        } => {
+            // `--version 8.3` and a bare `8.3` mean the same thing;
+            // giving both with different values is a caller error,
+            // not a coin toss.
+            let version = match (version, version_flag) {
+                (Some(positional), Some(flag)) if positional != flag => {
+                    eprintln!(
+                        "error: two different versions given: {positional:?} and --version {flag:?}"
+                    );
+                    std::process::exit(2);
+                }
+                (Some(positional), _) => Some(positional),
+                (None, flag) => flag,
+            };
             let mut params = json!({"runtime": runtime});
             if let Some(version) = version {
                 params["version"] = json!(version);
             }
             print_call("runtimes.install", params).await
+        }
+        Command::Runtimes { command: RuntimeCommand::Uninstall { runtime, version } } => {
+            print_call("runtimes.uninstall", json!({"runtime": runtime, "version": version})).await
         }
         Command::Domains { command: DomainCommand::List } => {
             print_call("domains.list", json!({})).await

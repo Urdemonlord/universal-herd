@@ -2215,7 +2215,7 @@ mod tests {
     mod resolver_shim_tests {
         use super::*;
         use crate::runtimes::{
-            clear_test_path_prepend, set_test_path_override, set_test_path_prepend,
+            TEST_PATH_LOCK, clear_test_path_prepend, set_test_path_override, set_test_path_prepend,
         };
         use std::os::unix::fs::PermissionsExt;
         use std::sync::Mutex;
@@ -2227,6 +2227,13 @@ mod tests {
             dir: std::path::PathBuf,
             log: std::path::PathBuf,
             _guard: std::sync::MutexGuard<'static, ()>,
+            // The PATH override is process-global and shared with
+            // the install tests (`install.rs`), which hold the
+            // same lock: without it a concurrent install test
+            // would see this test's shim dir as its PATH (and
+            // vice versa). Acquired before SHIM_LOCK everywhere,
+            // so the lock order is always PATH then SHIM.
+            _path_guard: std::sync::MutexGuard<'static, ()>,
         }
 
         impl Shims {
@@ -2409,6 +2416,8 @@ mod tests {
                 // holding the lock; its Shims drop clears the
                 // prepend before the guard is released, so
                 // recovering from poisoning is safe.
+                let path_guard =
+                    TEST_PATH_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 let guard = SHIM_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 let n = SHIM_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let dir =
@@ -2481,7 +2490,7 @@ mod tests {
                 // /run/systemd/network: the daemon runs as the
                 // test user here and must not touch system paths.
                 set_test_networkd_dir(Some(dir.join("networkd")));
-                Self { dir, log, _guard: guard }
+                Self { dir, log, _guard: guard, _path_guard: path_guard }
             }
 
             fn calls(&self) -> Vec<String> {

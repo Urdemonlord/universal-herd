@@ -7,9 +7,12 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+base64.workspace = true
 directories.workspace = true
+flate2.workspace = true
 fs2.workspace = true
 herd-core = { path = "../herd-core" }
+hex.workspace = true
 hickory-proto.workspace = true
 hickory-resolver.workspace = true
 hickory-server.workspace = true
@@ -19,18 +22,23 @@ hyper-util.workspace = true
 libc.workspace = true
 herd-protocol = { path = "../herd-protocol" }
 rustls.workspace = true
+rustls-native-certs.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+rusqlite.workspace = true
 hickory-proto.workspace = true
 hickory-resolver.workspace = true
 hickory-server.workspace = true

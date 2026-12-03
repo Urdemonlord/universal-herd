@@ -5,6 +5,42 @@ in spirit: one section per release, grouped by area.
 
 ## [Unreleased]
 
+### Runtime provisioning (PR-A)
+
+- `runtimes.install` now installs Node.js from the official
+  nodejs.org/dist archives on Linux, macOS, and Windows (LTS 20,
+  22, 24; a major resolves to its newest patch, a full version
+  must match exactly, and the archive is verified against the
+  release `SHASUMS256.txt` before extraction), and PHP on
+  Windows from the official windows.php.net NTS zips (8.1-8.5,
+  verified against the SBOM `.cdx.json` next to each archive;
+  `php.ini-development` is copied to `php.ini` when no `php.ini`
+  exists). PHP on macOS and Linux is delegated to the OS package
+  manager (Homebrew / apt / dnf) and never downloaded as a
+  third-party binary. Downloads go to a `.download` temp file,
+  extraction to a `.tmp` sibling directory, then an atomic
+  rename into `runtimes/<runtime>/<version>`; zip-slip and
+  symlink-escape entries are refused.
+- New `runtimes.uninstall` (exact version, or a major/minor
+  prefix matching exactly one install; refuses pinned versions
+  and the global default) and `runtimes.list` now reports
+  `source` (`herd` or `system`) plus the `defaults` map.
+  `projects.set_runtime` rejects a version that is not installed
+  with -32602 naming `runtimes install`. `herd runtime
+  uninstall <runtime> <version>` is the CLI for it.
+- New `runtime_installs` and `runtime_defaults` tables, schema
+  1 to 2 migration on load (a v1 database keeps its pins and
+  loads normally). Protocol 1.6 to 1.7.
+- The HTTP client is a minimal rustls client built in the
+  daemon, not ureq: ureq 2 sends the request target in absolute
+  form behind a proxy, which the sandbox egress proxy rejects
+  inside a CONNECT tunnel. A real Node install is tested live
+  in the sandbox; a real PHP install can only be tested live
+  on Windows or macOS.
+- Not in this PR: `runtimes.use`/`which` (PR-B), per-site serve
+  and `herd php`/`composer` (PR-C), desktop UI, auto-start,
+  per-version php.ini, disk size in `runtimes.list`.
+
 ### Desktop (Tauri 2 + Svelte 5)
 
 - Linux and macOS installers from CI (PR #31): a new `linux-macos`

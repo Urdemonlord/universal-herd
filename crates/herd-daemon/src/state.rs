@@ -54,7 +54,10 @@ pub const MIGRATED_MARKER: &str = "state.json.migrated";
 /// start instead of racing the first one's migration.
 pub const DAEMON_LOCK_FILE: &str = "daemon.lock";
 /// Current SQLite schema version, stored in the `meta` table.
-pub const SCHEMA_VERSION: u32 = 1;
+/// Version 1 is the PR #30 schema (six tables). Version 2 (PR-A,
+/// v0.3.0) adds `runtime_installs` and `runtime_defaults` for the
+/// runtime registry.
+pub const SCHEMA_VERSION: u32 = 2;
 /// Version of the legacy JSON format, still checked while migrating.
 pub const STATE_VERSION: u32 = 1;
 
@@ -108,6 +111,35 @@ pub struct Link {
 
 /// A per-project runtime pin (G2): one project locked to one
 /// installed runtime version. `path` is the canonical project dir.
+/// A runtime version installed by the daemon itself (PR-A, v0.3.0).
+/// System runtimes (found on PATH, or installed by the OS package
+/// manager before the daemon ever ran) are never recorded here.
+/// `path` is the install directory, not the binary: the binary lives
+/// under it (`bin/node` on Unix, `node.exe` / `php.exe` at the root
+/// on Windows), except for `system-manager` rows, where `path` is
+/// the directory that holds the binary (e.g. the Homebrew cellar
+/// bin dir or `/usr/bin`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeInstall {
+    pub runtime: String,
+    /// Resolved full version, e.g. "22.23.5" or "8.3.37".
+    pub version: String,
+    pub path: String,
+    /// How it was installed: "node-archive" | "php-zip" |
+    /// "system-manager".
+    pub source: String,
+    /// Unix seconds when the install finished.
+    pub installed_at: u64,
+}
+
+/// A global default version per runtime (PR-B writes it; PR-A only
+/// creates the table and reports it through `runtimes.list`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeDefault {
+    pub runtime: String,
+    pub version: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimePin {
     pub path: String,
@@ -162,6 +194,12 @@ pub struct State {
     /// G3 secured domains (certificate index; files live in `certs/`).
     #[serde(default)]
     pub domains: Vec<DomainCert>,
+    /// PR-A runtime registry: versions installed by the daemon.
+    #[serde(default)]
+    pub runtime_installs: Vec<RuntimeInstall>,
+    /// PR-A runtime defaults (empty until PR-B writes them).
+    #[serde(default)]
+    pub runtime_defaults: Vec<RuntimeDefault>,
 }
 
 /// Validate and normalize a domain. Lowercases the input, appends the
@@ -333,8 +371,12 @@ impl StateStore {
     pub fn load(dir: &Path) -> StateResult<Self> {
         let path = dir.join(STATE_FILE);
         if path.exists() {
-            let (conn, _created) = open_connection(&path)?;
+            let (mut conn, _created) = open_connection(&path)?;
             let state = read_state(&conn)?;
+            // A version-1 database loads fine and is upgraded here,
+            // in place, before the store is handed out: every
+            // `StateStore` ever returned holds a version-2 database.
+            migrate_schema_v1_to_v2(&mut conn)?;
             // Repair a marker lost to a crash between the migration
             // rename and the marker write, or to a failed marker
             // write the operator retried past: the database is
@@ -567,6 +609,47 @@ impl StateStore {
         self.state.runtime_pins.iter().find(|p| p.path == path)
     }
 
+    /// Record a runtime version the daemon installed, replacing any
+    /// row for the same (runtime, version). The row is only a
+    /// record: it does not prove the files still exist, and an
+    /// install of the same version refuses while the row and the
+    /// directory both exist.
+    pub fn set_runtime_install(&mut self, install: RuntimeInstall) -> StateResult<()> {
+        if install.runtime.trim().is_empty() || install.version.trim().is_empty() {
+            return Err(invalid("runtime install must name a runtime and a version"));
+        }
+        if install.path.trim().is_empty() {
+            return Err(invalid("runtime install must name an install path"));
+        }
+        self.state
+            .runtime_installs
+            .retain(|i| !(i.runtime == install.runtime && i.version == install.version));
+        self.state.runtime_installs.push(install);
+        Ok(())
+    }
+
+    /// Remove a runtime install row. Errors when the row does not
+    /// exist, so an uninstall of a version the daemon never
+    /// installed is a caller error, not a silent no-op.
+    pub fn remove_runtime_install(&mut self, runtime: &str, version: &str) -> StateResult<()> {
+        let before = self.state.runtime_installs.len();
+        self.state.runtime_installs.retain(|i| !(i.runtime == runtime && i.version == version));
+        if self.state.runtime_installs.len() == before {
+            return Err(invalid(format!(
+                "runtime {runtime} version {version} is not installed by Herd"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn runtime_install(&self, runtime: &str, version: &str) -> Option<&RuntimeInstall> {
+        self.state.runtime_installs.iter().find(|i| i.runtime == runtime && i.version == version)
+    }
+
+    pub fn runtime_default(&self, runtime: &str) -> Option<&RuntimeDefault> {
+        self.state.runtime_defaults.iter().find(|d| d.runtime == runtime)
+    }
+
     /// Insert or replace a domain's certificate record.
     pub fn upsert_domain(&mut self, cert: DomainCert) {
         self.state.domains.retain(|d| d.domain != cert.domain);
@@ -600,6 +683,8 @@ CREATE TABLE IF NOT EXISTS links(path TEXT PRIMARY KEY, domain TEXT NOT NULL UNI
 CREATE TABLE IF NOT EXISTS services(name TEXT PRIMARY KEY, command TEXT NOT NULL, args TEXT NOT NULL, port INTEGER, workdir TEXT, kind TEXT);
 CREATE TABLE IF NOT EXISTS runtime_pins(path TEXT PRIMARY KEY, runtime TEXT NOT NULL, version TEXT);
 CREATE TABLE IF NOT EXISTS domains(domain TEXT PRIMARY KEY, cert_file TEXT NOT NULL, key_file TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, issuer TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS runtime_installs(runtime TEXT NOT NULL, version TEXT NOT NULL, path TEXT NOT NULL, source TEXT NOT NULL, installed_at INTEGER NOT NULL, PRIMARY KEY (runtime, version));
+CREATE TABLE IF NOT EXISTS runtime_defaults(runtime TEXT PRIMARY KEY, version TEXT NOT NULL);
 ";
 
 /// Write the whole state into an open connection inside one
@@ -612,7 +697,8 @@ fn write_state(conn: &mut Connection, state: &State, created: bool) -> StateResu
     let tx = conn.transaction()?;
     tx.execute_batch(
         "DELETE FROM parked_paths; DELETE FROM links; DELETE FROM services; \
-         DELETE FROM runtime_pins; DELETE FROM domains;",
+         DELETE FROM runtime_pins; DELETE FROM domains; \
+         DELETE FROM runtime_installs; DELETE FROM runtime_defaults;",
     )?;
     {
         let mut stmt = tx.prepare("INSERT INTO parked_paths(path) VALUES (?1)")?;
@@ -681,6 +767,34 @@ fn write_state(conn: &mut Connection, state: &State, created: bool) -> StateResu
                 expires_at,
                 domain.issuer,
             ])?;
+        }
+    }
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO runtime_installs(runtime, version, path, source, installed_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for install in &state.runtime_installs {
+            let installed_at = i64::try_from(install.installed_at).map_err(|_| {
+                invalid(format!(
+                    "runtime {} {} installed_at {} is out of range for storage",
+                    install.runtime, install.version, install.installed_at
+                ))
+            })?;
+            stmt.execute(rusqlite::params![
+                install.runtime,
+                install.version,
+                install.path,
+                install.source,
+                installed_at,
+            ])?;
+        }
+    }
+    {
+        let mut stmt =
+            tx.prepare("INSERT INTO runtime_defaults(runtime, version) VALUES (?1, ?2)")?;
+        for default in &state.runtime_defaults {
+            stmt.execute(rusqlite::params![default.runtime, default.version])?;
         }
     }
     tx.execute(
@@ -755,45 +869,63 @@ fn ensure_schema(conn: &Connection, created: bool) -> StateResult<()> {
 }
 
 /// Check an existing database without modifying it: every expected
-/// table must exist and the stored schema version must be the one
-/// this build knows. Runs only SELECTs, so a rejected database is
-/// left byte-identical. A zero-byte file has no tables and is
-/// rejected as corrupt, not initialized as empty.
+/// table must exist and the stored schema version must be one this
+/// build knows. Runs only SELECTs, so a rejected database is left
+/// byte-identical. A zero-byte file has no tables and is rejected
+/// as corrupt, not initialized as empty.
+///
+/// Version 1 (PR #30) has six tables; version 2 (PR-A) adds
+/// `runtime_installs` and `runtime_defaults`. A version-1 database
+/// is accepted here and migrated to version 2 by `load` right
+/// after `read_state`; the migration is what makes the new tables
+/// appear, never this check.
 fn validate_schema(conn: &Connection) -> StateResult<()> {
-    const EXPECTED_TABLES: [&str; 6] =
-        ["meta", "parked_paths", "links", "services", "runtime_pins", "domains"];
+    let version: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |row| row.get(0))
+        .optional()?;
+    let expected_tables: &[&str] = match version.as_deref() {
+        Some("1") => &["meta", "parked_paths", "links", "services", "runtime_pins", "domains"],
+        Some("2") => &[
+            "meta",
+            "parked_paths",
+            "links",
+            "services",
+            "runtime_pins",
+            "domains",
+            "runtime_installs",
+            "runtime_defaults",
+        ],
+        Some(other) => {
+            return Err(StateError::Db(format!(
+                "unsupported state schema version {other} (expected {SCHEMA_VERSION}); refusing to load"
+            )));
+        }
+        None => {
+            return Err(StateError::Db(
+                "state database is corrupt: schema version is missing; refusing to load"
+                    .to_string(),
+            ));
+        }
+    };
     let mut stmt = conn.prepare(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN \
-         ('meta', 'parked_paths', 'links', 'services', 'runtime_pins', 'domains')",
+         ('meta', 'parked_paths', 'links', 'services', 'runtime_pins', 'domains', \
+         'runtime_installs', 'runtime_defaults')",
     )?;
     let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
     let mut present = Vec::new();
     for row in rows {
         present.push(row?);
     }
-    let missing: Vec<&str> = EXPECTED_TABLES
-        .iter()
-        .copied()
-        .filter(|table| !present.iter().any(|name| name == table))
-        .collect();
+    let missing: Vec<&&str> =
+        expected_tables.iter().filter(|table| !present.iter().any(|name| name == *table)).collect();
     if !missing.is_empty() {
         return Err(StateError::Db(format!(
             "state database is corrupt: missing table(s) {}; refusing to load",
-            missing.join(", ")
+            missing.iter().map(|table| **table).collect::<Vec<&str>>().join(", ")
         )));
     }
-    let version: Option<String> = conn
-        .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |row| row.get(0))
-        .optional()?;
-    match version.as_deref() {
-        Some("1") => Ok(()),
-        Some(other) => Err(StateError::Db(format!(
-            "unsupported state schema version {other} (expected {SCHEMA_VERSION}); refusing to load"
-        ))),
-        None => Err(StateError::Db(
-            "state database is corrupt: schema version is missing; refusing to load".to_string(),
-        )),
-    }
+    Ok(())
 }
 
 /// Read the whole state out of an open database. Rows come back in
@@ -890,7 +1022,74 @@ fn read_state(conn: &Connection) -> StateResult<State> {
             state.domains.push(row.map_err(StateError::from)?);
         }
     }
+    // Version-2 tables only exist on a version-2 database. A
+    // version-1 database loads with empty registry rows and is
+    // migrated by `load` right after this returns.
+    if stored_schema_version(conn)?.as_deref() == Some("2") {
+        {
+            let mut stmt = conn.prepare(
+                "SELECT runtime, version, path, source, installed_at \
+                 FROM runtime_installs ORDER BY rowid",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let installed_at: i64 = row.get(4)?;
+                let installed_at = u64::try_from(installed_at).map_err(|_| {
+                    rusqlite::Error::InvalidColumnName(format!(
+                        "runtime installed_at {installed_at} is out of range"
+                    ))
+                })?;
+                Ok(RuntimeInstall {
+                    runtime: row.get(0)?,
+                    version: row.get(1)?,
+                    path: row.get(2)?,
+                    source: row.get(3)?,
+                    installed_at,
+                })
+            })?;
+            for row in rows {
+                state.runtime_installs.push(row.map_err(StateError::from)?);
+            }
+        }
+        {
+            let mut stmt =
+                conn.prepare("SELECT runtime, version FROM runtime_defaults ORDER BY rowid")?;
+            let rows = stmt.query_map([], |row| {
+                Ok(RuntimeDefault { runtime: row.get(0)?, version: row.get(1)? })
+            })?;
+            for row in rows {
+                state.runtime_defaults.push(row?);
+            }
+        }
+    }
     Ok(state)
+}
+
+/// Read the stored schema version from the `meta` table, if the
+/// table and the row exist. Used by `read_state` (to decide whether
+/// the version-2 tables exist) and by the schema migration.
+fn stored_schema_version(conn: &Connection) -> StateResult<Option<String>> {
+    let version: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |row| row.get(0))
+        .optional()?;
+    Ok(version)
+}
+
+/// Migrate a version-1 database to version 2 in place: create the
+/// two registry tables and stamp the version. Runs inside one
+/// transaction, so a failure leaves the database at version 1.
+/// Idempotent: a version-2 (or newer) database is left alone.
+fn migrate_schema_v1_to_v2(conn: &mut Connection) -> StateResult<()> {
+    if stored_schema_version(conn)?.as_deref() != Some("1") {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS runtime_installs(runtime TEXT NOT NULL, version TEXT NOT NULL, path TEXT NOT NULL, source TEXT NOT NULL, installed_at INTEGER NOT NULL, PRIMARY KEY (runtime, version)); \
+         CREATE TABLE IF NOT EXISTS runtime_defaults(runtime TEXT PRIMARY KEY, version TEXT NOT NULL); \
+         UPDATE meta SET value = '2' WHERE key = 'schema_version';",
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Read the old JSON store with the exact validation it always had:
@@ -1657,6 +1856,127 @@ mod tests {
         assert_eq!(reloaded.state.parked_paths, store.state.parked_paths);
         assert_eq!(reloaded.state.links.len(), store.state.links.len());
         assert_eq!(reloaded.state.services.len(), store.state.services.len());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn runtime_installs_upsert_remove_and_survive_reload() {
+        let dir = tmp_dir("runtime-installs");
+        let mut store = StateStore::load(&dir).unwrap();
+        assert!(store.state.runtime_installs.is_empty());
+        assert!(store.state.runtime_defaults.is_empty());
+        store
+            .set_runtime_install(RuntimeInstall {
+                runtime: "node".into(),
+                version: "22.23.5".into(),
+                path: "/cfg/runtimes/node/22.23.5".into(),
+                source: "node-archive".into(),
+                installed_at: 1_700_000_000,
+            })
+            .unwrap();
+        // Re-installing the same version replaces, it does not duplicate.
+        store
+            .set_runtime_install(RuntimeInstall {
+                runtime: "node".into(),
+                version: "22.23.5".into(),
+                path: "/cfg/runtimes/node/22.23.5".into(),
+                source: "node-archive".into(),
+                installed_at: 1_700_000_001,
+            })
+            .unwrap();
+        assert_eq!(store.state.runtime_installs.len(), 1);
+        assert_eq!(store.state.runtime_installs[0].installed_at, 1_700_000_001);
+        assert_eq!(store.runtime_install("node", "22.23.5").unwrap().source, "node-archive");
+        assert!(store.runtime_install("node", "20.0.0").is_none());
+        assert!(store.remove_runtime_install("node", "20.0.0").is_err());
+        store.remove_runtime_install("node", "22.23.5").unwrap();
+        assert!(store.state.runtime_installs.is_empty());
+        assert!(
+            store
+                .set_runtime_install(RuntimeInstall {
+                    runtime: "php".into(),
+                    version: "8.3.37".into(),
+                    path: "/cfg/runtimes/php/8.3.37".into(),
+                    source: "php-zip".into(),
+                    installed_at: 1_700_000_002,
+                })
+                .is_ok()
+        );
+        store.save().unwrap();
+        let reloaded = StateStore::load(&dir).unwrap();
+        assert_eq!(reloaded.state.runtime_installs.len(), 1);
+        assert_eq!(reloaded.state.runtime_installs[0].runtime, "php");
+        assert_eq!(reloaded.state.runtime_installs[0].version, "8.3.37");
+        assert_eq!(reloaded.state.runtime_installs[0].source, "php-zip");
+        assert_eq!(reloaded.state.runtime_installs[0].installed_at, 1_700_000_002);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn runtime_defaults_survive_reload() {
+        let dir = tmp_dir("runtime-defaults");
+        let mut store = StateStore::load(&dir).unwrap();
+        store
+            .state
+            .runtime_defaults
+            .push(RuntimeDefault { runtime: "php".into(), version: "8.4.0".into() });
+        store.save().unwrap();
+        let reloaded = StateStore::load(&dir).unwrap();
+        assert_eq!(reloaded.runtime_default("php").unwrap().version, "8.4.0");
+        assert!(reloaded.runtime_default("node").is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A version-1 database (the PR #30 schema, built here by hand
+    /// from the v1 DDL because current code never creates one) loads
+    /// with its rows intact and is migrated to version 2 in place.
+    #[test]
+    fn schema_v1_database_migrates_to_v2_on_load() {
+        let dir = tmp_dir("schema-v1-migration");
+        let db_path = dir.join(STATE_FILE);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL); \
+                 CREATE TABLE parked_paths(path TEXT PRIMARY KEY); \
+                 CREATE TABLE links(path TEXT PRIMARY KEY, domain TEXT NOT NULL UNIQUE); \
+                 CREATE TABLE services(name TEXT PRIMARY KEY, command TEXT NOT NULL, args TEXT NOT NULL, port INTEGER, workdir TEXT, kind TEXT); \
+                 CREATE TABLE runtime_pins(path TEXT PRIMARY KEY, runtime TEXT NOT NULL, version TEXT); \
+                 CREATE TABLE domains(domain TEXT PRIMARY KEY, cert_file TEXT NOT NULL, key_file TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, issuer TEXT NOT NULL); \
+                 INSERT INTO meta(key, value) VALUES ('schema_version', '1'); \
+                 INSERT INTO runtime_pins(path, runtime, version) VALUES ('/srv/web', 'node', '22.0.0');",
+            )
+            .unwrap();
+        }
+        let mut store = StateStore::load(&dir).unwrap();
+        // The v1 rows survive, the registry starts empty.
+        assert_eq!(store.state.runtime_pins.len(), 1);
+        assert_eq!(store.runtime_pin("/srv/web").unwrap().runtime, "node");
+        assert!(store.state.runtime_installs.is_empty());
+        assert!(store.state.runtime_defaults.is_empty());
+        // The database on disk is version 2 now.
+        let version: String = {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(version, "2");
+        // A second load is a no-op migration, and new rows persist.
+        store
+            .set_runtime_install(RuntimeInstall {
+                runtime: "node".into(),
+                version: "22.23.5".into(),
+                path: "/cfg/runtimes/node/22.23.5".into(),
+                source: "node-archive".into(),
+                installed_at: 1_700_000_000,
+            })
+            .unwrap();
+        store.save().unwrap();
+        let reloaded = StateStore::load(&dir).unwrap();
+        assert_eq!(reloaded.state.runtime_pins.len(), 1);
+        assert_eq!(reloaded.state.runtime_installs.len(), 1);
         fs::remove_dir_all(dir).unwrap();
     }
 
