@@ -10,21 +10,23 @@ use dns::DnsHandle;
 use herd_core::{ProjectCandidate, detect_project, scan_projects};
 use herd_protocol::{PROTOCOL_VERSION, Request, Response};
 use install::{
-    InstallUrls, RustlsHttpClient, install_node, install_php_system, install_php_windows,
+    InstallUrls, RustlsHttpClient, clear_pending_install, install_node, install_php_system,
+    install_php_windows, reconcile_pending_installs,
 };
 use proxy::ProxyHandle;
 use runtimes::{
-    InstallAction, InstallEnv, RuntimeInfo, SOURCE_SYSTEM_MANAGER, bin_dir_for_install,
-    binary_path_for_install, detect_runtimes_in, find_program, herd_search_dirs, install_plan,
-    known_runtime, known_runtime_names, path_dirs, query_toolchain_version,
-    report_installed_version, runtimes_root,
+    InstallAction, InstallEnv, ResolveError, RuntimeInfo, SOURCE_SYSTEM_MANAGER,
+    bin_dir_for_install, binary_path_for_install, detect_runtimes_in, find_program,
+    herd_search_dirs, install_plan, known_runtime, known_runtime_names, path_dirs,
+    query_toolchain_version, report_installed_version, resolve_installed_version,
+    resolve_runtime_for_project, runtimes_root,
 };
 use serde_json::{Value, json};
 #[cfg(test)]
 use state::Link;
 use state::{
-    DomainCert, RuntimeInstall, RuntimePin, ServiceDef, State, StateError, StateStore, auto_domain,
-    catalog_default, normalize_domain, validate_service_name,
+    DomainCert, RuntimeDefault, RuntimeInstall, RuntimePin, ServiceDef, State, StateError,
+    StateStore, auto_domain, catalog_default, normalize_domain, validate_service_name,
 };
 use std::{
     fs, io,
@@ -131,7 +133,9 @@ pub struct DaemonState {
     /// Serializes runtime operations (PR-A): `projects.set_runtime`
     /// and `runtimes.uninstall` both take this lock and hold it
     /// through the whole handler, so a pin cannot commit after
-    /// the uninstall check but before the removal. Lock order:
+    /// the uninstall check but before the removal. `runtimes.use`
+    /// (PR-B) takes it too, so a default cannot be set for a
+    /// version an uninstall is removing. Lock order:
     /// this lock before any store lock, never the reverse, and
     /// no other handler takes it. Holding it across the
     /// `spawn_blocking` removal is safe: the blocking closure
@@ -159,7 +163,13 @@ impl DaemonState {
         // drops and the lock is released.
         fs::create_dir_all(dir).map_err(StateError::Io)?;
         let daemon_lock = state::acquire_daemon_lock(dir)?;
-        let store = StateStore::load(dir)?;
+        let mut store = StateStore::load(dir)?;
+        // Finding #25 (PR-B): adopt orphaned archive installs
+        // (a crash between the rename and the registry row) and
+        // drop stale markers. Best-effort: a failed reconcile
+        // leaves the marker for the next startup and never fails
+        // daemon startup.
+        reconcile_pending_installs(dir, &mut store);
         let supervisor = Supervisor::new(dir.join("logs")).map_err(StateError::Io)?;
         Ok(Arc::new(Self {
             store: RwLock::new(store),
@@ -240,6 +250,15 @@ fn invalid_params(id: Value, message: impl Into<String>) -> Response {
 
 fn internal_error(id: Value, message: impl Into<String>) -> Response {
     Response::error(id, -32010, message)
+}
+
+/// Map a resolution failure to its JSON-RPC code: a caller error
+/// is -32602, broken daemon state is -32010.
+fn resolve_error(id: Value, error: ResolveError) -> Response {
+    match error {
+        ResolveError::Invalid(message) => invalid_params(id, message),
+        ResolveError::Internal(message) => internal_error(id, message),
+    }
 }
 
 /// Map a state error to its JSON-RPC code: bad input is -32602, IO and
@@ -323,7 +342,11 @@ async fn record_installed(
         }
         let removal = tokio::task::spawn_blocking(move || fs::remove_dir_all(&dir)).await;
         match removal {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => {
+                // The directory is gone, so nothing is left to
+                // adopt: drop the pending marker too.
+                clear_pending_install(state.config_dir(), &installed.runtime, &installed.version);
+            }
             Ok(Err(io_error)) => {
                 return Err(format!(
                     "installed {} {} but could not record it in the registry: {error}; the install directory {dir_display} could not be removed ({io_error}); remove it by hand before retrying `runtimes.install`, or the retry reports \"already installed\"",
@@ -342,6 +365,8 @@ async fn record_installed(
             installed.runtime, installed.version
         ));
     }
+    // The row is durable: the pending marker's job is done.
+    clear_pending_install(state.config_dir(), &installed.runtime, &installed.version);
     Ok(installed)
 }
 
@@ -1174,6 +1199,131 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     json!({"runtime": runtime, "version": install.version, "uninstalled": true, "files_kept": files_kept}),
                 ),
                 Err(error) => state_error(request.id, error),
+            }
+        }
+        "runtimes.use" => {
+            let runtime = match required_str(&request, "runtime") {
+                Ok(runtime) => runtime.to_string(),
+                Err(response) => return response,
+            };
+            if known_runtime(&runtime).is_none() {
+                return invalid_params(
+                    request.id,
+                    format!(
+                        "unknown runtime {runtime:?}; known runtimes: {}",
+                        known_runtime_names().join(", ")
+                    ),
+                );
+            }
+            let version = match optional_version_param(&request) {
+                Ok(version) => version,
+                Err(response) => return response,
+            };
+            // One runtime-operation lock for the whole handler
+            // (see the `runtimes` field): a default cannot be set
+            // for a version an uninstall is removing.
+            let _runtime_lock = state.runtimes.lock().await;
+            match version {
+                Some(wanted) => {
+                    // The default must name an installed version:
+                    // a default pointing at nothing would fail
+                    // every later resolution instead of failing
+                    // here, clearly. The stored string is verbatim
+                    // ("8.4"); it resolves at resolve-time.
+                    let installs = {
+                        let store = state.store.read().await;
+                        store.state.runtime_installs.clone()
+                    };
+                    let detected = detect_runtimes_herd_aware(&state).await;
+                    match resolve_installed_version(&installs, &detected, &runtime, &wanted) {
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            return invalid_params(
+                                request.id,
+                                format!(
+                                    "version {wanted:?} of {runtime} is not installed; install it with `runtimes.install`"
+                                ),
+                            );
+                        }
+                        Err(error) => return resolve_error(request.id, error),
+                    }
+                    let mut store = state.store.write().await;
+                    match store.apply(|s| {
+                        s.set_runtime_default(RuntimeDefault {
+                            runtime: runtime.clone(),
+                            version: wanted.clone(),
+                        })
+                    }) {
+                        Ok(()) => Response::success(
+                            request.id,
+                            json!({"runtime": runtime, "version": wanted}),
+                        ),
+                        Err(error) => state_error(request.id, error),
+                    }
+                }
+                None => {
+                    let mut store = state.store.write().await;
+                    match store.apply(|s| s.clear_runtime_default(&runtime)) {
+                        Ok(()) => Response::success(
+                            request.id,
+                            json!({"runtime": runtime, "version": Value::Null}),
+                        ),
+                        Err(error) => state_error(request.id, error),
+                    }
+                }
+            }
+        }
+        "runtimes.which" => {
+            let path = match canonical_dir(&request, "path") {
+                Ok(path) => path,
+                Err(response) => return response,
+            };
+            let runtime = match required_str(&request, "runtime") {
+                Ok(runtime) => runtime.to_string(),
+                Err(response) => return response,
+            };
+            if known_runtime(&runtime).is_none() {
+                return invalid_params(
+                    request.id,
+                    format!(
+                        "unknown runtime {runtime:?}; known runtimes: {}",
+                        known_runtime_names().join(", ")
+                    ),
+                );
+            }
+            // Read-only: no runtime-operation lock (same as
+            // `runtimes.list`). The path need not be a known
+            // project: without a pin the resolution falls through
+            // to the default and the system version.
+            let (installs, defaults, pin) = {
+                let store = state.store.read().await;
+                let path = path_string(&path);
+                (
+                    store.state.runtime_installs.clone(),
+                    store.state.runtime_defaults.clone(),
+                    store.runtime_pin(&path).cloned(),
+                )
+            };
+            let detected = detect_runtimes_herd_aware(&state).await;
+            match resolve_runtime_for_project(
+                &installs,
+                &defaults,
+                pin.as_ref(),
+                &detected,
+                &runtime,
+            ) {
+                Ok(resolved) => Response::success(
+                    request.id,
+                    json!({
+                        "path": path,
+                        "runtime": runtime,
+                        "binary": resolved.binary,
+                        "version": resolved.version,
+                        "source": resolved.source,
+                        "via": resolved.via,
+                    }),
+                ),
+                Err(error) => resolve_error(request.id, error),
             }
         }
         "projects.set_runtime" => {

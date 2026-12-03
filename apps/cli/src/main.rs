@@ -125,6 +125,20 @@ enum RuntimeCommand {
         /// ("8.3", "22") works when it names exactly one install.
         version: String,
     },
+    /// Set the global default version of a runtime (`herd runtimes
+    /// use php 8.4`). No version clears the default; projects
+    /// without a pin then fall back to the system version.
+    Use {
+        runtime: String,
+        /// Version to make the default: full ("22.23.5",
+        /// "8.3.37") or a major/minor ("22", "8.3") naming
+        /// exactly one installed version.
+        version: Option<String>,
+    },
+    /// Resolve the binary a project would use (`herd runtimes
+    /// which <path> node`): project pin, then the global
+    /// default, then the system version.
+    Which { path: PathBuf, runtime: String },
 }
 
 #[derive(Subcommand)]
@@ -333,6 +347,17 @@ async fn main() -> Result<()> {
         }
         Command::Runtimes { command: RuntimeCommand::Uninstall { runtime, version } } => {
             print_call("runtimes.uninstall", json!({"runtime": runtime, "version": version})).await
+        }
+        Command::Runtimes { command: RuntimeCommand::Use { runtime, version } } => {
+            let mut params = json!({"runtime": runtime});
+            if let Some(version) = version {
+                params["version"] = json!(version);
+            }
+            print_call("runtimes.use", params).await
+        }
+        Command::Runtimes { command: RuntimeCommand::Which { path, runtime } } => {
+            let absolute = canonical_dir(&path)?;
+            print_call("runtimes.which", json!({"path": absolute, "runtime": runtime})).await
         }
         Command::Domains { command: DomainCommand::List } => {
             print_call("domains.list", json!({})).await

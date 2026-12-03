@@ -5,6 +5,42 @@ in spirit: one section per release, grouped by area.
 
 ## [Unreleased]
 
+### Runtime provisioning (PR-B)
+
+- New `runtimes.use` (set the global default version of a
+  runtime, or clear it with no version) and `runtimes.which`
+  (resolve the binary a project would use: project pin, then
+  the global default, then the system version, then a clear
+  error naming `runtimes install`). A version stored as the
+  default is kept verbatim ("8.4") and resolved at
+  resolve-time; it must be installed (exact, a unique
+  major/minor prefix, or detected), or the call fails with
+  -32602. `herd runtimes use <runtime> <version>` and
+  `herd runtimes which <path> <runtime>` are the CLI for them.
+  Protocol 1.7 to 1.8.
+- Behaviour change, deliberate: a pin with `version: None`
+  in `projects.set_runtime` now means "use the global
+  default for this runtime" (resolution step 2), not "no
+  version pinned". A project with such a pin follows the
+  default, and a project with no pin at all does the same.
+  A pin with a version still has to be installed, and a
+  missing version fails clearly instead of falling back
+  silently to another version.
+- Finding #25 (interrupted install recovery): the daemon
+  now writes a pending-install marker before the atomic
+  rename into `runtimes/<runtime>/<version>` and deletes it
+  once the registry row is durable. On startup it reconciles
+  orphaned markers: marker plus a directory whose probed
+  version matches is adopted into the registry; marker with
+  no directory is dropped; a directory whose probed version
+  does not match keeps its marker and the reinstall refuses
+  with a message naming the directory. Reinstalling over an
+  orphaned directory adopts it instead of re-downloading.
+  No schema change (schema stays 2).
+- Not in this PR: per-site serve and `herd php`/`composer`
+  (PR-C), desktop UI, auto-start, per-version php.ini, disk
+  size in `runtimes.list`.
+
 ### Runtime provisioning (PR-A)
 
 - `runtimes.install` now installs Node.js from the official

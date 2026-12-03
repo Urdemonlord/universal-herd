@@ -6,7 +6,7 @@ no PHP-FPM.
 
 > The `1.3` in this document is the protocol version that
 > introduced these proxy methods; it is historical. The current
-> protocol is 1.7, TLS termination lives on 443 by default (see
+> protocol is 1.8, TLS termination lives on 443 by default (see
 > `docs/daemon-tls-pr3.md`), and the RPC examples below predate
 > TLS: `proxy.start` now also binds a TLS listener unless
 > `tls_port` is null (CLI `--no-tls`).
@@ -60,7 +60,7 @@ stored as `/srv/web/.` still matches the project `/srv/web`.
 ## Methods
 
 Protocol version is `1.3` (`system.status` reports it). This is
-the historical version from PR-1; the current protocol is 1.7
+the historical version from PR-1; the current protocol is 1.8
 (see the note at the top of this document).
 
 ### `proxy.routes`

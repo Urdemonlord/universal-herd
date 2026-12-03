@@ -35,6 +35,7 @@ use crate::runtimes::{
     detect_runtimes_in, extract_version, find_program, install_dir, minor_of, path_dirs,
     runtimes_root,
 };
+use crate::state::{RuntimeInstall, StateStore};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
@@ -48,7 +49,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Official Node.js distribution root.
@@ -1572,6 +1573,203 @@ fn probe_installed(runtime: &str, source: &str, dir: &Path) -> Result<String, St
     Ok(info.version.clone())
 }
 
+/// A pending archive install (finding #25, PR-B): written to disk
+/// before the atomic rename into place, deleted once the registry
+/// row is durable. A crash between the rename and the row leaves
+/// the directory without a row; the marker is what distinguishes
+/// that orphan from a properly registered install, so a reinstall
+/// can adopt it instead of refusing "already installed".
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PendingInstall {
+    pub runtime: String,
+    pub version: String,
+    pub source: String,
+}
+
+/// Directory holding pending-install markers:
+/// `<config_dir>/runtimes/.pending/`.
+fn pending_marker_dir(config_dir: &Path) -> PathBuf {
+    runtimes_root(config_dir).join(".pending")
+}
+
+fn pending_marker_path(config_dir: &Path, runtime: &str, version: &str) -> PathBuf {
+    pending_marker_dir(config_dir).join(format!("{runtime}-{version}.json"))
+}
+
+/// Persist a pending install before the rename. Written via a
+/// temp file + rename, so a torn marker never parses as a real
+/// one. A write failure is a hard install error: proceeding
+/// without the marker would silently reopen the #25 gap.
+pub fn write_pending_install(
+    config_dir: &Path,
+    runtime: &str,
+    version: &str,
+    source: &str,
+) -> Result<(), String> {
+    let dir = pending_marker_dir(config_dir);
+    fs::create_dir_all(&dir)
+        .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    let pending = PendingInstall {
+        runtime: runtime.to_string(),
+        version: version.to_string(),
+        source: source.to_string(),
+    };
+    let body = serde_json::to_string(&pending)
+        .map_err(|error| format!("cannot encode pending install: {error}"))?;
+    let tmp = dir.join(format!(".{runtime}-{version}-{}.tmp", unique_suffix()));
+    fs::write(&tmp, body).map_err(|error| format!("cannot write {}: {error}", tmp.display()))?;
+    fs::rename(&tmp, pending_marker_path(config_dir, runtime, version)).map_err(|error| {
+        let _ = fs::remove_file(&tmp);
+        format!("cannot write pending install marker: {error}")
+    })?;
+    Ok(())
+}
+
+/// Delete a pending marker. Best-effort: a missing marker is not
+/// an error, and a failed delete never fails the install.
+pub fn clear_pending_install(config_dir: &Path, runtime: &str, version: &str) {
+    let _ = fs::remove_file(pending_marker_path(config_dir, runtime, version));
+}
+
+/// Read one pending marker. `None` when there is no marker or it
+/// does not parse: a corrupt marker is never trusted.
+pub fn read_pending_install(
+    config_dir: &Path,
+    runtime: &str,
+    version: &str,
+) -> Option<PendingInstall> {
+    let body = fs::read_to_string(pending_marker_path(config_dir, runtime, version)).ok()?;
+    serde_json::from_str(&body).ok()
+}
+
+/// All pending markers, skipping ones that do not parse.
+pub fn read_pending_installs(config_dir: &Path) -> Vec<PendingInstall> {
+    let dir = pending_marker_dir(config_dir);
+    let Ok(entries) = fs::read_dir(&dir) else { return Vec::new() };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(body) = fs::read_to_string(entry.path()) else { continue };
+        if let Ok(pending) = serde_json::from_str::<PendingInstall>(&body) {
+            out.push(pending);
+        }
+    }
+    out
+}
+
+/// Adopt one pending install: the directory must exist and its
+/// binary must report the marker's version. `Ok(None)` means the
+/// directory is gone (the install never finished). `Err` means the
+/// directory is there but corrupt or the wrong version: the marker
+/// is left in place so the reinstall path can refuse with a clear
+/// message. The marker is NOT cleared here: the caller clears it
+/// only after the registry row is durable, so a crash between
+/// adoption and the row leaves the marker for the next reconcile.
+fn try_adopt_pending(
+    config_dir: &Path,
+    pending: &PendingInstall,
+) -> Result<Option<Installed>, String> {
+    let dir = install_dir(config_dir, &pending.runtime, &pending.version);
+    if !dir.exists() {
+        return Ok(None);
+    }
+    let source = match pending.source.as_str() {
+        SOURCE_NODE_ARCHIVE => SOURCE_NODE_ARCHIVE,
+        SOURCE_PHP_ZIP => SOURCE_PHP_ZIP,
+        other => {
+            return Err(format!(
+                "the orphaned {} {} install at {} has an unknown source {other:?}; remove the directory by hand and reinstall",
+                pending.runtime,
+                pending.version,
+                dir.display()
+            ));
+        }
+    };
+    match probe_installed(&pending.runtime, source, &dir) {
+        Ok(probed) if probed == pending.version => Ok(Some(Installed {
+            runtime: pending.runtime.clone(),
+            version: pending.version.clone(),
+            path: dir,
+            source,
+        })),
+        Ok(probed) => Err(format!(
+            "the orphaned {} {} install at {} reports version {probed}; remove the directory by hand and reinstall",
+            pending.runtime,
+            pending.version,
+            dir.display()
+        )),
+        Err(error) => Err(format!(
+            "the orphaned {} {} install at {} could not be probed ({error}); remove the directory by hand and reinstall",
+            pending.runtime,
+            pending.version,
+            dir.display()
+        )),
+    }
+}
+
+/// Adopt an orphaned install on reinstall (finding #25): when the
+/// final directory already exists and a pending marker says the
+/// install never reached the registry, probe the directory and
+/// return it without re-downloading, so the caller records the
+/// row. `Ok(None)` means there is no marker: the directory is a
+/// registered install (or an orphan from before markers existed)
+/// and the caller refuses as before.
+fn adopt_orphan_install(
+    config_dir: &Path,
+    runtime: &str,
+    version: &str,
+) -> Result<Option<Installed>, String> {
+    let Some(pending) = read_pending_install(config_dir, runtime, version) else {
+        return Ok(None);
+    };
+    match try_adopt_pending(config_dir, &pending)? {
+        Some(installed) => {
+            // Do NOT clear the marker here: the caller
+            // (`record_installed`) clears it only once the
+            // registry row is durable. Clearing it now would
+            // reopen the #25 gap for a crash between the
+            // adoption and the row write (orphan with no
+            // marker, no row, and no recovery).
+            Ok(Some(installed))
+        }
+        None => {
+            clear_pending_install(config_dir, runtime, version);
+            Ok(None)
+        }
+    }
+}
+
+/// Reconcile pending installs at daemon startup (finding #25): an
+/// orphaned directory whose binary reports the marker's version
+/// gets its registry row; a marker whose directory is gone is
+/// deleted; a corrupt orphan is left for the reinstall path to
+/// refuse clearly. Best-effort: a failed row write leaves the
+/// marker for the next startup, and never fails daemon startup.
+pub fn reconcile_pending_installs(config_dir: &Path, store: &mut StateStore) {
+    for pending in read_pending_installs(config_dir) {
+        match try_adopt_pending(config_dir, &pending) {
+            Ok(Some(installed)) => {
+                let row = RuntimeInstall {
+                    runtime: installed.runtime.clone(),
+                    version: installed.version.clone(),
+                    path: installed.path.to_string_lossy().into_owned(),
+                    source: installed.source.to_string(),
+                    installed_at: SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|duration| duration.as_secs())
+                        .unwrap_or(0),
+                };
+                if store.apply(|s| s.set_runtime_install(row)).is_ok() {
+                    clear_pending_install(config_dir, &pending.runtime, &pending.version);
+                }
+            }
+            Ok(None) => {
+                clear_pending_install(config_dir, &pending.runtime, &pending.version);
+            }
+            Err(_) => {}
+        }
+    }
+}
+
 /// Download, verify, extract, and probe a Node.js install, then
 /// atomically rename it into `<config_dir>/runtimes/node/<full>`.
 /// The caller records the registry row only after this returns
@@ -1594,6 +1792,12 @@ pub fn install_node(
     let filename = node_archive_filename(&full, os, arch)?;
     let dir = install_dir(config_dir, "node", &full);
     if dir.exists() {
+        // Finding #25: an orphaned directory (a crash between the
+        // rename and the registry row) is adopted here instead of
+        // refused, so the caller records the row.
+        if let Some(installed) = adopt_orphan_install(config_dir, "node", &full)? {
+            return Ok(installed);
+        }
         return Err(format!(
             "Node.js {full} is already installed at {}; run `runtimes.uninstall` first",
             dir.display()
@@ -1655,6 +1859,10 @@ pub fn install_node(
             fs::create_dir_all(parent)
                 .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
         }
+        // Finding #25: persist the pending install before the
+        // rename, so a crash before the registry row leaves a
+        // marker the reinstall (or the next startup) can adopt.
+        write_pending_install(config_dir, "node", &full, SOURCE_NODE_ARCHIVE)?;
         fs::rename(&tmp_dir, &dir)
             .map_err(|error| format!("cannot move {} into place: {error}", tmp_dir.display()))?;
         Ok(())
@@ -1705,6 +1913,11 @@ pub fn install_php_windows(
     let filename = php_zip_filename(&full, vs);
     let dir = install_dir(config_dir, "php", &full);
     if dir.exists() {
+        // Finding #25: adopt an orphaned directory (see
+        // `install_node`).
+        if let Some(installed) = adopt_orphan_install(config_dir, "php", &full)? {
+            return Ok(installed);
+        }
         return Err(format!(
             "PHP {full} is already installed at {}; run `runtimes.uninstall` first",
             dir.display()
@@ -1765,6 +1978,9 @@ pub fn install_php_windows(
             fs::create_dir_all(parent)
                 .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
         }
+        // Finding #25: persist the pending install before the
+        // rename (see `install_node`).
+        write_pending_install(config_dir, "php", &full, SOURCE_PHP_ZIP)?;
         fs::rename(&tmp_dir, &dir)
             .map_err(|error| format!("cannot move {} into place: {error}", tmp_dir.display()))?;
         Ok(())
@@ -2402,8 +2618,82 @@ mod tests {
             let name = entry.unwrap().file_name().to_string_lossy().into_owned();
             name.contains(".tmp") || name.contains(".download")
         }));
-        // A second install of the same version refuses.
+        // A second install of the same version refuses: in
+        // production `record_installed` clears the pending marker
+        // once the registry row is durable, so simulate that step
+        // here; without the marker the orphaned directory is not
+        // adopted (see `install_node_adopts_orphan_with_pending_marker`).
+        clear_pending_install(&dir, "node", "22.23.5");
         assert!(install_node(&dir, "22", &urls, &http).is_err());
+    }
+
+    /// Finding #25: a second install over a directory left by an
+    /// install that crashed before the registry row was written
+    /// adopts the directory instead of re-downloading it. The
+    /// fixture client serves no archive here, so a download
+    /// attempt would fail and prove the adoption skipped it.
+    #[test]
+    #[cfg(unix)]
+    fn install_node_adopts_orphan_with_pending_marker() {
+        let dir = TempDirGuard::new("node-adopt");
+        let (root, filename) = current_node_fixture();
+        let archive = fake_node_tar_gz(&root);
+        let hash = sha256_hex(&archive);
+        let urls = InstallUrls {
+            node_dist: "https://fixtures.invalid/node".to_string(),
+            ..InstallUrls::default()
+        };
+        let shasums_url = "https://fixtures.invalid/node/v22.23.5/SHASUMS256.txt";
+        let archive_url = format!("https://fixtures.invalid/node/v22.23.5/{filename}");
+        let http = FixtureHttpClient::default()
+            .with(
+                "https://fixtures.invalid/node/index.json",
+                r#"[{"version":"v22.23.5","files":["linux-x64"]}]"#,
+            )
+            .with(shasums_url, format!("{hash}  {filename}\n"))
+            .with(archive_url.as_str(), archive);
+        let installed = install_node(&dir, "22", &urls, &http).unwrap();
+        assert_eq!(installed.version, "22.23.5");
+        // The pending marker is still present: the caller
+        // (`record_installed`) clears it only once the registry
+        // row is durable, and this test never records the row.
+        // That is exactly the crashed-install state.
+        assert!(read_pending_install(&dir, "node", "22.23.5").is_some());
+        // A retry with no archive available adopts the orphan
+        // instead of downloading.
+        let http_no_archive = FixtureHttpClient::default().with(
+            "https://fixtures.invalid/node/index.json",
+            r#"[{"version":"v22.23.5","files":["linux-x64"]}]"#,
+        );
+        let adopted = install_node(&dir, "22", &urls, &http_no_archive).unwrap();
+        assert_eq!(adopted.version, "22.23.5");
+        assert_eq!(adopted.path, installed.path);
+        assert_eq!(adopted.source, SOURCE_NODE_ARCHIVE);
+    }
+
+    /// Finding #25 marker round-trip: write, read back, list,
+    /// clear. A corrupt marker is never trusted: the single read
+    /// returns None and the list skips it.
+    #[test]
+    fn pending_marker_roundtrip_and_corrupt_marker_is_skipped() {
+        let dir = TempDirGuard::new("pending-marker");
+        write_pending_install(&dir, "node", "22.23.5", "node-archive").unwrap();
+        let read = read_pending_install(&dir, "node", "22.23.5").expect("marker reads back");
+        assert_eq!(read.runtime, "node");
+        assert_eq!(read.version, "22.23.5");
+        assert_eq!(read.source, "node-archive");
+        assert_eq!(read_pending_installs(&dir).len(), 1);
+        // Clearing twice is fine (best-effort, no error).
+        clear_pending_install(&dir, "node", "22.23.5");
+        clear_pending_install(&dir, "node", "22.23.5");
+        assert!(read_pending_install(&dir, "node", "22.23.5").is_none());
+        // A corrupt marker file: unreadable as a marker, skipped
+        // by the list, never trusted.
+        let marker_dir = dir.join("runtimes").join(".pending");
+        fs::create_dir_all(&marker_dir).unwrap();
+        fs::write(marker_dir.join("node-22.23.5.json"), "{not json").unwrap();
+        assert!(read_pending_install(&dir, "node", "22.23.5").is_none());
+        assert!(read_pending_installs(&dir).is_empty());
     }
 
     #[test]

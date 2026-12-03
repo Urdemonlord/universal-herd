@@ -70,8 +70,8 @@ laptop. The project stays open source (MIT) and follows Pakem
   isolate). **Usulan**, partially implemented (PR-A): `runtimes
   install`/`uninstall`/`list` for Node (all OS) and PHP (Windows
   zip, macOS/Linux via the OS package manager), schema 1 to 2,
-  protocol 1.7. Still open: `runtimes use`/`which` (PR-B),
-  per-site serve and `herd php`/`composer` (PR-C), runtime pin UI.
+  protocol 1.8. Still open: per-site serve and `herd
+  php`/`composer` (PR-C), runtime pin UI.
 - Managed database services: download + manage MySQL, PostgreSQL, Redis
   as named services (Herd Pro parity). **Usulan**, today services only
   run binaries that already exist on the machine.

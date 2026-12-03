@@ -144,8 +144,9 @@ pub struct RuntimeDefault {
 pub struct RuntimePin {
     pub path: String,
     pub runtime: String,
-    /// Pinned version, e.g. `"24.22.1"`; `None` means "whatever is
-    /// installed" (currently unused, kept for forward compatibility).
+    /// Pinned version, e.g. `"24.22.1"`; `None` means "use the
+    /// global default for this runtime" (PR-B §4.4 step 2), falling
+    /// back to the system version when no default is set.
     #[serde(default)]
     pub version: Option<String>,
 }
@@ -648,6 +649,32 @@ impl StateStore {
 
     pub fn runtime_default(&self, runtime: &str) -> Option<&RuntimeDefault> {
         self.state.runtime_defaults.iter().find(|d| d.runtime == runtime)
+    }
+
+    /// Set (or replace) the global default version for a runtime.
+    /// The version string is stored verbatim: a minor/major
+    /// ("8.4", "22") resolves at resolve-time against the
+    /// installed versions, so the default follows a newer patch
+    /// install of the same line.
+    pub fn set_runtime_default(&mut self, default: RuntimeDefault) -> StateResult<()> {
+        if default.runtime.trim().is_empty() || default.version.trim().is_empty() {
+            return Err(invalid("runtime default must name a runtime and a version"));
+        }
+        self.state.runtime_defaults.retain(|d| d.runtime != default.runtime);
+        self.state.runtime_defaults.push(default);
+        Ok(())
+    }
+
+    /// Clear the global default for a runtime. Errors when there
+    /// is no default, so clearing is a caller error, not a silent
+    /// no-op (same rule as `clear_runtime_pin`).
+    pub fn clear_runtime_default(&mut self, runtime: &str) -> StateResult<()> {
+        let before = self.state.runtime_defaults.len();
+        self.state.runtime_defaults.retain(|d| d.runtime != runtime);
+        if self.state.runtime_defaults.len() == before {
+            return Err(invalid(format!("runtime {runtime} has no global default")));
+        }
+        Ok(())
     }
 
     /// Insert or replace a domain's certificate record.

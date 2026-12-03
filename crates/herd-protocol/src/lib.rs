@@ -8,10 +8,11 @@ use serde_json::Value;
 /// `system.shutdown` method, 1.5 -> 1.6 for the PR-3 TLS
 /// termination (`proxy.start` tls_port) and trust methods, and 1.6
 /// -> 1.7 for the PR-A runtime install/uninstall methods and the
-/// `runtimes.list` `source`/`defaults` fields; see BSD: method or
-/// field changes must raise the protocol version, not just the app
-/// version.
-pub const PROTOCOL_VERSION: &str = "1.7";
+/// `runtimes.list` `source`/`defaults` fields, and 1.7 -> 1.8 for
+/// the PR-B `runtimes.use`/`runtimes.which` methods; see BSD:
+/// method or field changes must raise the protocol version, not
+/// just the app version.
+pub const PROTOCOL_VERSION: &str = "1.8";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {

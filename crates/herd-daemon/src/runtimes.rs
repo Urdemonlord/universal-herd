@@ -14,7 +14,7 @@
 //! where installed files live. See `docs/daemon-g2-g3.md` and
 //! `runtime-provisioning-design.md`.
 
-use crate::state::RuntimeInstall;
+use crate::state::{RuntimeDefault, RuntimeInstall, RuntimePin};
 use serde::Serialize;
 use std::{
     io,
@@ -778,6 +778,181 @@ pub fn herd_search_dirs(installs: &[RuntimeInstall]) -> Vec<PathBuf> {
         }
     }
     dirs
+}
+
+/// A resolved runtime binary (PR-B §4.4): which binary serves a
+/// project, which version it reports, where it came from, and which
+/// resolution step picked it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRuntime {
+    /// Absolute path of the binary.
+    pub binary: PathBuf,
+    /// Full version the binary reports, e.g. "22.23.5".
+    pub version: String,
+    /// Where the binary lives: "herd" (a registry row) or "system"
+    /// (detected on PATH).
+    pub source: &'static str,
+    /// Which §4.4 step resolved it: "pin" (step 1), "default"
+    /// (steps 2-3), or "system" (step 4).
+    pub via: &'static str,
+}
+
+/// Why a version could not be resolved to a binary. The split
+/// decides the JSON-RPC code: `Invalid` is a caller error
+/// (-32602, the request cannot be satisfied as given),
+/// `Internal` is broken daemon state (-32010, a recorded install
+/// whose binary is gone).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolveError {
+    Invalid(String),
+    Internal(String),
+}
+
+impl ResolveError {
+    pub fn message(&self) -> &str {
+        match self {
+            ResolveError::Invalid(message) | ResolveError::Internal(message) => message,
+        }
+    }
+}
+
+/// Resolve one installed version of a runtime (the shared core of
+/// §4.4 steps 1-3): an exact registry row wins; else a major/minor
+/// prefix ("8.3", "22") matching exactly one row wins (same rule as
+/// `runtimes.uninstall`); else the detected system version, exact
+/// or prefix. Returns `Ok(None)` when the version is installed
+/// nowhere. A row whose binary is gone is an `Internal` error, not
+/// a silent fall-through: the install is broken, not absent. An
+/// ambiguous prefix is an `Invalid` error naming the versions,
+/// never a silent pick.
+pub fn resolve_installed_version(
+    installs: &[RuntimeInstall],
+    detected: &[RuntimeInfo],
+    runtime: &str,
+    wanted: &str,
+) -> Result<Option<(PathBuf, String, &'static str)>, ResolveError> {
+    let missing_binary = |version: &str, binary: &Path| {
+        ResolveError::Internal(format!(
+            "version {version:?} of {runtime} is recorded as installed but its binary is missing at {}; reinstall it with `runtimes.install`",
+            binary.display()
+        ))
+    };
+    if let Some(row) = installs.iter().find(|i| i.runtime == runtime && i.version == wanted) {
+        let binary = binary_path_for_install(&row.source, runtime, Path::new(&row.path));
+        if !binary.is_file() {
+            return Err(missing_binary(&row.version, &binary));
+        }
+        return Ok(Some((binary, row.version.clone(), "herd")));
+    }
+    let prefix = format!("{wanted}.");
+    let matches: Vec<&RuntimeInstall> = installs
+        .iter()
+        .filter(|i| i.runtime == runtime && i.version.starts_with(&prefix))
+        .collect();
+    if matches.len() > 1 {
+        let versions: Vec<&str> = matches.iter().map(|i| i.version.as_str()).collect();
+        return Err(ResolveError::Invalid(format!(
+            "version {wanted:?} of {runtime} matches several installed versions ({}); use a full version",
+            versions.join(", ")
+        )));
+    }
+    if let Some(row) = matches.first() {
+        let binary = binary_path_for_install(&row.source, runtime, Path::new(&row.path));
+        if !binary.is_file() {
+            return Err(missing_binary(&row.version, &binary));
+        }
+        return Ok(Some((binary, row.version.clone(), "herd")));
+    }
+    if let Some(info) = detected.iter().find(|i| i.name == runtime)
+        && (info.version == wanted || info.version.starts_with(&prefix))
+        && let Some(path) = &info.path
+    {
+        return Ok(Some((PathBuf::from(path), info.version.clone(), "system")));
+    }
+    Ok(None)
+}
+
+/// Resolve the global default (steps 2-3): the stored default
+/// version through `resolve_installed_version`. A default naming
+/// a version that is not installed is an error, not a fallback.
+fn resolve_default(
+    installs: &[RuntimeInstall],
+    detected: &[RuntimeInfo],
+    runtime: &str,
+    default: &RuntimeDefault,
+) -> Result<ResolvedRuntime, ResolveError> {
+    match resolve_installed_version(installs, detected, runtime, &default.version)? {
+        Some((binary, version, source)) => {
+            Ok(ResolvedRuntime { binary, version, source, via: "default" })
+        }
+        None => Err(ResolveError::Invalid(format!(
+            "global default version {} of {runtime} is not installed; install it with `runtimes.install`",
+            default.version
+        ))),
+    }
+}
+
+/// Resolve the system version (step 4): the detected entry for the
+/// runtime, whatever version it reports.
+fn resolve_system(
+    detected: &[RuntimeInfo],
+    runtime: &str,
+) -> Result<ResolvedRuntime, ResolveError> {
+    match detected.iter().find(|i| i.name == runtime) {
+        Some(info) => match &info.path {
+            Some(path) => Ok(ResolvedRuntime {
+                binary: PathBuf::from(path),
+                version: info.version.clone(),
+                source: "system",
+                via: "system",
+            }),
+            None => Err(ResolveError::Invalid(format!(
+                "runtime {runtime:?} is not installed on this machine; install it with `runtimes.install`"
+            ))),
+        },
+        None => Err(ResolveError::Invalid(format!(
+            "runtime {runtime:?} is not installed on this machine; install it with `runtimes.install`"
+        ))),
+    }
+}
+
+/// Resolve the binary serving one project (PR-B §4.4), in order:
+/// (1) a pin with a version → that version, Herd-managed or system,
+/// failing clearly when it is not installed; (2) a pin without a
+/// version → the global default; (3) no pin → the global default;
+/// (4) no default → the system version on PATH; (5) nothing at all
+/// → an error naming `runtimes.install`. A silent fallback to
+/// another version never happens. Detection reports only the first
+/// binary per runtime in search order, so a system version shadowed
+/// by a Herd install is not resolvable here, same as the
+/// `set_runtime` check.
+pub fn resolve_runtime_for_project(
+    installs: &[RuntimeInstall],
+    defaults: &[RuntimeDefault],
+    pin: Option<&RuntimePin>,
+    detected: &[RuntimeInfo],
+    runtime: &str,
+) -> Result<ResolvedRuntime, ResolveError> {
+    if let Some(pin) = pin {
+        if let Some(wanted) = &pin.version {
+            return match resolve_installed_version(installs, detected, runtime, wanted)? {
+                Some((binary, version, source)) => {
+                    Ok(ResolvedRuntime { binary, version, source, via: "pin" })
+                }
+                None => Err(ResolveError::Invalid(format!(
+                    "version {wanted:?} of {runtime} is not installed; install it with `runtimes.install`"
+                ))),
+            };
+        }
+        if let Some(default) = defaults.iter().find(|d| d.runtime == runtime) {
+            return resolve_default(installs, detected, runtime, default);
+        }
+        return resolve_system(detected, runtime);
+    }
+    if let Some(default) = defaults.iter().find(|d| d.runtime == runtime) {
+        return resolve_default(installs, detected, runtime, default);
+    }
+    resolve_system(detected, runtime)
 }
 
 /// Resolve the version reported after `runtimes.install`.
@@ -1568,5 +1743,200 @@ mod tests {
             "drain thread ignored the cancel flag past the output cap"
         );
         drop(rx);
+    }
+
+    /// A registry row whose binary exists on disk, so the
+    /// resolver's `is_file` check passes.
+    fn install_row(dir: &Path, runtime: &str, version: &str, source: &str) -> RuntimeInstall {
+        let row_dir = dir.join(runtime).join(version);
+        let binary = binary_path_for_install(source, runtime, &row_dir);
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        fs::write(&binary, "fake").unwrap();
+        RuntimeInstall {
+            runtime: runtime.to_string(),
+            version: version.to_string(),
+            path: row_dir.to_string_lossy().into_owned(),
+            source: source.to_string(),
+            installed_at: 1_700_000_000,
+        }
+    }
+
+    fn detected_info(name: &str, version: &str, path: &str) -> RuntimeInfo {
+        RuntimeInfo {
+            name: name.to_string(),
+            display: name.to_string(),
+            binary: name.to_string(),
+            path: Some(path.to_string()),
+            version: version.to_string(),
+        }
+    }
+
+    fn pin_for(path: &str, runtime: &str, version: Option<&str>) -> RuntimePin {
+        RuntimePin {
+            path: path.to_string(),
+            runtime: runtime.to_string(),
+            version: version.map(str::to_string),
+        }
+    }
+
+    fn default_for(runtime: &str, version: &str) -> RuntimeDefault {
+        RuntimeDefault { runtime: runtime.to_string(), version: version.to_string() }
+    }
+
+    #[test]
+    fn resolve_pin_prefers_exact_herd_row_over_system() {
+        let guard = TempDirGuard::new("herd-resolve-pin-herd");
+        let dir = guard.path();
+        let row = install_row(dir, "node", "22.23.5", SOURCE_NODE_ARCHIVE);
+        let detected = vec![detected_info("node", "20.0.0", "/usr/bin/node")];
+        let pin = pin_for("/srv/web", "node", Some("22.23.5"));
+        let resolved =
+            resolve_runtime_for_project(&[row], &[], Some(&pin), &detected, "node").unwrap();
+        assert_eq!(resolved.via, "pin");
+        assert_eq!(resolved.source, "herd");
+        assert_eq!(resolved.version, "22.23.5");
+        assert_eq!(
+            resolved.binary,
+            binary_path_for_install(SOURCE_NODE_ARCHIVE, "node", &dir.join("node").join("22.23.5"))
+        );
+    }
+
+    #[test]
+    fn resolve_pin_falls_back_to_system_version() {
+        let detected = vec![detected_info("node", "20.0.0", "/usr/bin/node")];
+        let pin = pin_for("/srv/web", "node", Some("20.0.0"));
+        let resolved =
+            resolve_runtime_for_project(&[], &[], Some(&pin), &detected, "node").unwrap();
+        assert_eq!(resolved.via, "pin");
+        assert_eq!(resolved.source, "system");
+        assert_eq!(resolved.version, "20.0.0");
+        assert_eq!(resolved.binary, PathBuf::from("/usr/bin/node"));
+    }
+
+    #[test]
+    fn resolve_pin_missing_version_is_an_error_not_a_fallback() {
+        let detected = vec![detected_info("node", "20.0.0", "/usr/bin/node")];
+        let pin = pin_for("/srv/web", "node", Some("99.99.99"));
+        let error = resolve_runtime_for_project(&[], &[], Some(&pin), &detected, "node")
+            .unwrap_err()
+            .message()
+            .to_string();
+        assert!(error.contains("runtimes.install"), "{error}");
+        assert!(!error.contains("20.0.0"), "must not fall back to 20.0.0: {error}");
+    }
+
+    #[test]
+    fn resolve_pin_prefix_matches_one_row() {
+        let guard = TempDirGuard::new("herd-resolve-pin-prefix");
+        let dir = guard.path();
+        let row = install_row(dir, "node", "22.23.5", SOURCE_NODE_ARCHIVE);
+        let pin = pin_for("/srv/web", "node", Some("22"));
+        let resolved = resolve_runtime_for_project(&[row], &[], Some(&pin), &[], "node").unwrap();
+        assert_eq!(resolved.via, "pin");
+        assert_eq!(resolved.version, "22.23.5");
+    }
+
+    #[test]
+    fn resolve_pin_prefix_ambiguity_is_an_error() {
+        let guard = TempDirGuard::new("herd-resolve-pin-ambig");
+        let dir = guard.path();
+        let rows = vec![
+            install_row(dir, "node", "22.23.5", SOURCE_NODE_ARCHIVE),
+            install_row(dir, "node", "22.22.0", SOURCE_NODE_ARCHIVE),
+        ];
+        let pin = pin_for("/srv/web", "node", Some("22"));
+        let error = resolve_runtime_for_project(&rows, &[], Some(&pin), &[], "node")
+            .unwrap_err()
+            .message()
+            .to_string();
+        assert!(error.contains("22.23.5") && error.contains("22.22.0"), "{error}");
+    }
+
+    #[test]
+    fn resolve_versionless_pin_uses_default() {
+        let guard = TempDirGuard::new("herd-resolve-pin-none");
+        let dir = guard.path();
+        let row = install_row(dir, "node", "22.23.5", SOURCE_NODE_ARCHIVE);
+        let defaults = vec![default_for("node", "22")];
+        let pin = pin_for("/srv/web", "node", None);
+        let resolved =
+            resolve_runtime_for_project(&[row], &defaults, Some(&pin), &[], "node").unwrap();
+        assert_eq!(resolved.via, "default");
+        assert_eq!(resolved.source, "herd");
+        assert_eq!(resolved.version, "22.23.5");
+    }
+
+    #[test]
+    fn resolve_no_pin_uses_default() {
+        let guard = TempDirGuard::new("herd-resolve-no-pin");
+        let dir = guard.path();
+        let row = install_row(dir, "node", "22.23.5", SOURCE_NODE_ARCHIVE);
+        let defaults = vec![default_for("node", "22")];
+        let resolved = resolve_runtime_for_project(&[row], &defaults, None, &[], "node").unwrap();
+        assert_eq!(resolved.via, "default");
+        assert_eq!(resolved.version, "22.23.5");
+    }
+
+    #[test]
+    fn resolve_no_pin_no_default_uses_system() {
+        let detected = vec![detected_info("node", "20.0.0", "/usr/bin/node")];
+        let resolved = resolve_runtime_for_project(&[], &[], None, &detected, "node").unwrap();
+        assert_eq!(resolved.via, "system");
+        assert_eq!(resolved.source, "system");
+        assert_eq!(resolved.version, "20.0.0");
+    }
+
+    #[test]
+    fn resolve_nothing_is_an_error_naming_install() {
+        let error = resolve_runtime_for_project(&[], &[], None, &[], "node")
+            .unwrap_err()
+            .message()
+            .to_string();
+        assert!(error.contains("runtimes.install"), "{error}");
+    }
+
+    #[test]
+    fn resolve_default_missing_version_is_an_error() {
+        let detected = vec![detected_info("node", "20.0.0", "/usr/bin/node")];
+        let defaults = vec![default_for("node", "99.99.99")];
+        let error = resolve_runtime_for_project(&[], &defaults, None, &detected, "node")
+            .unwrap_err()
+            .message()
+            .to_string();
+        assert!(error.contains("99.99.99"), "{error}");
+        assert!(error.contains("runtimes.install"), "{error}");
+    }
+
+    #[test]
+    fn resolve_row_with_missing_binary_is_an_error() {
+        let guard = TempDirGuard::new("herd-resolve-missing-bin");
+        let dir = guard.path();
+        let row_dir = dir.join("node").join("22.23.5");
+        let row = RuntimeInstall {
+            runtime: "node".to_string(),
+            version: "22.23.5".to_string(),
+            path: row_dir.to_string_lossy().into_owned(),
+            source: SOURCE_NODE_ARCHIVE.to_string(),
+            installed_at: 1_700_000_000,
+        };
+        let pin = pin_for("/srv/web", "node", Some("22.23.5"));
+        let error = resolve_runtime_for_project(&[row], &[], Some(&pin), &[], "node").unwrap_err();
+        // A recorded install with a gone binary is broken daemon
+        // state (-32010), not a caller error.
+        assert!(matches!(error, ResolveError::Internal(_)), "{error:?}");
+        let error = error.message().to_string();
+        assert!(error.contains("missing"), "{error}");
+        assert!(error.contains("runtimes.install"), "{error}");
+    }
+
+    #[test]
+    fn resolve_system_prefix_matches_detected() {
+        let detected = vec![detected_info("node", "20.0.0", "/usr/bin/node")];
+        let pin = pin_for("/srv/web", "node", Some("20"));
+        let resolved =
+            resolve_runtime_for_project(&[], &[], Some(&pin), &detected, "node").unwrap();
+        assert_eq!(resolved.via, "pin");
+        assert_eq!(resolved.source, "system");
+        assert_eq!(resolved.version, "20.0.0");
     }
 }
