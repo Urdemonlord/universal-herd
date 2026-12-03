@@ -1965,6 +1965,10 @@ pub fn install_php_system(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Only the Unix-gated system-manager tests below use these;
+    // without the gate, Windows clippy reports an unused import
+    // (the tests do not exist there).
+    #[cfg(unix)]
     use crate::runtimes::{TEST_PATH_LOCK, set_test_path_override};
     use std::io::Cursor;
 
@@ -2010,8 +2014,12 @@ mod tests {
     }
 
     /// Clears the test PATH override on drop, so a failing assert
-    /// cannot poison later tests.
+    /// cannot poison later tests. Only constructed by the
+    /// Unix-gated system-manager tests; without the gate, Windows
+    /// clippy reports the struct as never constructed.
+    #[cfg(unix)]
     struct PathOverrideGuard;
+    #[cfg(unix)]
     impl Drop for PathOverrideGuard {
         fn drop(&mut self) {
             set_test_path_override(None);
