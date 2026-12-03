@@ -528,7 +528,7 @@ pub enum InstallAction {
 pub enum SystemManager {
     /// Homebrew (`brew install php@8.3`).
     Brew,
-    /// Debian/Ubuntu (`apt-get install -y php83`).
+    /// Debian/Ubuntu (`apt-get install -y php8.3`).
     Apt,
     /// Fedora/RHEL (`dnf install -y php`).
     Dnf,
@@ -692,7 +692,7 @@ pub fn install_plan(
                     if env.apt_present {
                         Ok(InstallAction::ViaSystemManager {
                             manager: SystemManager::Apt,
-                            package: format!("php{}", minor.replace('.', "")),
+                            package: format!("php{minor}"),
                             requested: requested.to_string(),
                         })
                     } else if env.dnf_present {
@@ -1367,7 +1367,7 @@ mod tests {
             install_plan("php", Some("8.3"), apt).unwrap(),
             InstallAction::ViaSystemManager {
                 manager: SystemManager::Apt,
-                package: "php83".into(),
+                package: "php8.3".into(),
                 requested: "8.3".into(),
             }
         );

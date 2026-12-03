@@ -26,7 +26,7 @@ in spirit: one section per release, grouped by area.
   and the global default) and `runtimes.list` now reports
   `source` (`herd` or `system`) plus the `defaults` map.
   `projects.set_runtime` rejects a version that is not installed
-  with -32602 naming `runtimes install`. `herd runtime
+  with -32602 naming `runtimes install`. `herd runtimes
   uninstall <runtime> <version>` is the CLI for it.
 - New `runtime_installs` and `runtime_defaults` tables, schema
   1 to 2 migration on load (a v1 database keeps its pins and

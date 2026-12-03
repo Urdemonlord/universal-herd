@@ -109,8 +109,6 @@ pub struct Link {
     pub domain: String,
 }
 
-/// A per-project runtime pin (G2): one project locked to one
-/// installed runtime version. `path` is the canonical project dir.
 /// A runtime version installed by the daemon itself (PR-A, v0.3.0).
 /// System runtimes (found on PATH, or installed by the OS package
 /// manager before the daemon ever ran) are never recorded here.
@@ -140,6 +138,8 @@ pub struct RuntimeDefault {
     pub version: String,
 }
 
+/// A per-project runtime pin (G2): one project locked to one
+/// installed runtime version. `path` is the canonical project dir.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimePin {
     pub path: String,

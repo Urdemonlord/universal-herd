@@ -32,7 +32,8 @@
 
 use crate::runtimes::{
     SOURCE_NODE_ARCHIVE, SOURCE_PHP_ZIP, SOURCE_SYSTEM_MANAGER, SystemManager, bin_dir_for_install,
-    detect_runtimes_in, find_program, install_dir, minor_of, path_dirs, runtimes_root,
+    detect_runtimes_in, extract_version, find_program, install_dir, minor_of, path_dirs,
+    runtimes_root,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use flate2::read::GzDecoder;
@@ -47,7 +48,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Official Node.js distribution root.
@@ -62,6 +63,13 @@ pub const PHP_DOWNLOADS_BASE: &str = "https://downloads.php.net/~windows/release
 /// ~35 MB, so 256 MB leaves ample headroom while bounding a
 /// compromised or misconfigured mirror.
 pub const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+/// Largest total decompressed size accepted from one archive, and
+/// most entries in it: the biggest real archive extracts to
+/// ~230 MB (Node, mostly npm) with well under 20,000 entries, so
+/// 1 GiB / 100,000 entries leaves ample headroom while bounding a
+/// zip or gzip bomb that fits inside the 256 MB download cap.
+pub const MAX_EXTRACTED_BYTES: u64 = 1024 * 1024 * 1024;
+pub const MAX_EXTRACT_ENTRIES: usize = 100_000;
 /// Largest metadata document accepted (index.json, SHASUMS, SBOM).
 pub const MAX_METADATA_BYTES: u64 = 8 * 1024 * 1024;
 /// Archive downloads may take minutes on a slow link.
@@ -148,6 +156,14 @@ pub struct RustlsHttpClient {
 
 /// Largest response header block accepted.
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// Longest single response line accepted while framing a response
+/// (chunk-size lines, trailer lines): a chunk size is a few hex
+/// digits, a trailer is a header line; anything longer is a
+/// flooding peer, not a response.
+const MAX_RESPONSE_LINE_BYTES: usize = 4096;
+/// Most symlink hops followed while resolving one extraction path
+/// (the same bound the kernel uses before reporting ELOOP).
+const MAX_SYMLINK_FOLLOWS: usize = 40;
 /// Most redirects followed for one fetch.
 const MAX_REDIRECTS: usize = 5;
 const USER_AGENT: &str = "herd-runtime-install";
@@ -337,13 +353,21 @@ impl RustlsHttpClient {
         Ok((status, headers, body))
     }
 
-    /// One request, following redirects. Only 2xx returns here.
-    fn get(&self, url: &str, timeout: Duration) -> Result<(Headers, Box<dyn Read>), String> {
+    /// One request, following redirects, under one elapsed-time
+    /// deadline: every hop and address attempt gets only the time
+    /// left on the whole fetch, so a slow peer cannot stretch one
+    /// fetch to six per-hop timeouts. Only 2xx returns here.
+    fn get(
+        &self,
+        url: &str,
+        deadline: Instant,
+    ) -> Result<(Headers, Box<dyn Read>, Instant), String> {
         let mut current = url.to_string();
         for _ in 0..=MAX_REDIRECTS {
-            let (status, headers, body) = self.get_once(&current, timeout)?;
+            let remaining = remaining_until(deadline, &current)?;
+            let (status, headers, body) = self.get_once(&current, remaining)?;
             match status {
-                200..=299 => return Ok((headers, body)),
+                200..=299 => return Ok((headers, body, deadline)),
                 301 | 302 | 303 | 307 | 308 => {
                     let location = header(&headers, "location").ok_or_else(|| {
                         format!(
@@ -362,15 +386,14 @@ impl RustlsHttpClient {
 
 impl HttpClient for RustlsHttpClient {
     fn fetch_bytes(&self, url: &str, max_bytes: u64, timeout: Duration) -> Result<Vec<u8>, String> {
-        let (headers, body) = self.get(url, timeout)?;
+        let deadline = Instant::now() + timeout;
+        let (headers, body, deadline) = self.get(url, deadline)?;
         check_length(header(&headers, "content-length"), max_bytes, url)?;
         let mut out = Vec::new();
-        body.take(max_bytes + 1)
-            .read_to_end(&mut out)
-            .map_err(|error| format!("GET {url} failed while reading the body: {error}"))?;
-        if out.len() as u64 > max_bytes {
-            return Err(format!("GET {url} returned more than {max_bytes} bytes"));
-        }
+        read_body(body, deadline, max_bytes, url, |chunk| {
+            out.extend_from_slice(chunk);
+            Ok(())
+        })?;
         Ok(out)
     }
 
@@ -381,19 +404,61 @@ impl HttpClient for RustlsHttpClient {
         max_bytes: u64,
         timeout: Duration,
     ) -> Result<(), String> {
-        let (headers, body) = self.get(url, timeout)?;
+        let deadline = Instant::now() + timeout;
+        let (headers, body, deadline) = self.get(url, deadline)?;
         check_length(header(&headers, "content-length"), max_bytes, url)?;
         let mut file = fs::File::create(dest)
             .map_err(|error| format!("cannot create {}: {error}", dest.display()))?;
-        let mut limited = body.take(max_bytes + 1);
-        let written = io::copy(&mut limited, &mut file).map_err(|error| {
-            format!("GET {url} failed while writing {}: {error}", dest.display())
-        })?;
-        if written > max_bytes {
+        let result = read_body(body, deadline, max_bytes, url, |chunk| {
+            file.write_all(chunk).map_err(|error| {
+                format!("GET {url} failed while writing {}: {error}", dest.display())
+            })
+        });
+        if let Err(error) = result {
             let _ = fs::remove_file(dest);
-            return Err(format!("GET {url} returned more than {max_bytes} bytes"));
+            return Err(error);
         }
         Ok(())
+    }
+}
+
+/// Time left on one fetch, or a timeout error when the deadline
+/// has passed.
+fn remaining_until(deadline: Instant, url: &str) -> Result<Duration, String> {
+    deadline.checked_duration_since(Instant::now()).ok_or_else(|| format!("GET {url} timed out"))
+}
+
+/// Read a response body to completion under one deadline, calling
+/// `sink` per chunk and refusing a body over `max_bytes`. Every
+/// read gets only the time left on the whole fetch: a body that
+/// drips past the deadline fails here instead of hanging the
+/// install. One in-flight read can still run to the socket
+/// timeout set when its hop started, so the bound is the deadline
+/// plus one read, not the deadline exactly.
+fn read_body(
+    mut body: Box<dyn Read>,
+    deadline: Instant,
+    max_bytes: u64,
+    url: &str,
+    mut sink: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut buf = [0u8; 8192];
+    let mut total: u64 = 0;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(format!("GET {url} timed out"));
+        }
+        let read = body
+            .read(&mut buf)
+            .map_err(|error| format!("GET {url} failed while reading the body: {error}"))?;
+        if read == 0 {
+            return Ok(());
+        }
+        total += read as u64;
+        if total > max_bytes {
+            return Err(format!("GET {url} returned more than {max_bytes} bytes"));
+        }
+        sink(&buf[..read])?;
     }
 }
 
@@ -460,18 +525,20 @@ fn default_port(scheme_https: bool) -> u16 {
 fn parse_url(url: &str) -> Result<UrlParts, String> {
     let (scheme, rest) = url
         .split_once("://")
-        .ok_or_else(|| format!("unsupported URL {url:?} (need http:// or https://)"))?;
+        .ok_or_else(|| "unsupported URL (need http:// or https://)".to_string())?;
     let scheme_https = match scheme {
         "https" => true,
         "http" => false,
-        _ => return Err(format!("unsupported URL scheme {scheme:?} in {url:?}")),
+        _ => {
+            return Err(format!("unsupported URL scheme {scheme:?} (need http:// or https://)"));
+        }
     };
     let (authority, target) = match rest.split_once('/') {
         Some((authority, path)) => (authority, format!("/{path}")),
         None => (rest, "/".to_string()),
     };
     if authority.contains('@') {
-        return Err(format!("URL userinfo is not supported: {url:?}"));
+        return Err("URL userinfo is not supported; remove the userinfo from the URL".to_string());
     }
     if authority.is_empty() {
         return Err(format!("URL has no host: {url:?}"));
@@ -515,10 +582,20 @@ struct ProxyParts {
     auth: Option<String>,
 }
 
-fn parse_proxy(raw: &str) -> Result<ProxyParts, String> {
-    let rest = raw
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("unsupported proxy {raw:?} (only http:// proxies are supported)"))?;
+/// Parse an `http://` proxy URL from the environment. The error
+/// names the variable and the scheme only: the raw value can hold
+/// `user:pass@` credentials, and the error reaches the RPC client,
+/// so it is never echoed back.
+fn parse_proxy(raw: &str, env_key: &str) -> Result<ProxyParts, String> {
+    let rest = raw.strip_prefix("http://").ok_or_else(|| {
+        let scheme = raw.split("://").next().filter(|scheme| !scheme.is_empty() && *scheme != raw);
+        match scheme {
+            Some(scheme) => format!(
+                "unsupported proxy scheme {scheme:?} in {env_key} (only http:// proxies are supported)"
+            ),
+            None => format!("unsupported proxy in {env_key} (only http:// proxies are supported)"),
+        }
+    })?;
     let (auth, hostport) = match rest.split_once('@') {
         Some((credentials, hostport)) => (Some(BASE64.encode(credentials)), hostport),
         None => (None, rest),
@@ -534,7 +611,7 @@ fn proxy_from_env() -> Result<Option<ProxyParts>, String> {
         if let Ok(value) = std::env::var(key) {
             let value = value.trim().to_string();
             if !value.is_empty() {
-                return parse_proxy(&value).map(Some);
+                return parse_proxy(&value, key).map(Some);
             }
         }
     }
@@ -555,9 +632,19 @@ fn no_proxy_bypass(host: &str) -> bool {
 
 /// Resolve a redirect `Location` against the URL that produced
 /// it: absolute URLs pass through, absolute paths keep the
-/// origin, relative paths replace the last path segment.
+/// origin, relative paths replace the last path segment. An
+/// HTTPS-to-HTTP redirect is refused: the checksum or SBOM
+/// fetched over cleartext would authenticate nothing, so a
+/// downgrade is an error instead of a follow.
 fn resolve_redirect(current: &str, location: &str) -> Result<String, String> {
     if location.contains("://") {
+        let target = parse_url(location)?;
+        let base = parse_url(current)?;
+        if base.scheme_https && !target.scheme_https {
+            return Err(format!(
+                "refusing to follow an HTTPS-to-HTTP redirect from {current} to {location}; a checksum fetched over cleartext authenticates nothing"
+            ));
+        }
         return Ok(location.to_string());
     }
     let base = parse_url(current)?;
@@ -585,26 +672,66 @@ fn parse_status_line(line: &str) -> Result<u16, String> {
 }
 
 /// One response header line (without the trailing CRLF), with a
-/// running cap on the total header block.
+/// running cap on the total header block. The line itself is
+/// capped before it is allocated: `take` bounds the read, so a
+/// peer sending one giant line cannot exhaust memory before the
+/// total-size check runs.
 fn read_header_line(
     reader: &mut impl BufRead,
     total: &mut usize,
     url: &str,
 ) -> Result<String, String> {
+    let remaining = MAX_HEADER_BYTES.saturating_sub(*total);
     let mut line = Vec::new();
-    let read = reader
-        .read_until(b'\n', &mut line)
-        .map_err(|error| format!("GET {url} failed while reading the response headers: {error}"))?;
+    let read =
+        reader.by_ref().take(remaining as u64 + 1).read_until(b'\n', &mut line).map_err(
+            |error| format!("GET {url} failed while reading the response headers: {error}"),
+        )?;
     if read == 0 {
         return Err(format!(
             "GET {url} failed: connection closed while reading the response headers"
         ));
     }
-    *total += line.len();
-    if *total > MAX_HEADER_BYTES {
-        return Err(format!("GET {url} returned more than {MAX_HEADER_BYTES} bytes of headers"));
+    if line.len() > remaining {
+        return Err(format!(
+            "GET {url} returned a header line over the {MAX_HEADER_BYTES} byte header cap"
+        ));
     }
+    if !line.ends_with(b"\n") {
+        return Err(format!(
+            "GET {url} failed: connection closed in the middle of a response header"
+        ));
+    }
+    *total += line.len();
     Ok(String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']).to_string())
+}
+
+/// One framing line (a chunk-size line or a trailer line), capped
+/// before allocation like `read_header_line`, but without a URL
+/// for the error: chunked framing errors surface as `io::Error`
+/// through the `Read` impl.
+fn read_bounded_line(reader: &mut impl BufRead, max: usize, what: &str) -> io::Result<Vec<u8>> {
+    let mut line = Vec::new();
+    let read = reader.by_ref().take(max as u64 + 1).read_until(b'\n', &mut line)?;
+    if read == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("connection closed while reading the {what}"),
+        ));
+    }
+    if line.len() > max {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{what} exceeds {max} bytes"),
+        ));
+    }
+    if !line.ends_with(b"\n") {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("connection closed in the middle of the {what}"),
+        ));
+    }
+    Ok(line)
 }
 
 /// Read until a blank line (`\r\n\r\n` or `\n\n`), one byte at a
@@ -638,16 +765,21 @@ fn read_until_blank_line(
 
 /// Reads a `Transfer-Encoding: chunked` body: hex chunk sizes
 /// (extensions after `;` ignored), one CRLF after each chunk,
-/// a zero-size chunk plus trailers end the body.
+/// a zero-size chunk plus trailers end the body. Chunk-size lines
+/// and trailer lines are capped before allocation
+/// (`read_bounded_line`), and the trailer block as a whole is
+/// capped at the header budget, so framing cannot exhaust memory
+/// before the body cap applies.
 struct ChunkedReader<R: BufRead> {
     inner: R,
     chunk_left: u64,
+    trailer_total: usize,
     done: bool,
 }
 
 impl<R: BufRead> ChunkedReader<R> {
     fn new(inner: R) -> Self {
-        Self { inner, chunk_left: 0, done: false }
+        Self { inner, chunk_left: 0, trailer_total: 0, done: false }
     }
 }
 
@@ -657,14 +789,7 @@ impl<R: BufRead> Read for ChunkedReader<R> {
             return Ok(0);
         }
         while self.chunk_left == 0 {
-            let mut line = Vec::new();
-            let read = self.inner.read_until(b'\n', &mut line)?;
-            if read == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "connection closed inside a chunked body",
-                ));
-            }
+            let line = read_bounded_line(&mut self.inner, MAX_RESPONSE_LINE_BYTES, "chunk size")?;
             let size_text = String::from_utf8_lossy(&line);
             let size_str = size_text.trim().split(';').next().unwrap_or("");
             let size = u64::from_str_radix(size_str, 16).map_err(|_| {
@@ -672,12 +797,13 @@ impl<R: BufRead> Read for ChunkedReader<R> {
             })?;
             if size == 0 {
                 loop {
-                    let mut trailer = Vec::new();
-                    let read = self.inner.read_until(b'\n', &mut trailer)?;
-                    if read == 0 {
+                    let trailer =
+                        read_bounded_line(&mut self.inner, MAX_RESPONSE_LINE_BYTES, "trailer")?;
+                    self.trailer_total += trailer.len();
+                    if self.trailer_total > MAX_HEADER_BYTES {
                         return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "connection closed inside chunked trailers",
+                            io::ErrorKind::InvalidData,
+                            format!("chunked trailers exceed {MAX_HEADER_BYTES} bytes"),
                         ));
                     }
                     if trailer == b"\r\n" || trailer == b"\n" {
@@ -801,22 +927,33 @@ fn current_platform() -> (&'static str, &'static str) {
 /// platform, e.g. `node-v22.23.5-linux-x64.tar.gz`. Verified live
 /// against the nodejs.org/dist index (3 Dec 2026): macOS archives
 /// are `darwin-arm64`/`darwin-x64` (the index `files` keys say
-/// `osx-*`, the files say `darwin-*`), Windows is `win-x64.zip`,
-/// Linux is `linux-x64.tar.gz`. Only x64 is supported on Linux and
-/// Windows; Apple Silicon adds arm64 on macOS.
+/// `osx-*`, the files say `darwin-*`), Windows is `win-x64.zip`
+/// or `win-arm64.zip`, Linux is `linux-x64.tar.gz` or
+/// `linux-arm64.tar.gz`. ARM64 is published for Linux and Windows
+/// too (verified against the v22.16.0 SHASUMS256.txt, 3 Dec 2026).
 pub fn node_archive_filename(version: &str, os: &str, arch: &str) -> Result<String, String> {
     let suffix = match (os, arch) {
         ("linux", "x86_64") => "linux-x64.tar.gz",
+        ("linux", "aarch64") => "linux-arm64.tar.gz",
         ("macos", "aarch64") => "darwin-arm64.tar.gz",
         ("macos", "x86_64") => "darwin-x64.tar.gz",
         ("windows", "x86_64") => "win-x64.zip",
+        ("windows", "aarch64") => "win-arm64.zip",
         _ => {
             return Err(format!(
-                "Node.js has no official archive for {os}/{arch}; supported: linux/x86_64, macos/aarch64, macos/x86_64, windows/x86_64"
+                "Node.js has no official archive for {os}/{arch}; supported: linux/x86_64, linux/aarch64, macos/aarch64, macos/x86_64, windows/x86_64, windows/aarch64"
             ));
         }
     };
     Ok(format!("node-v{version}-{suffix}"))
+}
+
+/// A version string the daemon trusts enough to put in a URL or a
+/// filesystem path: exactly three nonempty numeric fields.
+fn is_plain_full_version(version: &str) -> bool {
+    let parts: Vec<&str> = version.split('.').collect();
+    parts.len() == 3
+        && parts.iter().all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Resolve a requested Node version against the release index
@@ -832,6 +969,15 @@ pub fn resolve_node_version(index_json: &str, requested: &str) -> Result<String,
     for release in releases {
         let version = release.get("version").and_then(|value| value.as_str()).unwrap_or("");
         let plain = version.strip_prefix('v').unwrap_or(version);
+        // The index supplies the rest of the version for a major
+        // request, so a malformed entry must not reach a URL or a
+        // path: skip it and take the next matching release instead
+        // of trusting the first field. A full-version request can
+        // only match its exact string, so the same skip makes it a
+        // clean "not found".
+        if !is_plain_full_version(plain) {
+            continue;
+        }
         let matches =
             if is_major { plain.split('.').next() == Some(requested) } else { plain == requested };
         if matches {
@@ -1053,15 +1199,111 @@ fn strip_root(path: &Path, root: &Option<PathBuf>) -> PathBuf {
     }
 }
 
+/// Resolve `rel` (a path inside the extraction, after root
+/// stripping) against `dest`, following symlinks that already
+/// exist on disk (created by earlier entries). Returns the real
+/// absolute path the entry would land on, or an error when it
+/// would escape `dest`. A symlink target is resolved the same
+/// way, so a chain of links cannot smuggle a `..` past a lexical
+/// check: each hop is re-resolved from scratch, and loops are
+/// cut off at the kernel's ELOOP bound.
+fn resolve_extraction_path(dest: &Path, rel: &Path) -> Result<PathBuf, String> {
+    let dest_canon = fs::canonicalize(dest).map_err(|error| {
+        format!("cannot resolve the install directory {}: {error}", dest.display())
+    })?;
+    let mut work: Vec<String> = rel
+        .components()
+        .map(|component| match component {
+            std::path::Component::Normal(name) => Ok(name.to_string_lossy().into_owned()),
+            std::path::Component::CurDir => Ok(".".to_string()),
+            std::path::Component::ParentDir => Ok("..".to_string()),
+            _ => Err(format!("archive entry {rel:?} is not a relative path; refusing to extract")),
+        })
+        .collect::<Result<_, _>>()?;
+    let mut current = dest_canon.clone();
+    let mut followed = 0usize;
+    let mut idx = 0;
+    while idx < work.len() {
+        let component = work[idx].clone();
+        if component == "." {
+            idx += 1;
+            continue;
+        }
+        if component == ".." {
+            if !current.pop() || !current.starts_with(&dest_canon) {
+                return Err(format!(
+                    "archive entry {rel:?} would escape the install directory; refusing to extract"
+                ));
+            }
+            idx += 1;
+            continue;
+        }
+        current.push(&component);
+        if let Ok(target) = fs::read_link(&current) {
+            followed += 1;
+            if followed > MAX_SYMLINK_FOLLOWS {
+                return Err(format!(
+                    "archive entry {rel:?} follows more than {MAX_SYMLINK_FOLLOWS} symlinks; refusing to extract"
+                ));
+            }
+            let base =
+                current.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| dest_canon.clone());
+            let joined = if target.is_absolute() { target } else { base.join(target) };
+            let resolved = crate::lexical_normalize(&joined);
+            if !resolved.starts_with(&dest_canon) {
+                return Err(format!(
+                    "archive entry {rel:?} would escape the install directory through a symlink; refusing to extract"
+                ));
+            }
+            // Re-resolve from the start: the target may itself
+            // contain symlinks, and the remaining components
+            // apply after it.
+            let mut new_work: Vec<String> = resolved
+                .strip_prefix(&dest_canon)
+                .unwrap_or(&resolved)
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            new_work.extend(work[idx + 1..].iter().cloned());
+            work = new_work;
+            current = dest_canon.clone();
+            idx = 0;
+            continue;
+        }
+        idx += 1;
+    }
+    if !current.starts_with(&dest_canon) {
+        return Err(format!(
+            "archive entry {rel:?} would escape the install directory; refusing to extract"
+        ));
+    }
+    Ok(current)
+}
+
 /// Extract a zip archive into `dest`, with zip-slip protection, the
 /// single root dir stripped, and Unix permissions restored from the
-/// entries that carry them.
+/// entries that carry them. Symlink entries are created as
+/// symlinks (Unix only) when their target resolves inside `dest`,
+/// like the tar extractor; anything else is refused.
 fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
+    extract_zip_with_limits(archive, dest, MAX_EXTRACTED_BYTES, MAX_EXTRACT_ENTRIES)
+}
+
+fn extract_zip_with_limits(
+    archive: &Path,
+    dest: &Path,
+    max_bytes: u64,
+    max_entries: usize,
+) -> Result<(), String> {
     let file = fs::File::open(archive)
         .map_err(|error| format!("cannot open {}: {error}", archive.display()))?;
     let mut zip = zip::ZipArchive::new(file)
         .map_err(|error| format!("{} is not a valid zip archive: {error}", archive.display()))?;
     let mut names = Vec::new();
+    // Declared sizes are checked up front; the actual bytes are
+    // counted again while writing, so a lying header cannot
+    // smuggle a bomb past the declared total.
+    let mut declared: u64 = 0;
     for index in 0..zip.len() {
         let entry = zip
             .by_index(index)
@@ -1069,9 +1311,23 @@ fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
         let name = entry.enclosed_name().ok_or_else(|| {
             format!("zip entry {} is not a safe path; refusing to extract", entry.name())
         })?;
+        if names.len() >= max_entries {
+            return Err(format!(
+                "zip archive has more than {max_entries} entries; refusing to extract"
+            ));
+        }
+        if !entry.is_dir() {
+            declared += entry.size();
+            if declared > max_bytes {
+                return Err(format!(
+                    "zip archive extracts to more than {max_bytes} bytes; refusing to extract"
+                ));
+            }
+        }
         names.push(name);
     }
     let root = single_root_dir(&names);
+    let mut written: u64 = 0;
     for index in 0..zip.len() {
         let mut entry = zip
             .by_index(index)
@@ -1080,19 +1336,64 @@ fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
             format!("zip entry {} is not a safe path; refusing to extract", entry.name())
         })?;
         check_zip_slip(&name.to_string_lossy())?;
-        let out = dest.join(strip_root(&name, &root));
+        let rel = strip_root(&name, &root);
+        let is_symlink = entry.unix_mode().is_some_and(|mode| mode & 0o170000 == 0o120000);
         if entry.is_dir() {
+            let out = resolve_extraction_path(dest, &rel)?;
             fs::create_dir_all(&out)
                 .map_err(|error| format!("cannot create {}: {error}", out.display()))?;
-        } else {
+        } else if is_symlink {
+            // The entry content is the link target.
+            let mut target = String::new();
+            entry
+                .read_to_string(&mut target)
+                .map_err(|error| format!("cannot read zip symlink {}: {error}", name.display()))?;
+            let target_path = PathBuf::from(target.trim_end_matches(['\r', '\n']));
+            let link_dir = rel.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+            // The target must resolve inside `dest`, with
+            // symlinks created by earlier entries taken into
+            // account.
+            resolve_extraction_path(dest, &link_dir.join(&target_path))?;
+            let out = resolve_extraction_path(dest, &rel)?;
             if let Some(parent) = out.parent() {
                 fs::create_dir_all(parent)
                     .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
             }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&target_path, &out)
+                .map_err(|error| format!("cannot create symlink {}: {error}", out.display()))?;
+            #[cfg(not(unix))]
+            {
+                let _ = target_path;
+                return Err(format!(
+                    "zip symlink {} cannot be extracted on this platform; refusing to install",
+                    name.display()
+                ));
+            }
+        } else {
+            let parent_rel = rel.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+            let parent = resolve_extraction_path(dest, &parent_rel)?;
+            fs::create_dir_all(&parent)
+                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+            // A symlink left by an earlier entry at this path is
+            // unlinked, not written through: the entry lands as a
+            // fresh file at its own path.
+            let out = dest.join(&rel);
+            if fs::symlink_metadata(&out).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                fs::remove_file(&out).map_err(|error| {
+                    format!("cannot replace symlink {}: {error}", out.display())
+                })?;
+            }
             let mut out_file = fs::File::create(&out)
                 .map_err(|error| format!("cannot create {}: {error}", out.display()))?;
-            io::copy(&mut entry, &mut out_file)
+            let bytes = io::copy(&mut entry, &mut out_file)
                 .map_err(|error| format!("cannot write {}: {error}", out.display()))?;
+            written += bytes;
+            if written > max_bytes {
+                return Err(format!(
+                    "zip archive extracts to more than {max_bytes} bytes; refusing to extract"
+                ));
+            }
             #[cfg(unix)]
             if let Some(mode) = entry.unix_mode() {
                 use std::os::unix::fs::PermissionsExt;
@@ -1105,11 +1406,22 @@ fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
 
 /// Extract a `.tar.gz` archive into `dest`, with the same
 /// protections as `extract_zip`. Symlinks are only created when
-/// their target is relative and resolves inside the destination
-/// (Node archives ship `bin/npm` symlinks pointing at
-/// `../lib/...`, which stays inside); hard links and other special
-/// entries are refused.
+/// their target resolves inside the destination (Node archives
+/// ship `bin/npm` symlinks pointing at `../lib/...`, which stays
+/// inside); hard links and other special entries are refused.
+/// The target check resolves symlinks created by earlier entries,
+/// so a link in the path cannot smuggle a `..` past the check
+/// (`d/m -> ..`, then `d/m/y -> ../../evil` is refused).
 fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<(), String> {
+    extract_tar_gz_with_limits(archive, dest, MAX_EXTRACTED_BYTES, MAX_EXTRACT_ENTRIES)
+}
+
+fn extract_tar_gz_with_limits(
+    archive: &Path,
+    dest: &Path,
+    max_bytes: u64,
+    max_entries: usize,
+) -> Result<(), String> {
     let file = fs::File::open(archive)
         .map_err(|error| format!("cannot open {}: {error}", archive.display()))?;
     let mut tar = tar::Archive::new(GzDecoder::new(file));
@@ -1118,6 +1430,7 @@ fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<(), String> {
         .map_err(|error| format!("{} is not a valid tar.gz archive: {error}", archive.display()))?;
     let mut names = Vec::new();
     let mut raw_entries: Vec<(PathBuf, tar::EntryType, Option<PathBuf>)> = Vec::new();
+    let mut declared: u64 = 0;
     for entry in entries {
         let entry = entry.map_err(|error| format!("cannot read {}: {error}", archive.display()))?;
         let path = entry
@@ -1125,6 +1438,22 @@ fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<(), String> {
             .map_err(|error| format!("tar entry has an unreadable path: {error}"))?
             .to_path_buf();
         check_zip_slip(&path.to_string_lossy())?;
+        if raw_entries.len() >= max_entries {
+            return Err(format!(
+                "tar.gz archive has more than {max_entries} entries; refusing to extract"
+            ));
+        }
+        if entry.header().entry_type().is_file() {
+            declared += entry
+                .header()
+                .size()
+                .map_err(|error| format!("tar entry has an unreadable size: {error}"))?;
+            if declared > max_bytes {
+                return Err(format!(
+                    "tar.gz archive extracts to more than {max_bytes} bytes; refusing to extract"
+                ));
+            }
+        }
         let link = if entry.header().entry_type().is_symlink() {
             Some(
                 entry
@@ -1150,56 +1479,46 @@ fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<(), String> {
     let entries = tar
         .entries()
         .map_err(|error| format!("{} is not a valid tar.gz archive: {error}", archive.display()))?;
+    let mut written: u64 = 0;
     for (entry, (path, entry_type, link)) in entries.zip(raw_entries) {
         let mut entry =
             entry.map_err(|error| format!("cannot read {}: {error}", archive.display()))?;
-        let out = dest.join(strip_root(&path, &root));
+        let rel = strip_root(&path, &root);
         if entry_type.is_dir() {
+            let out = resolve_extraction_path(dest, &rel)?;
             fs::create_dir_all(&out)
                 .map_err(|error| format!("cannot create {}: {error}", out.display()))?;
         } else if entry_type.is_file() {
-            if let Some(parent) = out.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+            written += entry
+                .header()
+                .size()
+                .map_err(|error| format!("tar entry has an unreadable size: {error}"))?;
+            if written > max_bytes {
+                return Err(format!(
+                    "tar.gz archive extracts to more than {max_bytes} bytes; refusing to extract"
+                ));
+            }
+            let parent_rel = rel.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+            let parent = resolve_extraction_path(dest, &parent_rel)?;
+            fs::create_dir_all(&parent)
+                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+            let out = dest.join(&rel);
+            if fs::symlink_metadata(&out).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                fs::remove_file(&out).map_err(|error| {
+                    format!("cannot replace symlink {}: {error}", out.display())
+                })?;
             }
             entry
                 .unpack(&out)
                 .map_err(|error| format!("cannot write {}: {error}", out.display()))?;
         } else if entry_type.is_symlink() {
             let target = link.unwrap_or_default();
-            // Resolve the target lexically against the symlink's
-            // directory (relative to `dest`): `..` may climb out
-            // of a subdirectory, but never out of `dest` itself.
-            // `bin/npm -> ../lib/...` resolves to `lib/...`
-            // (inside); `bin/x -> ../../etc/passwd` would escape.
-            let link_dir = strip_root(&path, &root)
-                .parent()
-                .map(|parent| parent.to_path_buf())
-                .unwrap_or_default();
-            let mut depth = link_dir.components().count();
-            let mut escapes = target.is_absolute();
-            for component in target.components() {
-                match component {
-                    std::path::Component::ParentDir => {
-                        if depth == 0 {
-                            escapes = true;
-                            break;
-                        }
-                        depth -= 1;
-                    }
-                    std::path::Component::Normal(_) => depth += 1,
-                    std::path::Component::CurDir => {}
-                    _ => {
-                        escapes = true;
-                        break;
-                    }
-                }
-            }
-            if escapes {
-                return Err(format!(
-                    "tar symlink {path:?} points outside the install directory ({target:?}); refusing to extract"
-                ));
-            }
+            let link_dir = rel.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+            // The target must resolve inside `dest`, with
+            // symlinks created by earlier entries taken into
+            // account.
+            resolve_extraction_path(dest, &link_dir.join(&target))?;
+            let out = resolve_extraction_path(dest, &rel)?;
             if let Some(parent) = out.parent() {
                 fs::create_dir_all(parent)
                     .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
@@ -1458,13 +1777,53 @@ pub fn install_php_windows(
     Ok(Installed { runtime: "php".to_string(), version: full, path: dir, source: SOURCE_PHP_ZIP })
 }
 
+/// The PHP version `dnf list <package>` says it would install, if
+/// it can be read from the listing: the first line whose package
+/// column is `php.<arch>` contributes its version column
+/// (`8.3.14-1.fc40` -> `8.3.14`). The Available section wins; the
+/// Installed section is the fallback when no update is listed (in
+/// that case the installed version is what an install would leave
+/// in place).
+fn dnf_list_candidate_version(listing: &str) -> Option<String> {
+    let mut available: Option<String> = None;
+    let mut installed: Option<String> = None;
+    let mut in_available = false;
+    for line in listing.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Available Packages") {
+            in_available = true;
+            continue;
+        }
+        if trimmed.starts_with("Installed Packages") {
+            in_available = false;
+            continue;
+        }
+        let mut columns = trimmed.split_whitespace();
+        let name = columns.next().unwrap_or("");
+        let Some(arch) = name.strip_prefix("php.") else { continue };
+        if arch.is_empty() {
+            continue;
+        }
+        let version_release = columns.next().unwrap_or("");
+        let version = version_release.split('-').next().unwrap_or("");
+        let Some(parsed) = extract_version(version) else { continue };
+        if in_available {
+            available = Some(parsed);
+        } else {
+            installed = Some(parsed);
+        }
+    }
+    available.or(installed)
+}
+
 /// Install PHP through the OS package manager (Homebrew on macOS,
 /// apt or dnf on Linux). No binary is downloaded by the daemon:
 /// the manager fetches it from the OS repositories. Runs without
 /// `sudo`: when the manager needs privileges it fails, and the
 /// error tells the operator the exact command to run by hand.
-/// On success the installed version is probed from PATH, and the
-/// row points at the directory holding the binary.
+/// On success the installed version is probed (at the formula
+/// prefix on Homebrew, from PATH otherwise), and the row points
+/// at the directory holding the binary.
 pub fn install_php_system(
     requested: &str,
     manager: SystemManager,
@@ -1489,7 +1848,45 @@ pub fn install_php_system(
     let program_path = find_program(program, &path_dirs()).ok_or_else(|| {
         format!("`{program}` was not found on PATH; install PHP manually with `{manual}`")
     })?;
-    let mut command = std::process::Command::new(program_path);
+    // DNF installs the distribution's default PHP unless a stream
+    // is pinned, and the minor was only checked after the install
+    // below: a mismatch changed machine state and was then
+    // refused. Ask what the manager would install first, and
+    // refuse before anything runs when it is the wrong minor.
+    if manager == SystemManager::Dnf {
+        let list_output = std::process::Command::new(&program_path)
+            .args(["list", package])
+            .output()
+            .map_err(|error| {
+                format!(
+                    "failed to run `{program} list {package}`: {error}; install PHP manually with `{manual}`"
+                )
+            })?;
+        if !list_output.status.success() {
+            let stderr = String::from_utf8_lossy(&list_output.stderr);
+            return Err(format!(
+                "`{program} list {package}` failed (exit {}): {}; install PHP manually with `{manual}`",
+                list_output.status,
+                stderr.trim()
+            ));
+        }
+        let listing = String::from_utf8_lossy(&list_output.stdout);
+        let minor = minor_of(requested);
+        match dnf_list_candidate_version(&listing) {
+            Some(candidate) if minor_of(&candidate) == minor => {}
+            Some(candidate) => {
+                return Err(format!(
+                    "`{program}` would install PHP {candidate}, but {requested} was requested; enable the matching stream first (e.g. `sudo dnf module enable php:{minor}`) or install the requested minor manually"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "cannot tell which PHP version `{program} list {package}` would install; install PHP manually with `{manual}`, then retry `runtimes.install`"
+                ));
+            }
+        }
+    }
+    let mut command = std::process::Command::new(&program_path);
     command.args(&args);
     if manager == SystemManager::Brew {
         command.env("HOMEBREW_NO_AUTO_UPDATE", "1");
@@ -1507,12 +1904,45 @@ pub fn install_php_system(
             tail.join("\n")
         ));
     }
-    let php = find_program("php", &path_dirs()).ok_or_else(|| {
-        format!(
-            "`{program}` reported success but `php` is not on PATH; install PHP manually with `{manual}`"
-        )
-    })?;
-    let bin_dir = php.parent().map(|parent| parent.to_path_buf()).unwrap_or_default();
+    // Homebrew's versioned formulae are keg-only: `brew install
+    // php@8.3` does not link `php` into PATH, so the binary must
+    // be probed at the formula prefix, not looked up on PATH (a
+    // PATH lookup would miss it, or probe an unrelated PHP that
+    // happens to be installed).
+    let (php, bin_dir) = if manager == SystemManager::Brew {
+        let prefix_output = std::process::Command::new(&program_path)
+            .args(["--prefix", package])
+            .output()
+            .map_err(|error| {
+                format!(
+                    "failed to run `{program} --prefix {package}`: {error}; install PHP manually with `{manual}`"
+                )
+            })?;
+        if !prefix_output.status.success() {
+            let stderr = String::from_utf8_lossy(&prefix_output.stderr);
+            return Err(format!(
+                "`{program} --prefix {package}` failed (exit {}): {}; install PHP manually with `{manual}`",
+                prefix_output.status,
+                stderr.trim()
+            ));
+        }
+        let prefix = String::from_utf8_lossy(&prefix_output.stdout).trim().to_string();
+        if prefix.is_empty() || !Path::new(&prefix).is_absolute() {
+            return Err(format!(
+                "`{program} --prefix {package}` printed an unusable prefix {prefix:?}; install PHP manually with `{manual}`"
+            ));
+        }
+        let bin_dir = Path::new(&prefix).join("bin");
+        (bin_dir.join("php"), bin_dir)
+    } else {
+        let php = find_program("php", &path_dirs()).ok_or_else(|| {
+            format!(
+                "`{program}` reported success but `php` is not on PATH; install PHP manually with `{manual}`"
+            )
+        })?;
+        let bin_dir = php.parent().map(|parent| parent.to_path_buf()).unwrap_or_default();
+        (php, bin_dir)
+    };
     let found = detect_runtimes_in(std::slice::from_ref(&bin_dir));
     let info = found.iter().find(|info| info.name == "php").ok_or_else(|| {
         format!("PHP was installed but {} did not report a version", php.display())
@@ -1606,9 +2036,18 @@ mod tests {
             node_archive_filename("22.23.5", "windows", "x86_64").unwrap(),
             "node-v22.23.5-win-x64.zip"
         );
+        // ARM64 is published for Linux and Windows too (verified
+        // against the v22.16.0 SHASUMS256.txt, 3 Dec 2026).
+        assert_eq!(
+            node_archive_filename("22.23.5", "linux", "aarch64").unwrap(),
+            "node-v22.23.5-linux-arm64.tar.gz"
+        );
+        assert_eq!(
+            node_archive_filename("22.23.5", "windows", "aarch64").unwrap(),
+            "node-v22.23.5-win-arm64.zip"
+        );
         // No official archive for these: a clear error, not a 404.
-        assert!(node_archive_filename("22.23.5", "linux", "aarch64").is_err());
-        assert!(node_archive_filename("22.23.5", "windows", "aarch64").is_err());
+        assert!(node_archive_filename("22.23.5", "plan9", "x86_64").is_err());
     }
 
     #[test]
@@ -1620,6 +2059,14 @@ mod tests {
         assert!(resolve_node_version(index, "18").is_err());
         assert!(resolve_node_version(index, "22.23.6").is_err());
         assert!(resolve_node_version("not json", "22").is_err());
+        // A malformed entry must not poison the index: the next
+        // matching release wins, and a full-version request for a
+        // malformed version is a clean "not found".
+        let malformed = r#"[{"version":"v22.foo","files":["linux-x64"]},{"version":"v22.23.5","files":["linux-x64"]}]"#;
+        assert_eq!(resolve_node_version(malformed, "22").unwrap(), "22.23.5");
+        assert!(resolve_node_version(malformed, "22.foo").is_err());
+        let only_malformed = r#"[{"version":"v22.foo","files":["linux-x64"]}]"#;
+        assert!(resolve_node_version(only_malformed, "22").is_err());
     }
 
     #[test]
@@ -1715,26 +2162,27 @@ mod tests {
         }
     }
 
-    /// A minimal Node archive: `node-v22.23.5-linux-x64/bin/node`
-    /// is a shell script that prints the version, plus a README and
-    /// an npm symlink, mirroring the real layout.
-    fn fake_node_tar_gz() -> Vec<u8> {
+    /// A minimal Node archive: `{root}/bin/node` is a shell script
+    /// that prints the version, plus a README and an npm symlink,
+    /// mirroring the real layout. `root` is the archive's top dir
+    /// (e.g. `node-v22.23.5-darwin-arm64`).
+    fn fake_node_tar_gz(root: &str) -> Vec<u8> {
         let mut builder = tar::Builder::new(Vec::new());
         let script = b"#!/bin/sh\necho \"v22.23.5\"\n";
         let mut header = tar::Header::new_gnu();
-        header.set_path("node-v22.23.5-linux-x64/bin/node").unwrap();
+        header.set_path(format!("{root}/bin/node")).unwrap();
         header.set_size(script.len() as u64);
         header.set_mode(0o755);
         header.set_cksum();
         builder.append(&header, &mut Cursor::new(script)).unwrap();
         let mut header = tar::Header::new_gnu();
-        header.set_path("node-v22.23.5-linux-x64/README.md").unwrap();
+        header.set_path(format!("{root}/README.md")).unwrap();
         header.set_size(5);
         header.set_mode(0o644);
         header.set_cksum();
         builder.append(&header, &mut Cursor::new(b"hello")).unwrap();
         let mut header = tar::Header::new_gnu();
-        header.set_path("node-v22.23.5-linux-x64/bin/npm").unwrap();
+        header.set_path(format!("{root}/bin/npm")).unwrap();
         header.set_entry_type(tar::EntryType::Symlink);
         header.set_link_name("../lib/node_modules/npm/bin/npm-cli.js").unwrap();
         header.set_size(0);
@@ -1746,11 +2194,25 @@ mod tests {
         encoder.finish().unwrap()
     }
 
+    /// The fixture archive's root dir and filename on this
+    /// platform, derived from the filename the installer itself
+    /// picks, so the fixture tests run on every target instead of
+    /// hardcoding Linux x64 (which is why the macOS CI run
+    /// panicked on `node-v22.23.5-darwin-arm64.tar.gz`).
+    fn current_node_fixture() -> (String, String) {
+        let (os, arch) = current_platform();
+        let filename = node_archive_filename("22.23.5", os, arch).unwrap();
+        let stem =
+            filename.strip_suffix(".tar.gz").or_else(|| filename.strip_suffix(".zip")).unwrap();
+        (stem.to_string(), filename)
+    }
+
     #[test]
+    #[cfg(unix)]
     fn extract_tar_gz_roundtrip_strips_root_and_keeps_symlink() {
         let dir = TempDirGuard::new("tar-extract");
         let archive = dir.join("node.tar.gz");
-        fs::write(&archive, fake_node_tar_gz()).unwrap();
+        fs::write(&archive, fake_node_tar_gz(&current_node_fixture().0)).unwrap();
         let dest = dir.join("out");
         fs::create_dir(&dest).unwrap();
         extract_tar_gz(&archive, &dest).unwrap();
@@ -1861,25 +2323,28 @@ mod tests {
 
     /// Full Node install against fixture bytes: index, SHASUMS
     /// (with the real hash of the fixture archive), and archive.
+    /// The fixture filename comes from the installer itself, so
+    /// this runs on macOS ARM64 as well as Linux x64.
     #[test]
+    #[cfg(unix)]
     fn install_node_from_fixture_bytes() {
         let dir = TempDirGuard::new("node-install");
-        let archive = fake_node_tar_gz();
+        let (root, filename) = current_node_fixture();
+        let archive = fake_node_tar_gz(&root);
         let hash = sha256_hex(&archive);
         let urls = InstallUrls {
             node_dist: "https://fixtures.invalid/node".to_string(),
             ..InstallUrls::default()
         };
+        let shasums_url = "https://fixtures.invalid/node/v22.23.5/SHASUMS256.txt";
+        let archive_url = format!("https://fixtures.invalid/node/v22.23.5/{filename}");
         let http = FixtureHttpClient::default()
             .with(
                 "https://fixtures.invalid/node/index.json",
                 r#"[{"version":"v22.23.5","files":["linux-x64"]}]"#,
             )
-            .with(
-                "https://fixtures.invalid/node/v22.23.5/SHASUMS256.txt",
-                format!("{hash}  node-v22.23.5-linux-x64.tar.gz\n"),
-            )
-            .with("https://fixtures.invalid/node/v22.23.5/node-v22.23.5-linux-x64.tar.gz", archive);
+            .with(shasums_url, format!("{hash}  {filename}\n"))
+            .with(archive_url.as_str(), archive);
         let installed = install_node(&dir, "22", &urls, &http).unwrap();
         assert_eq!(installed.version, "22.23.5");
         assert_eq!(installed.source, SOURCE_NODE_ARCHIVE);
@@ -1895,23 +2360,24 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn install_node_rejects_a_wrong_checksum() {
         let dir = TempDirGuard::new("node-bad-checksum");
-        let archive = fake_node_tar_gz();
+        let (root, filename) = current_node_fixture();
+        let archive = fake_node_tar_gz(&root);
         let urls = InstallUrls {
             node_dist: "https://fixtures.invalid/node".to_string(),
             ..InstallUrls::default()
         };
+        let shasums_url = "https://fixtures.invalid/node/v22.23.5/SHASUMS256.txt";
+        let archive_url = format!("https://fixtures.invalid/node/v22.23.5/{filename}");
         let http = FixtureHttpClient::default()
             .with(
                 "https://fixtures.invalid/node/index.json",
                 r#"[{"version":"v22.23.5","files":["linux-x64"]}]"#,
             )
-            .with(
-                "https://fixtures.invalid/node/v22.23.5/SHASUMS256.txt",
-                format!("{}  node-v22.23.5-linux-x64.tar.gz\n", "0".repeat(64)),
-            )
-            .with("https://fixtures.invalid/node/v22.23.5/node-v22.23.5-linux-x64.tar.gz", archive);
+            .with(shasums_url, format!("{}  {filename}\n", "0".repeat(64)))
+            .with(archive_url.as_str(), archive);
         let err = install_node(&dir, "22", &urls, &http).unwrap_err();
         assert!(err.contains("SHA-256 mismatch"), "{err}");
         assert!(!dir.join("runtimes").join("node").join("22.23.5").exists());
@@ -1919,8 +2385,10 @@ mod tests {
 
     /// Full PHP Windows install against fixture bytes. On Linux the
     /// fake `php` script stands in for `php.exe`; the zip, SBOM,
-    /// and API shapes are the real ones.
+    /// and API shapes are the real ones. Unix-only: the install
+    /// probes an executable shell script.
     #[test]
+    #[cfg(unix)]
     fn install_php_windows_from_fixture_bytes() {
         let dir = TempDirGuard::new("php-install");
         let zip = fake_php_zip();
@@ -1978,20 +2446,35 @@ mod tests {
     }
 
     /// The system-manager path, with a fake `brew` on a replaced
-    /// PATH: the fake manager writes a fake `php` shim into the
-    /// same bin dir and exits 0, and a failing one exits 1.
+    /// PATH. Homebrew's versioned formulae are keg-only, so the
+    /// fake manager answers `--prefix php@8.3` with a cellar dir
+    /// and installs the php shim there on `install`: no `php` is
+    /// ever on the test PATH, so a PATH-only probe (the old code)
+    /// would miss it. A failing manager exits 1.
     #[test]
+    #[cfg(unix)]
     fn install_php_system_delegates_and_probes() {
         let _path_lock = TEST_PATH_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let dir = TempDirGuard::new("php-system");
         let bin = dir.join("bin");
         fs::create_dir(&bin).unwrap();
         let brew = bin.join("brew");
-        // The fake manager writes a fake `php` shim next to
-        // itself (its own directory), then exits 0.
+        let prefix = dir.join("cellar").join("php@8.3");
         fs::write(
             &brew,
-            "#!/bin/sh\nDIR=\"$(dirname \"$0\")\"\ncat > \"$DIR/php\" <<'EOF'\n#!/bin/sh\necho \"PHP 8.3.37 (cli)\"\nEOF\nchmod +x \"$DIR/php\"\n",
+            format!(
+                r#"#!/bin/sh
+PREFIX="{}"
+if [ "$1" = "--prefix" ]; then echo "$PREFIX"; exit 0; fi
+mkdir -p "$PREFIX/bin"
+cat > "$PREFIX/bin/php" <<'EOF'
+#!/bin/sh
+echo "PHP 8.3.37 (cli)"
+EOF
+chmod +x "$PREFIX/bin/php"
+"#,
+                prefix.display()
+            ),
         )
         .unwrap();
         #[cfg(unix)]
@@ -2004,10 +2487,11 @@ mod tests {
         let installed = install_php_system("8.3", SystemManager::Brew, "php@8.3").unwrap();
         assert_eq!(installed.version, "8.3.37");
         assert_eq!(installed.source, SOURCE_SYSTEM_MANAGER);
-        assert_eq!(installed.path, bin);
+        assert_eq!(installed.path, prefix.join("bin"));
     }
 
     #[test]
+    #[cfg(unix)]
     fn install_php_system_reports_a_failed_manager() {
         let _path_lock = TEST_PATH_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let dir = TempDirGuard::new("php-system-fail");
@@ -2025,6 +2509,82 @@ mod tests {
         let err = install_php_system("8.3", SystemManager::Brew, "php@8.3").unwrap_err();
         assert!(err.contains("no such formula"), "{err}");
         assert!(err.contains("brew install php@8.3"), "{err}");
+    }
+
+    #[test]
+    fn dnf_list_candidate_version_prefers_available() {
+        let listing = "Installed Packages\nphp.x86_64    8.1.27-1.fc40    fedora\nAvailable Packages\nphp.x86_64    8.3.14-1.fc40    fedora\n";
+        assert_eq!(dnf_list_candidate_version(listing).as_deref(), Some("8.3.14"));
+        let installed_only = "Installed Packages\nphp.x86_64    8.3.14-1.fc40    fedora\n";
+        assert_eq!(dnf_list_candidate_version(installed_only).as_deref(), Some("8.3.14"));
+        assert!(dnf_list_candidate_version("nothing useful here\n").is_none());
+        assert!(dnf_list_candidate_version("").is_none());
+    }
+
+    /// The DNF path, with a fake `dnf` on a replaced PATH: `list`
+    /// prints a canned listing, `install` writes a php shim into
+    /// the same bin dir and logs the call. The pre-flight must
+    /// refuse a wrong minor before `install` ever runs.
+    #[test]
+    #[cfg(unix)]
+    fn install_php_system_dnf_preflight_checks_the_stream_first() {
+        let _path_lock = TEST_PATH_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = TempDirGuard::new("php-dnf");
+        let bin = dir.join("bin");
+        fs::create_dir(&bin).unwrap();
+        let dnf = bin.join("dnf");
+        fs::write(
+            &dnf,
+            format!(
+                r#"#!/bin/sh
+DIR="{}"
+if [ "$1" = "list" ]; then cat "$DIR/list-output.txt"; exit 0; fi
+echo "install $@" >> "$DIR/calls.log"
+mkdir -p "$DIR/bin"
+cat > "$DIR/bin/php" <<'EOF'
+#!/bin/sh
+echo "PHP 8.3.37 (cli)"
+EOF
+chmod +x "$DIR/bin/php"
+"#,
+                dir.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dnf, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        set_test_path_override(Some(vec![bin.clone()]));
+        let _guard = PathOverrideGuard;
+        // Matching minor: the install runs and is probed.
+        fs::write(
+            dir.join("list-output.txt"),
+            "Available Packages\nphp.x86_64    8.3.14-1.fc40    fedora\n",
+        )
+        .unwrap();
+        let installed = install_php_system("8.3", SystemManager::Dnf, "php").unwrap();
+        assert_eq!(installed.version, "8.3.37");
+        assert_eq!(installed.source, SOURCE_SYSTEM_MANAGER);
+        assert!(dir.join("calls.log").exists());
+        // Wrong minor: refused before installing anything, and
+        // the previous php shim is untouched.
+        fs::write(
+            dir.join("list-output.txt"),
+            "Available Packages\nphp.x86_64    8.4.1-1.fc40    fedora\n",
+        )
+        .unwrap();
+        fs::remove_file(dir.join("calls.log")).unwrap();
+        let err = install_php_system("8.3", SystemManager::Dnf, "php").unwrap_err();
+        assert!(err.contains("8.4.1"), "{err}");
+        assert!(err.contains("module enable php:8.3"), "{err}");
+        assert!(!dir.join("calls.log").exists());
+        // Unparseable listing: fail closed, install nothing.
+        fs::write(dir.join("list-output.txt"), "nothing useful here\n").unwrap();
+        let err = install_php_system("8.3", SystemManager::Dnf, "php").unwrap_err();
+        assert!(err.contains("cannot tell which PHP version"), "{err}");
+        assert!(!dir.join("calls.log").exists());
     }
 
     /// Serves one canned response per accepted connection on a
@@ -2165,13 +2725,21 @@ mod tests {
         assert_eq!(parts.authority(), "127.0.0.1:8080");
         assert!(parse_url("ftp://example.com/x").is_err());
         assert!(parse_url("https://user@example.com/").is_err());
-        let proxy = parse_proxy("http://user:pass@hatch-egress-proxy:3128").unwrap();
+        let proxy = parse_proxy("http://user:pass@hatch-egress-proxy:3128", "HTTPS_PROXY").unwrap();
         assert_eq!(proxy.host, "hatch-egress-proxy");
         assert_eq!(proxy.port, 3128);
         assert_eq!(proxy.auth.as_deref(), Some("dXNlcjpwYXNz"));
-        let proxy = parse_proxy("http://proxy:3128/").unwrap();
+        let proxy = parse_proxy("http://proxy:3128/", "HTTP_PROXY").unwrap();
         assert!(proxy.auth.is_none());
-        assert!(parse_proxy("socks5://proxy:1080").is_err());
+        // The error names the variable and the scheme only: the
+        // raw value (which can hold user:pass@ credentials) is
+        // never echoed back to the RPC client.
+        let err = parse_proxy("socks5://user:pass@proxy:1080", "ALL_PROXY").unwrap_err();
+        assert!(err.contains("socks5"), "{err}");
+        assert!(err.contains("ALL_PROXY"), "{err}");
+        assert!(!err.contains("user:pass"), "{err}");
+        assert!(!err.contains("proxy:1080"), "{err}");
+        assert!(parse_proxy("proxy:3128", "HTTP_PROXY").is_err());
         assert_eq!(
             resolve_redirect("https://example.com/a/b", "https://other.com/c").unwrap(),
             "https://other.com/c"
@@ -2184,5 +2752,278 @@ mod tests {
             resolve_redirect("https://example.com/a/b", "c").unwrap(),
             "https://example.com/a/c"
         );
+        // HTTPS-to-HTTP is refused: the checksum fetched over
+        // cleartext would authenticate nothing. HTTP-to-HTTP
+        // (loopback fixtures) and HTTPS-to-HTTPS stay allowed.
+        assert!(resolve_redirect("https://example.com/a", "http://example.com/b").is_err());
+        assert_eq!(
+            resolve_redirect("http://127.0.0.1/a", "http://127.0.0.1/b").unwrap(),
+            "http://127.0.0.1/b"
+        );
+    }
+
+    /// A raw TCP server that runs `behavior` once per accepted
+    /// connection, for timeout tests where the canned `serve_http`
+    /// cannot stall or drip.
+    fn serve_behavior<F>(behavior: F) -> u16
+    where
+        F: Fn(std::net::TcpStream) + Send + Sync + 'static,
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let behavior = Arc::new(behavior);
+        std::thread::spawn(move || {
+            while let Ok((stream, _)) = listener.accept() {
+                let behavior = Arc::clone(&behavior);
+                std::thread::spawn(move || behavior(stream));
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn rustls_client_deadline_bounds_a_blackhole() {
+        // Accept and never reply, never close: the fetch must
+        // fail within about one timeout, not hang.
+        let port = serve_behavior(|_stream: std::net::TcpStream| {
+            std::thread::sleep(Duration::from_secs(30));
+        });
+        let client = RustlsHttpClient::no_proxy();
+        let start = std::time::Instant::now();
+        let err = client
+            .fetch_bytes(&format!("http://127.0.0.1:{port}/slow"), 1024, Duration::from_millis(500))
+            .unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(3), "took {:?}: {err}", start.elapsed());
+    }
+
+    #[test]
+    fn rustls_client_deadline_bounds_a_slow_drip() {
+        // Headers at once, then one byte per 200 ms: the body
+        // read must fail at the deadline instead of dripping
+        // forever under a fresh per-read budget.
+        let port = serve_behavior(|mut stream: std::net::TcpStream| {
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n");
+            let _ = stream.flush();
+            for _ in 0..100 {
+                std::thread::sleep(Duration::from_millis(200));
+                if stream.write_all(b"x").is_err() {
+                    return;
+                }
+                let _ = stream.flush();
+            }
+        });
+        let client = RustlsHttpClient::no_proxy();
+        let start = std::time::Instant::now();
+        let err = client
+            .fetch_bytes(&format!("http://127.0.0.1:{port}/drip"), 1024, Duration::from_secs(1))
+            .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(3), "took {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn rustls_client_refuses_unbounded_framing() {
+        let client = RustlsHttpClient::no_proxy();
+        // One header line over the 64 KB header cap.
+        let mut overlong = b"HTTP/1.1 200 OK\r\nX: ".to_vec();
+        overlong.extend(std::iter::repeat_n(b'a', 70_000));
+        overlong.extend(b"\r\n\r\n");
+        let port = serve_http(vec![overlong], Arc::new(std::sync::Mutex::new(Vec::new())));
+        let err = client
+            .fetch_bytes(
+                &format!("http://127.0.0.1:{port}/big-header"),
+                1024,
+                Duration::from_secs(10),
+            )
+            .unwrap_err();
+        assert!(err.contains("header"), "{err}");
+        // One chunk-size line over the 4 KB line cap.
+        let mut overlong_chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        overlong_chunk.extend(std::iter::repeat_n(b'f', 5000));
+        overlong_chunk.extend(b"\r\n");
+        let port = serve_http(vec![overlong_chunk], Arc::new(std::sync::Mutex::new(Vec::new())));
+        let err = client
+            .fetch_bytes(
+                &format!("http://127.0.0.1:{port}/big-chunk"),
+                1024,
+                Duration::from_secs(10),
+            )
+            .unwrap_err();
+        assert!(err.contains("chunk size"), "{err}");
+        // A trailer block over the cumulative 64 KB cap.
+        let mut trailers = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n".to_vec();
+        for _ in 0..700 {
+            trailers.extend(b"X-T: ");
+            trailers.extend(std::iter::repeat_n(b'a', 100));
+            trailers.extend(b"\r\n");
+        }
+        trailers.extend(b"\r\n");
+        let port = serve_http(vec![trailers], Arc::new(std::sync::Mutex::new(Vec::new())));
+        let err = client
+            .fetch_bytes(
+                &format!("http://127.0.0.1:{port}/big-trailers"),
+                1024,
+                Duration::from_secs(10),
+            )
+            .unwrap_err();
+        assert!(err.contains("trailers"), "{err}");
+    }
+
+    #[test]
+    fn extract_budgets_refuse_oversize_and_overcount_archives() {
+        let dir = TempDirGuard::new("extract-budget");
+        let archive = dir.join("node.tar.gz");
+        fs::write(&archive, fake_node_tar_gz(&current_node_fixture().0)).unwrap();
+        // The fake archive holds ~35 bytes of content in 3
+        // entries: a 10 byte total budget refuses it, a generous
+        // budget takes it, a 2-entry cap refuses it.
+        let dest = dir.join("out");
+        fs::create_dir(&dest).unwrap();
+        assert!(extract_tar_gz_with_limits(&archive, &dest, 10, 100_000).is_err());
+        let dest2 = dir.join("out2");
+        fs::create_dir(&dest2).unwrap();
+        assert!(extract_tar_gz_with_limits(&archive, &dest2, 1_000_000, 100_000).is_ok());
+        let dest3 = dir.join("out3");
+        fs::create_dir(&dest3).unwrap();
+        assert!(extract_tar_gz_with_limits(&archive, &dest3, 1_000_000, 2).is_err());
+        // Same for the zip fixture (3 entries, ~70 bytes).
+        let zip = dir.join("php.zip");
+        fs::write(&zip, fake_php_zip()).unwrap();
+        let dest4 = dir.join("out4");
+        fs::create_dir(&dest4).unwrap();
+        assert!(extract_zip_with_limits(&zip, &dest4, 10, 100_000).is_err());
+        let dest5 = dir.join("out5");
+        fs::create_dir(&dest5).unwrap();
+        assert!(extract_zip_with_limits(&zip, &dest5, 1_000_000, 100_000).is_ok());
+        let dest6 = dir.join("out6");
+        fs::create_dir(&dest6).unwrap();
+        assert!(extract_zip_with_limits(&zip, &dest6, 1_000_000, 2).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn extract_tar_gz_rejects_symlink_chain_escape() {
+        let dir = TempDirGuard::new("tar-chain");
+        let mut builder = tar::Builder::new(Vec::new());
+        // d/m -> .. : lexically fine (depth 1 -> 0), but d/m
+        // becomes the dest root.
+        let mut header = tar::Header::new_gnu();
+        header.set_path("node-v22.23.5-linux-x64/d/m").unwrap();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_link_name("..").unwrap();
+        header.set_size(0);
+        header.set_cksum();
+        builder.append(&header, &mut Cursor::new(&[][..])).unwrap();
+        // d/m/y -> ../../evil : lexically fine (depth 2 -> 0),
+        // but through d/m it resolves outside dest.
+        let mut header = tar::Header::new_gnu();
+        header.set_path("node-v22.23.5-linux-x64/d/m/y").unwrap();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_link_name("../../evil").unwrap();
+        header.set_size(0);
+        header.set_cksum();
+        builder.append(&header, &mut Cursor::new(&[][..])).unwrap();
+        // A file through the chain would land outside dest.
+        let mut header = tar::Header::new_gnu();
+        header.set_path("node-v22.23.5-linux-x64/d/m/y/pwned").unwrap();
+        header.set_size(4);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append(&header, &mut Cursor::new(b"evil")).unwrap();
+        let bytes = builder.into_inner().unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        io::copy(&mut Cursor::new(bytes), &mut encoder).unwrap();
+        let archive = dir.join("chain.tar.gz");
+        fs::write(&archive, encoder.finish().unwrap()).unwrap();
+        let dest = dir.join("out");
+        fs::create_dir(&dest).unwrap();
+        assert!(extract_tar_gz(&archive, &dest).is_err());
+        assert!(!dir.join("evil").exists());
+        assert!(!dir.join("pwned").exists());
+        // The first link (d/m -> ..) is itself inside dest, so
+        // it is created; nothing outside dest was written.
+        assert_eq!(fs::read_link(dest.join("d").join("m")).unwrap(), PathBuf::from(".."));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn extract_zip_refuses_symlink_escape_and_keeps_legit_links() {
+        let dir = TempDirGuard::new("zip-symlink");
+        let file_options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored)
+            .unix_permissions(0o644);
+        // A symlink to an absolute target, then a file through it.
+        // (`unix_permissions(0o120777)` cannot build a symlink
+        // entry: the zip crate masks it to 0o777. `add_symlink`
+        // sets the S_IFLNK bit itself.)
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .add_symlink(
+                "x",
+                "/tmp/evil",
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored),
+            )
+            .unwrap();
+        writer.start_file("x/pwned", file_options).unwrap();
+        io::copy(&mut Cursor::new(b"evil"), &mut writer).unwrap();
+        let archive = dir.join("evil.zip");
+        fs::write(&archive, writer.finish().unwrap().into_inner()).unwrap();
+        let dest = dir.join("out");
+        fs::create_dir(&dest).unwrap();
+        assert!(extract_zip(&archive, &dest).is_err());
+        assert!(!Path::new("/tmp/evil/pwned").exists());
+        // A legitimate in-dest symlink round-trips.
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .add_symlink(
+                "bin/npm",
+                "../lib/npm-cli.js",
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored),
+            )
+            .unwrap();
+        writer.start_file("lib/npm-cli.js", file_options).unwrap();
+        io::copy(&mut Cursor::new(b"cli"), &mut writer).unwrap();
+        let good = dir.join("good.zip");
+        fs::write(&good, writer.finish().unwrap().into_inner()).unwrap();
+        let dest2 = dir.join("out2");
+        fs::create_dir(&dest2).unwrap();
+        extract_zip(&good, &dest2).unwrap();
+        assert_eq!(
+            fs::read_link(dest2.join("bin").join("npm")).unwrap(),
+            PathBuf::from("../lib/npm-cli.js")
+        );
+        assert!(dest2.join("lib").join("npm-cli.js").exists());
+    }
+
+    #[test]
+    fn node_windows_archive_layout() {
+        // Windows Node zips put node.exe at the root (same for
+        // x64 and arm64): extracting one must yield node.exe at
+        // the dest root. No probing, so this runs everywhere.
+        assert_eq!(
+            node_archive_filename("22.23.5", "windows", "x86_64").unwrap(),
+            "node-v22.23.5-win-x64.zip"
+        );
+        assert_eq!(
+            node_archive_filename("22.23.5", "windows", "aarch64").unwrap(),
+            "node-v22.23.5-win-arm64.zip"
+        );
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        writer.start_file("node.exe", options).unwrap();
+        io::copy(&mut Cursor::new(b"fake-node-exe"), &mut writer).unwrap();
+        writer.start_file("README.md", options).unwrap();
+        io::copy(&mut Cursor::new(b"readme"), &mut writer).unwrap();
+        let dir = TempDirGuard::new("win-layout");
+        let archive = dir.join("node.zip");
+        fs::write(&archive, writer.finish().unwrap().into_inner()).unwrap();
+        let dest = dir.join("out");
+        fs::create_dir(&dest).unwrap();
+        extract_zip(&archive, &dest).unwrap();
+        assert!(dest.join("node.exe").exists());
+        assert!(dest.join("README.md").exists());
     }
 }

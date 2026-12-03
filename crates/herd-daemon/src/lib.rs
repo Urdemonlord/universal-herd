@@ -14,10 +14,10 @@ use install::{
 };
 use proxy::ProxyHandle;
 use runtimes::{
-    InstallAction, InstallEnv, RuntimeInfo, SOURCE_SYSTEM_MANAGER, binary_path_for_install,
-    detect_runtimes_in, find_program, herd_search_dirs, install_plan, known_runtime,
-    known_runtime_names, path_dirs, query_toolchain_version, report_installed_version,
-    runtimes_root,
+    InstallAction, InstallEnv, RuntimeInfo, SOURCE_SYSTEM_MANAGER, bin_dir_for_install,
+    binary_path_for_install, detect_runtimes_in, find_program, herd_search_dirs, install_plan,
+    known_runtime, known_runtime_names, path_dirs, query_toolchain_version,
+    report_installed_version, runtimes_root,
 };
 use serde_json::{Value, json};
 #[cfg(test)]
@@ -128,6 +128,17 @@ pub struct DaemonState {
     /// into the system store. The two locks never overlap in
     /// the other direction, so this order cannot deadlock.
     trust: Mutex<()>,
+    /// Serializes runtime operations (PR-A): `projects.set_runtime`
+    /// and `runtimes.uninstall` both take this lock and hold it
+    /// through the whole handler, so a pin cannot commit after
+    /// the uninstall check but before the removal. Lock order:
+    /// this lock before any store lock, never the reverse, and
+    /// no other handler takes it. Holding it across the
+    /// `spawn_blocking` removal is safe: the blocking closure
+    /// takes no locks, so there is no circular wait (the same
+    /// shape as `certs` held across the blocking certificate
+    /// call in `domains.secure`).
+    runtimes: Mutex<()>,
     /// The running HTTP proxy (PR-1), if `proxy.start` was called.
     /// Only the proxy handlers touch this slot; the HTTP request
     /// handler never locks it, so it cannot deadlock against the
@@ -157,6 +168,7 @@ impl DaemonState {
             _daemon_lock: daemon_lock,
             certs: Mutex::new(()),
             trust: Mutex::new(()),
+            runtimes: Mutex::new(()),
             proxy: Mutex::new(None),
             dns: Mutex::new(None),
         }))
@@ -277,7 +289,13 @@ async fn detect_runtimes_herd_aware(state: &DaemonState) -> Vec<RuntimeInfo> {
 /// failure the installed directory is removed again, so the row
 /// and the files never disagree: a caller told the install failed
 /// can retry, instead of hitting "already installed" for files
-/// that are not recorded anywhere.
+/// that are not recorded anywhere. The removal is skipped for a
+/// system-manager install: its row points at the parent dir of
+/// the manager's `php` binary (a shared bin dir like /usr/bin),
+/// and deleting that would remove files the daemon did not
+/// install. A failed removal is reported, not discarded: the
+/// error names the path that is still there and what to do with
+/// it before retrying.
 async fn record_installed(
     state: &DaemonState,
     installed: install::Installed,
@@ -295,8 +313,30 @@ async fn record_installed(
     let mut store = state.store.write().await;
     if let Err(error) = store.apply(|s| s.set_runtime_install(row)) {
         let dir = installed.path.clone();
+        let dir_display = dir.display().to_string();
         drop(store);
-        let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(&dir)).await;
+        if installed.source == SOURCE_SYSTEM_MANAGER {
+            return Err(format!(
+                "installed {} {} but could not record it in the registry: {error}; the package-manager files were kept at {dir_display} (remove them by hand, or leave them: the install is not recorded, so a retry reinstalls them)",
+                installed.runtime, installed.version
+            ));
+        }
+        let removal = tokio::task::spawn_blocking(move || fs::remove_dir_all(&dir)).await;
+        match removal {
+            Ok(Ok(())) => {}
+            Ok(Err(io_error)) => {
+                return Err(format!(
+                    "installed {} {} but could not record it in the registry: {error}; the install directory {dir_display} could not be removed ({io_error}); remove it by hand before retrying `runtimes.install`, or the retry reports \"already installed\"",
+                    installed.runtime, installed.version
+                ));
+            }
+            Err(join_error) => {
+                return Err(format!(
+                    "installed {} {} but could not record it in the registry: {error}; the install directory {dir_display} could not be removed (the cleanup task failed: {join_error}); remove it by hand before retrying `runtimes.install`, or the retry reports \"already installed\"",
+                    installed.runtime, installed.version
+                ));
+            }
+        }
         return Err(format!(
             "installed {} {} but could not record it in the registry: {error}; the install directory was removed, retry `runtimes.install`",
             installed.runtime, installed.version
@@ -708,11 +748,32 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 // `source` is registry-driven, not path-driven: a
                 // version the daemon installed (even through the
                 // system package manager) is "herd", a version it
-                // never touched is "system".
+                // never touched is "system". A binary with no
+                // registry row of its own is still "herd" when it
+                // lives in a Herd install's bin dir: npm ships
+                // inside a Herd Node archive, so its parent dir
+                // is the Node row's bin dir even though npm itself
+                // has no row.
+                let info_bin_dir = info
+                    .path
+                    .as_ref()
+                    .map(|binary| {
+                        Path::new(binary)
+                            .parent()
+                            .map(|parent| parent.to_path_buf())
+                            .unwrap_or_default()
+                    })
+                    .unwrap_or_default();
                 let source = if installs
                     .iter()
                     .any(|install| install.runtime == info.name && install.version == info.version)
-                {
+                    || installs.iter().any(|install| {
+                        bin_dir_for_install(
+                            &install.source,
+                            &install.runtime,
+                            Path::new(&install.path),
+                        ) == info_bin_dir
+                    }) {
                     "herd"
                 } else {
                     "system"
@@ -726,6 +787,50 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     "source": source,
                 }));
             }
+            // A system-manager row points at a shared bin dir
+            // whose binary the package manager can upgrade in
+            // place: after PHP 8.3.36 -> 8.3.37 the stale row
+            // would be listed next to the live version, both
+            // pointing at the same binary. Probe each recorded
+            // path once (in a blocking task: the probe runs the
+            // binary) and list a system-manager row only when
+            // the version there still matches the row.
+            let system_versions: std::collections::HashSet<(String, String)> = {
+                let rows: Vec<(String, String, PathBuf)> = installs
+                    .iter()
+                    .filter(|install| {
+                        install.source == SOURCE_SYSTEM_MANAGER
+                            && !runtimes.iter().any(|runtime| {
+                                runtime["name"] == install.runtime
+                                    && runtime["version"] == install.version
+                            })
+                    })
+                    .map(|install| {
+                        let binary = binary_path_for_install(
+                            &install.source,
+                            &install.runtime,
+                            Path::new(&install.path),
+                        );
+                        (install.runtime.clone(), install.version.clone(), binary)
+                    })
+                    .filter(|(_, _, binary)| binary.exists())
+                    .collect();
+                tokio::task::spawn_blocking(move || {
+                    let mut live = std::collections::HashSet::new();
+                    for (runtime, version, binary) in rows {
+                        let bin_dir =
+                            binary.parent().map(|parent| parent.to_path_buf()).unwrap_or_default();
+                        let probed = detect_runtimes_in(std::slice::from_ref(&bin_dir));
+                        if probed.iter().any(|info| info.name == runtime && info.version == version)
+                        {
+                            live.insert((runtime, version));
+                        }
+                    }
+                    live
+                })
+                .await
+                .unwrap_or_default()
+            };
             // Registry rows whose binary was not detected (the
             // probe failed, or the binary was removed by hand):
             // report them anyway when the binary still exists, so
@@ -744,6 +849,12 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     Path::new(&install.path),
                 );
                 if !binary.exists() {
+                    continue;
+                }
+                if install.source == SOURCE_SYSTEM_MANAGER
+                    && !system_versions
+                        .contains(&(install.runtime.clone(), install.version.clone()))
+                {
                     continue;
                 }
                 let spec = known_runtime(&install.runtime);
@@ -923,6 +1034,11 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(version) => version.to_string(),
                 Err(response) => return response,
             };
+            // One runtime-operation lock for the whole handler
+            // (see the `runtimes` field): a `set_runtime` pin
+            // cannot commit after the check below but before the
+            // removal.
+            let _runtime_lock = state.runtimes.lock().await;
             // Resolve the request against the registry: an exact
             // match wins; otherwise a minor/major prefix ("8.3",
             // "22") matches when it names exactly one row.
@@ -975,11 +1091,19 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 }
             };
             // A version a project pins cannot be removed under it.
+            // A pin with no version means "whatever is installed":
+            // it blocks removal only when this is the last
+            // installed version of the runtime, because with
+            // another version left the pin still resolves.
             {
                 let store = state.store.read().await;
                 if let Some(pin) = store.state.runtime_pins.iter().find(|pin| {
                     pin.runtime == runtime
-                        && pin.version.as_deref() == Some(install.version.as_str())
+                        && (pin.version.as_deref() == Some(install.version.as_str())
+                            || (pin.version.is_none()
+                                && !store.state.runtime_installs.iter().any(|other| {
+                                    other.runtime == runtime && other.version != install.version
+                                })))
                 }) {
                     return invalid_params(
                         request.id,
@@ -1074,6 +1198,11 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(version) => version,
                 Err(response) => return response,
             };
+            // One runtime-operation lock for the whole handler
+            // (see the `runtimes` field): the pin commit below
+            // cannot interleave with an uninstall's check and
+            // removal of the same version.
+            let _runtime_lock = state.runtimes.lock().await;
             {
                 let store = state.store.read().await;
                 let depth = KNOWN_SCAN_DEPTH;
@@ -2449,5 +2578,62 @@ mod tests {
         fs::write(direct_ok.join("package.json"), "{}").unwrap();
         assert_eq!(known_domain_for(&state, &ok), Some((Some(format!("{ok}.test")), "Parked")));
         assert_eq!(known_domains_in(&state, KNOWN_SCAN_DEPTH), vec![format!("{ok}.test")]);
+    }
+
+    /// Break the registry save the same way the state tests do:
+    /// put a directory where `state.db` belongs, so opening a
+    /// connection fails. (`DaemonState::load` does not create the
+    /// file; the first save does, so it may not exist yet.)
+    fn break_state_db(dir: &Path) {
+        let db_path = dir.join(state::STATE_FILE);
+        if db_path.is_file() {
+            fs::remove_file(&db_path).unwrap();
+        }
+        fs::create_dir(&db_path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn record_installed_keeps_system_manager_files_on_save_failure() {
+        let dir = TempDirGuard::new("record-system");
+        let state = DaemonState::load(dir.path()).unwrap();
+        // A system-manager row points at a shared bin dir: break
+        // the registry save and prove the dir is NOT removed.
+        let bin_dir = dir.path().join("fake-bin");
+        fs::create_dir(&bin_dir).unwrap();
+        let marker = bin_dir.join("php");
+        fs::write(&marker, b"#!/bin/sh\necho PHP\n").unwrap();
+        break_state_db(dir.path());
+        let installed = install::Installed {
+            runtime: "php".to_string(),
+            version: "8.3.37".to_string(),
+            path: bin_dir.clone(),
+            source: SOURCE_SYSTEM_MANAGER,
+        };
+        let err = record_installed(&state, installed).await.unwrap_err();
+        assert!(err.contains("kept"), "{err}");
+        assert!(err.contains(&bin_dir.display().to_string()), "{err}");
+        assert!(marker.exists(), "system-manager files must survive a failed save");
+    }
+
+    #[tokio::test]
+    async fn record_installed_reports_a_failed_cleanup() {
+        let dir = TempDirGuard::new("record-cleanup");
+        let state = DaemonState::load(dir.path()).unwrap();
+        // The install dir is a regular file, so remove_dir_all
+        // fails even as root: the error must name the path and
+        // say to remove it by hand.
+        let file = dir.path().join("install-dir");
+        fs::write(&file, b"not a dir").unwrap();
+        break_state_db(dir.path());
+        let installed = install::Installed {
+            runtime: "node".to_string(),
+            version: "22.23.5".to_string(),
+            path: file.clone(),
+            source: crate::runtimes::SOURCE_NODE_ARCHIVE,
+        };
+        let err = record_installed(&state, installed).await.unwrap_err();
+        assert!(err.contains(&file.display().to_string()), "{err}");
+        assert!(err.contains("remove it by hand"), "{err}");
+        assert!(file.exists(), "the path must still be there for the operator to remove");
     }
 }

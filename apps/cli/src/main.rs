@@ -112,7 +112,7 @@ enum RuntimeCommand {
         /// ("8.3.37"), a Rust toolchain ("stable", "1.85.0").
         /// Defaults: Node 22, PHP 8.4, Rust stable.
         version: Option<String>,
-        #[arg(long = "version")]
+        #[arg(long = "version", value_name = "VERSION")]
         version_flag: Option<String>,
     },
     /// Uninstall a runtime version the daemon installed. Refuses

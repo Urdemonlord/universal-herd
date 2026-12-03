@@ -13,6 +13,7 @@
 //! downloads a real Node archive from nodejs.org and only runs
 //! when `HERD_LIVE_DOWNLOAD=1` is set.
 
+#[cfg(unix)]
 use herd_daemon::state::{RuntimeInstall, StateStore};
 use herd_daemon::{DaemonState, serve};
 use herd_protocol::{Request, Response};
@@ -250,7 +251,8 @@ async fn runtimes_uninstall_flow_with_pin_guard() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|r| r["name"] == "node" && r["version"] == "22.23.5")
+                .any(|r| r["name"] == "node" && r["version"] == "22.23.5" && r["source"] == "herd"),
+            "the Herd install must be gone (a system Node 22.23.5, if any, is a different row)"
         );
         // A second uninstall of the same version is an error again.
         assert_eq!(
@@ -263,29 +265,23 @@ async fn runtimes_uninstall_flow_with_pin_guard() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn runtimes_uninstall_prefix_ambiguity() {
     let dir_guard = TempDirGuard::new("herd-runtime-uninstall-ambig-test");
     let config_dir = dir_guard.path().join("config");
     fs::create_dir_all(&config_dir).unwrap();
-    #[cfg(unix)]
-    {
-        seed_fake_install(&config_dir, "node", "22.23.5", "node-archive");
-        seed_fake_install(&config_dir, "node", "22.22.0", "node-archive");
-    }
+    seed_fake_install(&config_dir, "node", "22.23.5", "node-archive");
+    seed_fake_install(&config_dir, "node", "22.22.0", "node-archive");
     let (mut client, _port) = start_daemon(&config_dir).await;
 
-    #[cfg(unix)]
-    {
-        // "22" names two installs: refused, with both named.
-        let message = client
-            .err_message("runtimes.uninstall", json!({"runtime": "node", "version": "22"}))
-            .await;
-        assert!(message.contains("22.23.5") && message.contains("22.22.0"), "{message}");
-        // A full version uninstalls exactly one.
-        let removed =
-            client.ok("runtimes.uninstall", json!({"runtime": "node", "version": "22.22.0"})).await;
-        assert_eq!(removed["version"], "22.22.0");
-    }
+    // "22" names two installs: refused, with both named.
+    let message =
+        client.err_message("runtimes.uninstall", json!({"runtime": "node", "version": "22"})).await;
+    assert!(message.contains("22.23.5") && message.contains("22.22.0"), "{message}");
+    // A full version uninstalls exactly one.
+    let removed =
+        client.ok("runtimes.uninstall", json!({"runtime": "node", "version": "22.22.0"})).await;
+    assert_eq!(removed["version"], "22.22.0");
 }
 
 #[tokio::test]
@@ -353,7 +349,7 @@ async fn schema_v1_database_loads_through_the_daemon() {
 /// with the variable set before opening the PR.
 #[tokio::test]
 async fn live_node_install_and_uninstall() {
-    if std::env::var("HERD_LIVE_DOWNLOAD").is_err() {
+    if std::env::var("HERD_LIVE_DOWNLOAD").as_deref() != Ok("1") {
         eprintln!("skipping live Node download test (set HERD_LIVE_DOWNLOAD=1 to run it)");
         return;
     }
@@ -391,4 +387,140 @@ async fn live_node_install_and_uninstall() {
         client.ok("runtimes.uninstall", json!({"runtime": "node", "version": version})).await;
     assert_eq!(removed["uninstalled"], true);
     assert!(!install_dir.exists());
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn runtimes_uninstall_versionless_pin_blocks_only_the_last_version() {
+    let dir_guard = TempDirGuard::new("herd-runtime-pin-none-test");
+    let base = dir_guard.path().clone();
+    let config_dir = base.join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    let web = base.join("web");
+    fs::create_dir_all(&web).unwrap();
+    fs::write(web.join("package.json"), "{}").unwrap();
+    seed_fake_install(&config_dir, "node", "22.23.5", "node-archive");
+    seed_fake_install(&config_dir, "node", "22.22.0", "node-archive");
+    let (mut client, _port) = start_daemon(&config_dir).await;
+
+    client.ok("projects.link", json!({"path": web, "domain": "myapp"})).await;
+    // Pin with no version: "whatever is installed".
+    client.ok("projects.set_runtime", json!({"path": web, "runtime": "node"})).await;
+    // Uninstalling one of two versions succeeds: the pin still resolves.
+    let removed =
+        client.ok("runtimes.uninstall", json!({"runtime": "node", "version": "22.22.0"})).await;
+    assert_eq!(removed["uninstalled"], true);
+    // Uninstalling the last one is refused while the pin exists.
+    let message = client
+        .err_message("runtimes.uninstall", json!({"runtime": "node", "version": "22.23.5"}))
+        .await;
+    assert!(message.contains("pinned"), "{message}");
+    client.ok("projects.clear_runtime", json!({"path": web})).await;
+    let removed =
+        client.ok("runtimes.uninstall", json!({"runtime": "node", "version": "22.23.5"})).await;
+    assert_eq!(removed["uninstalled"], true);
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn runtimes_list_labels_bundled_npm_as_herd() {
+    let dir_guard = TempDirGuard::new("herd-runtime-npm-test");
+    let config_dir = dir_guard.path().join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    seed_fake_install(&config_dir, "node", "22.23.5", "node-archive");
+    // npm ships inside the Node archive: a bin/npm script with
+    // its own version, no registry row of its own.
+    use std::os::unix::fs::PermissionsExt;
+    let npm = config_dir.join("runtimes").join("node").join("22.23.5").join("bin").join("npm");
+    fs::write(&npm, "#!/bin/sh\necho 10.9.2\n").unwrap();
+    fs::set_permissions(&npm, fs::Permissions::from_mode(0o755)).unwrap();
+    let (mut client, _port) = start_daemon(&config_dir).await;
+
+    let listed = client.ok("runtimes.list", json!({})).await;
+    let runtimes = listed["runtimes"].as_array().unwrap();
+    let npm = runtimes.iter().find(|r| r["name"] == "npm").expect("bundled npm listed");
+    assert_eq!(npm["version"], "10.9.2");
+    assert_eq!(npm["source"], "herd");
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn runtimes_list_hides_a_stale_system_manager_row() {
+    let dir_guard = TempDirGuard::new("herd-runtime-stale-test");
+    let config_dir = dir_guard.path().join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    // A system-manager row for PHP 8.3.36 whose bin dir now
+    // reports 8.3.37 (the package manager upgraded it in place):
+    // the stale row must not be listed, the live version must.
+    use std::os::unix::fs::PermissionsExt;
+    let bin = config_dir.join("fake-bin");
+    fs::create_dir_all(&bin).unwrap();
+    let php = bin.join("php");
+    fs::write(&php, "#!/bin/sh\necho \"PHP 8.3.37 (cli)\"\n").unwrap();
+    fs::set_permissions(&php, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut store = StateStore::load(&config_dir).unwrap();
+    store
+        .apply(|s| {
+            s.set_runtime_install(RuntimeInstall {
+                runtime: "php".to_string(),
+                version: "8.3.36".to_string(),
+                path: bin.to_string_lossy().into_owned(),
+                source: "system-manager".to_string(),
+                installed_at: 1_700_000_000,
+            })
+        })
+        .unwrap();
+    let (mut client, _port) = start_daemon(&config_dir).await;
+
+    let listed = client.ok("runtimes.list", json!({})).await;
+    let runtimes = listed["runtimes"].as_array().unwrap();
+    assert!(
+        !runtimes.iter().any(|r| r["name"] == "php" && r["version"] == "8.3.36"),
+        "stale row must not be listed: {runtimes:?}"
+    );
+    let live = runtimes
+        .iter()
+        .find(|r| r["name"] == "php" && r["version"] == "8.3.37")
+        .expect("live php listed");
+    assert_eq!(live["source"], "herd");
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn set_runtime_and_uninstall_cannot_interleave() {
+    // Ten fresh daemons, one race each: pin and uninstall run
+    // concurrently on two clients, and exactly one must win.
+    // Either way the invariant holds: never (pin exists AND
+    // the install files are gone).
+    for _ in 0..10 {
+        let dir_guard = TempDirGuard::new("herd-runtime-race-test");
+        let base = dir_guard.path().clone();
+        let config_dir = base.join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let web = base.join("web");
+        fs::create_dir_all(&web).unwrap();
+        fs::write(web.join("package.json"), "{}").unwrap();
+        seed_fake_install(&config_dir, "node", "22.23.5", "node-archive");
+        let (mut client_a, port) = start_daemon(&config_dir).await;
+        let mut client_b = Client::connect(port).await;
+        client_a.ok("projects.link", json!({"path": web, "domain": "myapp"})).await;
+
+        let pin = client_a.call(
+            "projects.set_runtime",
+            json!({"path": web, "runtime": "node", "version": "22.23.5"}),
+        );
+        let uninstall =
+            client_b.call("runtimes.uninstall", json!({"runtime": "node", "version": "22.23.5"}));
+        let (pin_result, uninstall_result) = tokio::join!(pin, uninstall);
+        let pin_ok = pin_result.error.is_none();
+        let uninstall_ok = uninstall_result.error.is_none();
+        assert!(
+            pin_ok ^ uninstall_ok,
+            "exactly one must win: pin {pin_result:?}, uninstall {uninstall_result:?}"
+        );
+        let install_dir = config_dir.join("runtimes").join("node").join("22.23.5");
+        let store = StateStore::load(&config_dir).unwrap();
+        let pinned = store.state.runtime_pins.iter().any(|p| p.runtime == "node");
+        assert!(!(pinned && !install_dir.exists()), "a pin survives a removed install");
+    }
 }
