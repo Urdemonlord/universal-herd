@@ -17,9 +17,9 @@ use proxy::ProxyHandle;
 use runtimes::{
     InstallAction, InstallEnv, ResolveError, RuntimeInfo, SOURCE_SYSTEM_MANAGER,
     bin_dir_for_install, binary_path_for_install, detect_runtimes, detect_runtimes_in,
-    find_program, herd_search_dirs, install_plan, known_runtime, known_runtime_names, path_dirs,
-    query_toolchain_version, report_installed_version, resolve_installed_version,
-    resolve_runtime_for_project, runtimes_root,
+    find_program, herd_bin_dirs, herd_search_dirs, install_plan, known_runtime,
+    known_runtime_names, path_dirs, query_toolchain_version, report_installed_version,
+    resolve_installed_version, resolve_runtime_for_project, runtimes_root,
 };
 use serde_json::{Value, json};
 #[cfg(test)]
@@ -312,6 +312,21 @@ async fn detect_runtimes_path_only() -> Vec<RuntimeInfo> {
     tokio::task::spawn_blocking(detect_runtimes).await.unwrap_or_default()
 }
 
+/// Detect companion binaries in registered Herd bin dirs only,
+/// without PATH: npm inside a Herd Node archive has no registry
+/// row of its own, so it is invisible to PATH-only detection.
+/// Used by `runtimes.which` and `runtimes.use` alongside the
+/// PATH-only list, so an explicit pin or default naming a
+/// companion binary resolves even when that binary is absent
+/// from PATH. The system step (§4.4 step 4) still uses the
+/// PATH-only list alone.
+async fn detect_runtimes_companions(state: &DaemonState) -> Vec<RuntimeInfo> {
+    let installs = state.store.read().await.state.runtime_installs.clone();
+    tokio::task::spawn_blocking(move || detect_runtimes_in(&herd_bin_dirs(&installs)))
+        .await
+        .unwrap_or_default()
+}
+
 /// Record a finished install in the registry. On a registry-save
 /// failure the installed directory is removed again, so the row
 /// and the files never disagree: a caller told the install failed
@@ -344,12 +359,12 @@ async fn record_installed(
     };
     let mut store = state.store.write().await;
     // A concurrent install for the same version may be cleaning
-    // up this directory after its own registry-save failure
-    // (finding R2-A): refuse to record a row whose files are
-    // gone, instead of leaving a registry row that points at
-    // nothing. Checked under the store lock, so it cannot race
-    // with the cleanup below, which holds the same lock while
-    // it removes the directory.
+    // up this directory after its own registry-save failure:
+    // refuse to record a row whose files are gone, instead of
+    // leaving a registry row that points at nothing. Checked
+    // under the store lock, so it cannot race with the cleanup
+    // below, which holds the same lock while it removes the
+    // directory.
     if !installed.path.exists() {
         return Err(format!(
             "installed {} {} but its directory {} is no longer there; retry `runtimes.install`",
@@ -1304,17 +1319,23 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     };
                     // PATH-only: a Herd install must not shadow
                     // the system version this validation is about.
+                    // Companions (binaries in registered bin
+                    // dirs, e.g. npm inside a Herd Node archive)
+                    // are consulted too, so a default naming one
+                    // is not rejected as not installed.
                     let detected = detect_runtimes_path_only().await;
+                    let companions = detect_runtimes_companions(&state).await;
                     // Resolve on a blocking thread: for a
                     // system-manager row the probe runs the
                     // binary, and a Tokio worker must not block
-                    // on a child process (see finding R2-E).
+                    // on a child process.
                     let runtime_for_resolve = runtime.clone();
                     let wanted_for_resolve = wanted.clone();
                     let resolved = tokio::task::spawn_blocking(move || {
                         resolve_installed_version(
                             &installs,
                             &detected,
+                            &companions,
                             &runtime_for_resolve,
                             &wanted_for_resolve,
                         )
@@ -1400,8 +1421,12 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             };
             // PATH-only: the system step (§4.4 step 4) must see
             // the real system versions, not a Herd install
-            // shadowing them.
+            // shadowing them. Companions (binaries in registered
+            // bin dirs) are consulted for the pin and default
+            // steps only, so a pin naming one resolves even when
+            // it is absent from PATH.
             let detected = detect_runtimes_path_only().await;
+            let companions = detect_runtimes_companions(&state).await;
             // Resolve on a blocking thread (see `runtimes.use`):
             // the system-manager probe runs the binary.
             let runtime_for_resolve = runtime.clone();
@@ -1411,6 +1436,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     &defaults,
                     pin.as_ref(),
                     &detected,
+                    &companions,
                     &runtime_for_resolve,
                 )
             })

@@ -58,6 +58,14 @@ in spirit: one section per release, grouped by area.
   on a blocking thread instead of a Tokio worker; the
   detected-source test no longer hard-codes the Unix `bin/`
   layout, so it passes on Windows.
+- Review round 3 (2 findings, all fixed): a pin or default
+  naming a companion binary (npm inside a Herd Node archive,
+  which has no registry row of its own) now resolves in
+  `runtimes.which` and `runtimes.use` even when that binary is
+  absent from PATH; the system step still uses PATH-only
+  detection, so a Herd binary never shadows a system version
+  there. Review-thread labels are gone from code comments; the
+  comments describe the invariant instead.
 - Not in this PR: per-site serve and `herd php`/`composer`
   (PR-C), desktop UI, auto-start, per-version php.ini, disk
   size in `runtimes.list`.
