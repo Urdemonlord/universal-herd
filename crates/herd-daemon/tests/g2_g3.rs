@@ -167,7 +167,7 @@ async fn g2_runtime_pin_and_g3_local_https() {
     let mut client = Client::connect(port).await;
 
     let status = client.ok("system.status", json!({})).await;
-    assert_eq!(status["protocol"], "1.6");
+    assert_eq!(status["protocol"], "1.7");
 
     // G2: `runtimes.list` reports detected runtimes. On Unix the
     // fixture pins node to 24.22.1 and python to 3.12.3, so the
@@ -249,9 +249,15 @@ async fn g2_runtime_pin_and_g3_local_https() {
     assert!(listed["projects"][0]["runtime"].is_null());
     assert_eq!(client.err_code("projects.clear_runtime", json!({"path": web})).await, -32602);
 
-    // runtimes.install: only rust via rustup is attempted; anything
-    // else fails with -32010 and a manual-install hint.
-    assert_eq!(client.err_code("runtimes.install", json!({"runtime": "node"})).await, -32010);
+    // runtimes.install: an unknown runtime, or a version outside
+    // the catalog, fails with -32010 before any network access.
+    // (A plain `node` install is no longer refused: PR-A installs
+    // Node 22 for real, so it cannot be asserted here without
+    // depending on the network.)
+    assert_eq!(
+        client.err_code("runtimes.install", json!({"runtime": "node", "version": "18"})).await,
+        -32010
+    );
     assert_eq!(client.err_code("runtimes.install", json!({"runtime": "zig"})).await, -32010);
 
     // G3: domains.list shows the linked domain as not secured.

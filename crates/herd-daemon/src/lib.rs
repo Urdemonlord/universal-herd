@@ -9,16 +9,21 @@ use directories::ProjectDirs;
 use dns::DnsHandle;
 use herd_core::{ProjectCandidate, detect_project, scan_projects};
 use herd_protocol::{PROTOCOL_VERSION, Request, Response};
+use install::{
+    InstallUrls, RustlsHttpClient, install_node, install_php_system, install_php_windows,
+};
 use proxy::ProxyHandle;
 use runtimes::{
-    InstallAction, detect_runtimes, find_program, install_plan, known_runtime, known_runtime_names,
-    path_dirs, query_toolchain_version, report_installed_version,
+    InstallAction, InstallEnv, RuntimeInfo, SOURCE_SYSTEM_MANAGER, bin_dir_for_install,
+    binary_path_for_install, detect_runtimes_in, find_program, herd_search_dirs, install_plan,
+    known_runtime, known_runtime_names, path_dirs, query_toolchain_version,
+    report_installed_version, runtimes_root,
 };
 use serde_json::{Value, json};
 #[cfg(test)]
 use state::Link;
 use state::{
-    DomainCert, RuntimePin, ServiceDef, State, StateError, StateStore, auto_domain,
+    DomainCert, RuntimeInstall, RuntimePin, ServiceDef, State, StateError, StateStore, auto_domain,
     catalog_default, normalize_domain, validate_service_name,
 };
 use std::{
@@ -37,6 +42,7 @@ use tracing::{info, warn};
 
 pub mod certs;
 pub mod dns;
+pub mod install;
 pub mod proxy;
 pub mod runtimes;
 pub mod state;
@@ -122,6 +128,17 @@ pub struct DaemonState {
     /// into the system store. The two locks never overlap in
     /// the other direction, so this order cannot deadlock.
     trust: Mutex<()>,
+    /// Serializes runtime operations (PR-A): `projects.set_runtime`
+    /// and `runtimes.uninstall` both take this lock and hold it
+    /// through the whole handler, so a pin cannot commit after
+    /// the uninstall check but before the removal. Lock order:
+    /// this lock before any store lock, never the reverse, and
+    /// no other handler takes it. Holding it across the
+    /// `spawn_blocking` removal is safe: the blocking closure
+    /// takes no locks, so there is no circular wait (the same
+    /// shape as `certs` held across the blocking certificate
+    /// call in `domains.secure`).
+    runtimes: Mutex<()>,
     /// The running HTTP proxy (PR-1), if `proxy.start` was called.
     /// Only the proxy handlers touch this slot; the HTTP request
     /// handler never locks it, so it cannot deadlock against the
@@ -151,6 +168,7 @@ impl DaemonState {
             _daemon_lock: daemon_lock,
             certs: Mutex::new(()),
             trust: Mutex::new(()),
+            runtimes: Mutex::new(()),
             proxy: Mutex::new(None),
             dns: Mutex::new(None),
         }))
@@ -255,6 +273,76 @@ fn optional_version_param(request: &Request) -> Result<Option<String>, Response>
         Some(Value::String(version)) => Ok(Some(version.clone())),
         Some(_) => Err(invalid_params(request.id.clone(), "params.version must be a string")),
     }
+}
+
+/// Detect runtimes with Herd installs prepended, so a freshly
+/// installed version is visible to `runtimes.list` and to the
+/// `set_runtime` check right away (see `herd_search_dirs`).
+async fn detect_runtimes_herd_aware(state: &DaemonState) -> Vec<RuntimeInfo> {
+    let installs = state.store.read().await.state.runtime_installs.clone();
+    tokio::task::spawn_blocking(move || detect_runtimes_in(&herd_search_dirs(&installs)))
+        .await
+        .unwrap_or_default()
+}
+
+/// Record a finished install in the registry. On a registry-save
+/// failure the installed directory is removed again, so the row
+/// and the files never disagree: a caller told the install failed
+/// can retry, instead of hitting "already installed" for files
+/// that are not recorded anywhere. The removal is skipped for a
+/// system-manager install: its row points at the parent dir of
+/// the manager's `php` binary (a shared bin dir like /usr/bin),
+/// and deleting that would remove files the daemon did not
+/// install. A failed removal is reported, not discarded: the
+/// error names the path that is still there and what to do with
+/// it before retrying.
+async fn record_installed(
+    state: &DaemonState,
+    installed: install::Installed,
+) -> Result<install::Installed, String> {
+    let row = RuntimeInstall {
+        runtime: installed.runtime.clone(),
+        version: installed.version.clone(),
+        path: installed.path.to_string_lossy().into_owned(),
+        source: installed.source.to_string(),
+        installed_at: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0),
+    };
+    let mut store = state.store.write().await;
+    if let Err(error) = store.apply(|s| s.set_runtime_install(row)) {
+        let dir = installed.path.clone();
+        let dir_display = dir.display().to_string();
+        drop(store);
+        if installed.source == SOURCE_SYSTEM_MANAGER {
+            return Err(format!(
+                "installed {} {} but could not record it in the registry: {error}; the package-manager files were kept at {dir_display} (remove them by hand, or leave them: the install is not recorded, so a retry reinstalls them)",
+                installed.runtime, installed.version
+            ));
+        }
+        let removal = tokio::task::spawn_blocking(move || fs::remove_dir_all(&dir)).await;
+        match removal {
+            Ok(Ok(())) => {}
+            Ok(Err(io_error)) => {
+                return Err(format!(
+                    "installed {} {} but could not record it in the registry: {error}; the install directory {dir_display} could not be removed ({io_error}); remove it by hand before retrying `runtimes.install`, or the retry reports \"already installed\"",
+                    installed.runtime, installed.version
+                ));
+            }
+            Err(join_error) => {
+                return Err(format!(
+                    "installed {} {} but could not record it in the registry: {error}; the install directory {dir_display} could not be removed (the cleanup task failed: {join_error}); remove it by hand before retrying `runtimes.install`, or the retry reports \"already installed\"",
+                    installed.runtime, installed.version
+                ));
+            }
+        }
+        return Err(format!(
+            "installed {} {} but could not record it in the registry: {error}; the install directory was removed, retry `runtimes.install`",
+            installed.runtime, installed.version
+        ));
+    }
+    Ok(installed)
 }
 
 fn canonical_dir(request: &Request, field: &str) -> Result<PathBuf, Response> {
@@ -650,8 +738,140 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             )
         }
         "runtimes.list" => {
-            let runtimes = tokio::task::spawn_blocking(detect_runtimes).await.unwrap_or_default();
-            Response::success(request.id, json!({"runtimes": runtimes}))
+            let (installs, defaults) = {
+                let store = state.store.read().await;
+                (store.state.runtime_installs.clone(), store.state.runtime_defaults.clone())
+            };
+            let detected = detect_runtimes_herd_aware(&state).await;
+            let mut runtimes: Vec<Value> = Vec::new();
+            for info in detected {
+                // `source` is registry-driven, not path-driven: a
+                // version the daemon installed (even through the
+                // system package manager) is "herd", a version it
+                // never touched is "system". A binary with no
+                // registry row of its own is still "herd" when it
+                // lives in a Herd install's bin dir: npm ships
+                // inside a Herd Node archive, so its parent dir
+                // is the Node row's bin dir even though npm itself
+                // has no row.
+                let info_bin_dir = info
+                    .path
+                    .as_ref()
+                    .map(|binary| {
+                        Path::new(binary)
+                            .parent()
+                            .map(|parent| parent.to_path_buf())
+                            .unwrap_or_default()
+                    })
+                    .unwrap_or_default();
+                let source = if installs
+                    .iter()
+                    .any(|install| install.runtime == info.name && install.version == info.version)
+                    || installs.iter().any(|install| {
+                        bin_dir_for_install(
+                            &install.source,
+                            &install.runtime,
+                            Path::new(&install.path),
+                        ) == info_bin_dir
+                    }) {
+                    "herd"
+                } else {
+                    "system"
+                };
+                runtimes.push(json!({
+                    "name": info.name,
+                    "display": info.display,
+                    "binary": info.binary,
+                    "path": info.path,
+                    "version": info.version,
+                    "source": source,
+                }));
+            }
+            // A system-manager row points at a shared bin dir
+            // whose binary the package manager can upgrade in
+            // place: after PHP 8.3.36 -> 8.3.37 the stale row
+            // would be listed next to the live version, both
+            // pointing at the same binary. Probe each recorded
+            // path once (in a blocking task: the probe runs the
+            // binary) and list a system-manager row only when
+            // the version there still matches the row.
+            let system_versions: std::collections::HashSet<(String, String)> = {
+                let rows: Vec<(String, String, PathBuf)> = installs
+                    .iter()
+                    .filter(|install| {
+                        install.source == SOURCE_SYSTEM_MANAGER
+                            && !runtimes.iter().any(|runtime| {
+                                runtime["name"] == install.runtime
+                                    && runtime["version"] == install.version
+                            })
+                    })
+                    .map(|install| {
+                        let binary = binary_path_for_install(
+                            &install.source,
+                            &install.runtime,
+                            Path::new(&install.path),
+                        );
+                        (install.runtime.clone(), install.version.clone(), binary)
+                    })
+                    .filter(|(_, _, binary)| binary.exists())
+                    .collect();
+                tokio::task::spawn_blocking(move || {
+                    let mut live = std::collections::HashSet::new();
+                    for (runtime, version, binary) in rows {
+                        let bin_dir =
+                            binary.parent().map(|parent| parent.to_path_buf()).unwrap_or_default();
+                        let probed = detect_runtimes_in(std::slice::from_ref(&bin_dir));
+                        if probed.iter().any(|info| info.name == runtime && info.version == version)
+                        {
+                            live.insert((runtime, version));
+                        }
+                    }
+                    live
+                })
+                .await
+                .unwrap_or_default()
+            };
+            // Registry rows whose binary was not detected (the
+            // probe failed, or the binary was removed by hand):
+            // report them anyway when the binary still exists, so
+            // the row stays visible and `runtimes.uninstall` can
+            // clean it up. A row whose binary is gone is not
+            // reported; reinstalling that version upserts the row.
+            for install in &installs {
+                if runtimes.iter().any(|runtime| {
+                    runtime["name"] == install.runtime && runtime["version"] == install.version
+                }) {
+                    continue;
+                }
+                let binary = binary_path_for_install(
+                    &install.source,
+                    &install.runtime,
+                    Path::new(&install.path),
+                );
+                if !binary.exists() {
+                    continue;
+                }
+                if install.source == SOURCE_SYSTEM_MANAGER
+                    && !system_versions
+                        .contains(&(install.runtime.clone(), install.version.clone()))
+                {
+                    continue;
+                }
+                let spec = known_runtime(&install.runtime);
+                runtimes.push(json!({
+                    "name": install.runtime,
+                    "display": spec.map(|spec| spec.display).unwrap_or(&install.runtime),
+                    "binary": spec.map(|spec| spec.binary).unwrap_or(&install.runtime),
+                    "path": binary,
+                    "version": install.version,
+                    "source": "herd",
+                }));
+            }
+            let defaults: serde_json::Map<String, Value> = defaults
+                .iter()
+                .map(|default| (default.runtime.clone(), Value::String(default.version.clone())))
+                .collect();
+            Response::success(request.id, json!({"runtimes": runtimes, "defaults": defaults}))
         }
         "runtimes.install" => {
             let runtime = match required_str(&request, "runtime") {
@@ -662,57 +882,299 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(version) => version,
                 Err(response) => return response,
             };
-            let rustup_present = find_program("rustup", &path_dirs()).is_some();
-            let action = match install_plan(&runtime, version.as_deref(), rustup_present) {
+            let action = match install_plan(&runtime, version.as_deref(), InstallEnv::detect()) {
                 Ok(action) => action,
                 Err(message) => return internal_error(request.id, message),
             };
-            let InstallAction::ViaRustup { toolchain } = action;
-            let toolchain_for_query = toolchain.clone();
-            let installed = tokio::task::spawn_blocking(move || {
-                let output = std::process::Command::new("rustup")
-                    .args(["toolchain", "install", &toolchain])
-                    .output();
-                match output {
-                    Ok(output) if output.status.success() => Ok(()),
-                    Ok(output) => {
-                        let stderr = String::from_utf8_lossy(&output.stderr);
-                        Err(stderr.lines().last().unwrap_or("rustup failed").trim().to_string())
+            match action {
+                InstallAction::ViaRustup { toolchain } => {
+                    let toolchain_for_query = toolchain.clone();
+                    let installed = tokio::task::spawn_blocking(move || {
+                        let output = std::process::Command::new("rustup")
+                            .args(["toolchain", "install", &toolchain])
+                            .output();
+                        match output {
+                            Ok(output) if output.status.success() => Ok(()),
+                            Ok(output) => {
+                                let stderr = String::from_utf8_lossy(&output.stderr);
+                                Err(stderr
+                                    .lines()
+                                    .last()
+                                    .unwrap_or("rustup failed")
+                                    .trim()
+                                    .to_string())
+                            }
+                            Err(error) => Err(format!("cannot run rustup: {error}")),
+                        }
+                    })
+                    .await;
+                    match installed {
+                        Ok(Ok(())) => {}
+                        Ok(Err(message)) => return internal_error(request.id, message),
+                        Err(error) => {
+                            return internal_error(
+                                request.id,
+                                format!("install task failed: {error}"),
+                            );
+                        }
                     }
-                    Err(error) => Err(format!("cannot run rustup: {error}")),
+                    // Report the version that was actually installed, not the
+                    // daemon's active compiler: `RUSTUP_TOOLCHAIN` can make
+                    // re-detection report a different toolchain than the one
+                    // just installed.
+                    let version = match version {
+                        Some(requested) => {
+                            report_installed_version(Some(requested), &toolchain_for_query, None)
+                        }
+                        None => {
+                            let toolchain = toolchain_for_query.clone();
+                            let queried = tokio::task::spawn_blocking(move || {
+                                let rustup = find_program("rustup", &path_dirs())?;
+                                query_toolchain_version(&rustup, &toolchain)
+                            })
+                            .await
+                            .unwrap_or_default();
+                            report_installed_version(None, &toolchain_for_query, queried)
+                        }
+                    };
+                    Response::success(
+                        request.id,
+                        json!({"runtime": runtime, "version": version, "installed": true}),
+                    )
                 }
-            })
-            .await;
-            match installed {
-                Ok(Ok(())) => {}
-                Ok(Err(message)) => return internal_error(request.id, message),
-                Err(error) => {
-                    return internal_error(request.id, format!("install task failed: {error}"));
+                InstallAction::ViaNodeArchive { requested } => {
+                    let config_dir = state.config_dir().to_path_buf();
+                    let result = tokio::task::spawn_blocking(move || {
+                        install_node(
+                            &config_dir,
+                            &requested,
+                            &InstallUrls::default(),
+                            &RustlsHttpClient::new(),
+                        )
+                    })
+                    .await;
+                    let installed = match result {
+                        Ok(Ok(installed)) => installed,
+                        Ok(Err(message)) => return internal_error(request.id, message),
+                        Err(error) => {
+                            return internal_error(
+                                request.id,
+                                format!("install task failed: {error}"),
+                            );
+                        }
+                    };
+                    match record_installed(&state, installed).await {
+                        Ok(installed) => Response::success(
+                            request.id,
+                            json!({"runtime": installed.runtime, "version": installed.version, "installed": true, "path": installed.path}),
+                        ),
+                        Err(message) => internal_error(request.id, message),
+                    }
+                }
+                InstallAction::ViaPhpZip { requested } => {
+                    let config_dir = state.config_dir().to_path_buf();
+                    let result = tokio::task::spawn_blocking(move || {
+                        install_php_windows(
+                            &config_dir,
+                            &requested,
+                            &InstallUrls::default(),
+                            &RustlsHttpClient::new(),
+                        )
+                    })
+                    .await;
+                    let installed = match result {
+                        Ok(Ok(installed)) => installed,
+                        Ok(Err(message)) => return internal_error(request.id, message),
+                        Err(error) => {
+                            return internal_error(
+                                request.id,
+                                format!("install task failed: {error}"),
+                            );
+                        }
+                    };
+                    match record_installed(&state, installed).await {
+                        Ok(installed) => Response::success(
+                            request.id,
+                            json!({"runtime": installed.runtime, "version": installed.version, "installed": true, "path": installed.path}),
+                        ),
+                        Err(message) => internal_error(request.id, message),
+                    }
+                }
+                InstallAction::ViaSystemManager { manager, package, requested } => {
+                    let result = tokio::task::spawn_blocking(move || {
+                        install_php_system(&requested, manager, &package)
+                    })
+                    .await;
+                    let installed = match result {
+                        Ok(Ok(installed)) => installed,
+                        Ok(Err(message)) => return internal_error(request.id, message),
+                        Err(error) => {
+                            return internal_error(
+                                request.id,
+                                format!("install task failed: {error}"),
+                            );
+                        }
+                    };
+                    match record_installed(&state, installed).await {
+                        Ok(installed) => Response::success(
+                            request.id,
+                            json!({"runtime": installed.runtime, "version": installed.version, "installed": true, "path": installed.path}),
+                        ),
+                        Err(message) => internal_error(request.id, message),
+                    }
                 }
             }
-            // Report the version that was actually installed, not the
-            // daemon's active compiler: `RUSTUP_TOOLCHAIN` can make
-            // re-detection report a different toolchain than the one
-            // just installed.
-            let version = match version {
-                Some(requested) => {
-                    report_installed_version(Some(requested), &toolchain_for_query, None)
-                }
-                None => {
-                    let toolchain = toolchain_for_query.clone();
-                    let queried = tokio::task::spawn_blocking(move || {
-                        let rustup = find_program("rustup", &path_dirs())?;
-                        query_toolchain_version(&rustup, &toolchain)
-                    })
-                    .await
-                    .unwrap_or_default();
-                    report_installed_version(None, &toolchain_for_query, queried)
+        }
+        "runtimes.uninstall" => {
+            let runtime = match required_str(&request, "runtime") {
+                Ok(runtime) => runtime.to_string(),
+                Err(response) => return response,
+            };
+            let version = match required_str(&request, "version") {
+                Ok(version) => version.to_string(),
+                Err(response) => return response,
+            };
+            // One runtime-operation lock for the whole handler
+            // (see the `runtimes` field): a `set_runtime` pin
+            // cannot commit after the check below but before the
+            // removal.
+            let _runtime_lock = state.runtimes.lock().await;
+            // Resolve the request against the registry: an exact
+            // match wins; otherwise a minor/major prefix ("8.3",
+            // "22") matches when it names exactly one row.
+            let install = {
+                let store = state.store.read().await;
+                let exact = store
+                    .state
+                    .runtime_installs
+                    .iter()
+                    .find(|install| install.runtime == runtime && install.version == version);
+                match exact {
+                    Some(install) => Some(install.clone()),
+                    None => {
+                        let prefix = format!("{version}.");
+                        let matches: Vec<&RuntimeInstall> = store
+                            .state
+                            .runtime_installs
+                            .iter()
+                            .filter(|install| {
+                                install.runtime == runtime && install.version.starts_with(&prefix)
+                            })
+                            .collect();
+                        if matches.len() == 1 {
+                            Some(matches[0].clone())
+                        } else if matches.is_empty() {
+                            None
+                        } else {
+                            let versions: Vec<&str> =
+                                matches.iter().map(|install| install.version.as_str()).collect();
+                            return invalid_params(
+                                request.id,
+                                format!(
+                                    "version {version:?} of {runtime} matches several installed versions ({}); uninstall one full version at a time",
+                                    versions.join(", ")
+                                ),
+                            );
+                        }
+                    }
                 }
             };
-            Response::success(
-                request.id,
-                json!({"runtime": runtime, "version": version, "installed": true}),
-            )
+            let install = match install {
+                Some(install) => install,
+                None => {
+                    return invalid_params(
+                        request.id,
+                        format!(
+                            "runtime {runtime} version {version} is not installed by Herd; install it with `runtimes.install` first"
+                        ),
+                    );
+                }
+            };
+            // A version a project pins cannot be removed under it.
+            // A pin with no version means "whatever is installed":
+            // it blocks removal only when this is the last
+            // installed version of the runtime, because with
+            // another version left the pin still resolves.
+            {
+                let store = state.store.read().await;
+                if let Some(pin) = store.state.runtime_pins.iter().find(|pin| {
+                    pin.runtime == runtime
+                        && (pin.version.as_deref() == Some(install.version.as_str())
+                            || (pin.version.is_none()
+                                && !store.state.runtime_installs.iter().any(|other| {
+                                    other.runtime == runtime && other.version != install.version
+                                })))
+                }) {
+                    return invalid_params(
+                        request.id,
+                        format!(
+                            "version {} of {runtime} is pinned by project {}; clear the pin with `projects.clear_runtime` first",
+                            install.version, pin.path
+                        ),
+                    );
+                }
+                if let Some(default) = store.state.runtime_defaults.iter().find(|default| {
+                    default.runtime == runtime && default.version == install.version
+                }) {
+                    return invalid_params(
+                        request.id,
+                        format!(
+                            "version {} of {runtime} is the global default; clear the default before uninstalling",
+                            default.version
+                        ),
+                    );
+                }
+            }
+            // System-manager installs belong to the OS package
+            // manager: the daemon removes only its row, never the
+            // files, and tells the operator how to remove the
+            // package itself.
+            let files_kept = install.source == SOURCE_SYSTEM_MANAGER;
+            if !files_kept {
+                let root = runtimes_root(state.config_dir());
+                let dir = Path::new(&install.path);
+                if !dir.starts_with(&root) {
+                    return internal_error(
+                        request.id,
+                        format!(
+                            "refusing to delete {}: it is outside the runtimes directory {}",
+                            dir.display(),
+                            root.display()
+                        ),
+                    );
+                }
+                if dir.exists() {
+                    let dir = dir.to_path_buf();
+                    let display = dir.display().to_string();
+                    let removed =
+                        tokio::task::spawn_blocking(move || fs::remove_dir_all(&dir)).await;
+                    match removed {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            return internal_error(
+                                request.id,
+                                format!(
+                                    "could not remove {display}: {error}; the registry row was left in place"
+                                ),
+                            );
+                        }
+                        Err(error) => {
+                            return internal_error(
+                                request.id,
+                                format!("uninstall task failed: {error}"),
+                            );
+                        }
+                    }
+                }
+            }
+            let mut store = state.store.write().await;
+            match store.apply(|s| s.remove_runtime_install(&runtime, &install.version)) {
+                Ok(()) => Response::success(
+                    request.id,
+                    json!({"runtime": runtime, "version": install.version, "uninstalled": true, "files_kept": files_kept}),
+                ),
+                Err(error) => state_error(request.id, error),
+            }
         }
         "projects.set_runtime" => {
             let path = match canonical_dir(&request, "path") {
@@ -736,6 +1198,11 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(version) => version,
                 Err(response) => return response,
             };
+            // One runtime-operation lock for the whole handler
+            // (see the `runtimes` field): the pin commit below
+            // cannot interleave with an uninstall's check and
+            // removal of the same version.
+            let _runtime_lock = state.runtimes.lock().await;
             {
                 let store = state.store.read().await;
                 let depth = KNOWN_SCAN_DEPTH;
@@ -750,14 +1217,13 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 }
             }
             if let Some(wanted) = &version {
-                let detected =
-                    tokio::task::spawn_blocking(detect_runtimes).await.unwrap_or_default();
+                let detected = detect_runtimes_herd_aware(&state).await;
                 match detected.iter().find(|r| r.name == runtime) {
                     None => {
                         return invalid_params(
                             request.id,
                             format!(
-                                "runtime {runtime:?} is not installed on this machine; install it first"
+                                "runtime {runtime:?} is not installed on this machine; install it with `runtimes.install` (e.g. `herd runtimes install {runtime}`)"
                             ),
                         );
                     }
@@ -765,7 +1231,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                         return invalid_params(
                             request.id,
                             format!(
-                                "version {wanted:?} of {runtime} is not installed; installed version is {}",
+                                "version {wanted:?} of {runtime} is not installed (installed version is {}); install it with `runtimes.install`",
                                 found.version
                             ),
                         );
@@ -2112,5 +2578,62 @@ mod tests {
         fs::write(direct_ok.join("package.json"), "{}").unwrap();
         assert_eq!(known_domain_for(&state, &ok), Some((Some(format!("{ok}.test")), "Parked")));
         assert_eq!(known_domains_in(&state, KNOWN_SCAN_DEPTH), vec![format!("{ok}.test")]);
+    }
+
+    /// Break the registry save the same way the state tests do:
+    /// put a directory where `state.db` belongs, so opening a
+    /// connection fails. (`DaemonState::load` does not create the
+    /// file; the first save does, so it may not exist yet.)
+    fn break_state_db(dir: &Path) {
+        let db_path = dir.join(state::STATE_FILE);
+        if db_path.is_file() {
+            fs::remove_file(&db_path).unwrap();
+        }
+        fs::create_dir(&db_path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn record_installed_keeps_system_manager_files_on_save_failure() {
+        let dir = TempDirGuard::new("record-system");
+        let state = DaemonState::load(dir.path()).unwrap();
+        // A system-manager row points at a shared bin dir: break
+        // the registry save and prove the dir is NOT removed.
+        let bin_dir = dir.path().join("fake-bin");
+        fs::create_dir(&bin_dir).unwrap();
+        let marker = bin_dir.join("php");
+        fs::write(&marker, b"#!/bin/sh\necho PHP\n").unwrap();
+        break_state_db(dir.path());
+        let installed = install::Installed {
+            runtime: "php".to_string(),
+            version: "8.3.37".to_string(),
+            path: bin_dir.clone(),
+            source: SOURCE_SYSTEM_MANAGER,
+        };
+        let err = record_installed(&state, installed).await.unwrap_err();
+        assert!(err.contains("kept"), "{err}");
+        assert!(err.contains(&bin_dir.display().to_string()), "{err}");
+        assert!(marker.exists(), "system-manager files must survive a failed save");
+    }
+
+    #[tokio::test]
+    async fn record_installed_reports_a_failed_cleanup() {
+        let dir = TempDirGuard::new("record-cleanup");
+        let state = DaemonState::load(dir.path()).unwrap();
+        // The install dir is a regular file, so remove_dir_all
+        // fails even as root: the error must name the path and
+        // say to remove it by hand.
+        let file = dir.path().join("install-dir");
+        fs::write(&file, b"not a dir").unwrap();
+        break_state_db(dir.path());
+        let installed = install::Installed {
+            runtime: "node".to_string(),
+            version: "22.23.5".to_string(),
+            path: file.clone(),
+            source: crate::runtimes::SOURCE_NODE_ARCHIVE,
+        };
+        let err = record_installed(&state, installed).await.unwrap_err();
+        assert!(err.contains(&file.display().to_string()), "{err}");
+        assert!(err.contains("remove it by hand"), "{err}");
+        assert!(file.exists(), "the path must still be there for the operator to remove");
     }
 }

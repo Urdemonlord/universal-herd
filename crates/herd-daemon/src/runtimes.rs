@@ -1,16 +1,20 @@
-//! Runtime detection and install delegation (G2).
+//! Runtime detection and install delegation (G2, PR-A).
 //!
 //! Detection runs the real version command of each known binary
 //! (`node --version`, `python3 --version`, ...) and parses the first
 //! semver-looking token out of its output. Nothing is installed by
 //! detection, and no project code is executed: only version flags.
 //!
-//! Install is deliberately small and honest: the daemon is not a
-//! version manager. The only install it performs is delegating Rust to
-//! `rustup` when that manager is already present. Everything else
-//! fails with -32010 and a message that says how to install the
-//! runtime manually. See `docs/daemon-g2-g3.md`.
+//! Install delegates Rust to `rustup` when that manager is already
+//! present (G2). PR-A adds real installs for Node (official archives
+//! from nodejs.org/dist, every OS) and PHP (official Windows zips
+//! from windows.php.net; Homebrew/apt/dnf delegation on macOS and
+//! Linux). The download/verify/extract work lives in `install.rs`;
+//! this module only decides *what* to do (`install_plan`, pure) and
+//! where installed files live. See `docs/daemon-g2-g3.md` and
+//! `runtime-provisioning-design.md`.
 
+use crate::state::RuntimeInstall;
 use serde::Serialize;
 use std::{
     io,
@@ -184,6 +188,14 @@ pub fn set_test_path_prepend(dirs: Vec<PathBuf>) {
 pub fn clear_test_path_prepend() {
     TEST_PATH_PREPEND.lock().unwrap().clear();
 }
+
+/// Serializes tests that replace the PATH (see
+/// `set_test_path_override`): the override is process-global, so
+/// two tests setting it at once would see each other's PATH. Hold
+/// this lock for the whole test body. Same shape and caveats as
+/// the override itself: not `#[cfg(test)]`, because integration
+/// tests link the library built without it.
+pub static TEST_PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub fn set_test_path_override(dirs: Option<Vec<PathBuf>>) {
     *TEST_PATH_OVERRIDE.lock().unwrap() = dirs;
@@ -503,6 +515,113 @@ pub fn detect_runtimes() -> Vec<RuntimeInfo> {
 pub enum InstallAction {
     /// Delegate to rustup with this toolchain name.
     ViaRustup { toolchain: String },
+    /// Download a Node.js archive from nodejs.org/dist.
+    ViaNodeArchive { requested: String },
+    /// Download a PHP zip from windows.php.net (Windows only).
+    ViaPhpZip { requested: String },
+    /// Install PHP through the OS package manager.
+    ViaSystemManager { manager: SystemManager, package: String, requested: String },
+}
+
+/// Which package manager installs PHP on this machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemManager {
+    /// Homebrew (`brew install php@8.3`).
+    Brew,
+    /// Debian/Ubuntu (`apt-get install -y php8.3`).
+    Apt,
+    /// Fedora/RHEL (`dnf install -y php`).
+    Dnf,
+}
+
+/// The environment `install_plan` decides against: the OS plus
+/// which installers are present. Pure data, so Windows/macOS
+/// planning is unit-testable on Linux: build the env by hand
+/// instead of calling `InstallEnv::detect()`.
+#[derive(Debug, Clone, Copy)]
+pub struct InstallEnv {
+    pub os: &'static str,
+    pub rustup_present: bool,
+    pub brew_present: bool,
+    pub apt_present: bool,
+    pub dnf_present: bool,
+}
+
+impl InstallEnv {
+    /// Probe the real machine: `std::env::consts::OS` plus
+    /// `find_program` over the current PATH.
+    pub fn detect() -> Self {
+        let dirs = path_dirs();
+        Self {
+            os: std::env::consts::OS,
+            rustup_present: find_program("rustup", &dirs).is_some(),
+            brew_present: find_program("brew", &dirs).is_some(),
+            apt_present: find_program("apt-get", &dirs).is_some(),
+            dnf_present: find_program("dnf", &dirs).is_some(),
+        }
+    }
+
+    /// An env for tests: everything absent unless the test says so.
+    #[cfg(test)]
+    pub fn test(os: &'static str) -> Self {
+        Self {
+            os,
+            rustup_present: false,
+            brew_present: false,
+            apt_present: false,
+            dnf_present: false,
+        }
+    }
+}
+
+/// PHP minor versions the daemon installs (PR-A). Laravel Herd
+/// ships 7.4-8.6, but 7.4 and older are EOL and 8.6 is too new to
+/// trust without a live check, so the catalog starts at 8.1.
+pub const PHP_MINORS: &[&str] = &["8.1", "8.2", "8.3", "8.4", "8.5"];
+/// Node.js LTS majors the daemon installs (20/22/24; 16 and 18 are
+/// EOL, 25 is not LTS).
+pub const NODE_MAJORS: &[&str] = &["20", "22", "24"];
+
+/// `source` values recorded in `runtime_installs` (see `state.rs`).
+pub const SOURCE_NODE_ARCHIVE: &str = "node-archive";
+pub const SOURCE_PHP_ZIP: &str = "php-zip";
+pub const SOURCE_SYSTEM_MANAGER: &str = "system-manager";
+
+/// The `minor` part of a requested PHP/Node version: "8.3" for both
+/// "8.3" and "8.3.37"; "22" for both "22" and "22.23.5".
+pub(crate) fn minor_of(version: &str) -> String {
+    version.split('.').take(2).collect::<Vec<&str>>().join(".")
+}
+
+/// Validate a requested install version against the catalog: a PHP
+/// minor ("8.3") or full version ("8.3.37"), a Node major ("22")
+/// or full version ("22.23.5"). Returns the requested string
+/// unchanged; resolving a minor/major to the current patch release
+/// needs the network and happens in `install.rs`.
+fn validate_install_version(runtime: &str, version: &str) -> Result<(), String> {
+    let parts: Vec<&str> = version.split('.').collect();
+    let all_numeric =
+        parts.iter().all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    let ok = match runtime {
+        "php" => {
+            all_numeric
+                && (parts.len() == 2 || parts.len() == 3)
+                && PHP_MINORS.contains(&minor_of(version).as_str())
+        }
+        "node" => {
+            all_numeric && (parts.len() == 1 || parts.len() == 3) && NODE_MAJORS.contains(&parts[0])
+        }
+        _ => false,
+    };
+    if ok {
+        return Ok(());
+    }
+    let supported = match runtime {
+        "php" => format!("PHP minors {} or a full version like 8.3.37", PHP_MINORS.join(", ")),
+        "node" => format!("Node majors {} or a full version like 22.23.5", NODE_MAJORS.join(", ")),
+        _ => "a supported version".to_string(),
+    };
+    Err(format!("invalid {runtime} version {version:?}; supported: {supported}"))
 }
 
 /// Pure decision step of `runtimes.install`: no command is run here.
@@ -522,35 +641,143 @@ fn is_plain_version(text: &str) -> bool {
 pub fn install_plan(
     runtime: &str,
     version: Option<&str>,
-    rustup_present: bool,
+    env: InstallEnv,
 ) -> Result<InstallAction, String> {
     let spec = known_runtime(runtime).ok_or_else(|| {
         format!("unknown runtime {runtime:?}; known runtimes: {}", known_runtime_names().join(", "))
     })?;
-    if spec.name != "rust" {
-        return Err(format!(
-            "runtimes.install only supports rust (via rustup); install {} manually: {}",
+    match spec.name {
+        "rust" => {
+            if !env.rustup_present {
+                return Err(
+                    "rustup is not installed; install it from https://rustup.rs, then retry `runtimes.install`"
+                        .to_string(),
+                );
+            }
+            let toolchain = version.unwrap_or("stable");
+            if toolchain != "stable"
+                && toolchain != "nightly"
+                && toolchain != "beta"
+                && !is_plain_version(toolchain)
+            {
+                return Err(format!(
+                    "invalid toolchain {toolchain:?}; use stable, nightly, beta, or a version like 1.85.0"
+                ));
+            }
+            Ok(InstallAction::ViaRustup { toolchain: toolchain.to_string() })
+        }
+        "node" => {
+            let requested = version.unwrap_or("22");
+            validate_install_version("node", requested)?;
+            Ok(InstallAction::ViaNodeArchive { requested: requested.to_string() })
+        }
+        "php" => {
+            let requested = version.unwrap_or("8.4");
+            validate_install_version("php", requested)?;
+            let minor = minor_of(requested);
+            match env.os {
+                "windows" => Ok(InstallAction::ViaPhpZip { requested: requested.to_string() }),
+                "macos" => {
+                    if env.brew_present {
+                        Ok(InstallAction::ViaSystemManager {
+                            manager: SystemManager::Brew,
+                            package: format!("php@{minor}"),
+                            requested: requested.to_string(),
+                        })
+                    } else {
+                        Err("PHP on macOS installs through Homebrew, which is not installed; install it from https://brew.sh, then retry `runtimes.install`".to_string())
+                    }
+                }
+                "linux" => {
+                    if env.apt_present {
+                        Ok(InstallAction::ViaSystemManager {
+                            manager: SystemManager::Apt,
+                            package: format!("php{minor}"),
+                            requested: requested.to_string(),
+                        })
+                    } else if env.dnf_present {
+                        Ok(InstallAction::ViaSystemManager {
+                            manager: SystemManager::Dnf,
+                            package: "php".to_string(),
+                            requested: requested.to_string(),
+                        })
+                    } else {
+                        Err("PHP on Linux installs through apt or dnf, neither of which was found on PATH; install PHP with your OS package manager, then retry `runtimes.install`".to_string())
+                    }
+                }
+                other => Err(format!(
+                    "PHP install is not supported on {other}; {}",
+                    manual_install_hint("php")
+                )),
+            }
+        }
+        _ => Err(format!(
+            "runtimes.install only supports rust, node, and php; install {} manually: {}",
             spec.display,
             manual_install_hint(spec.name)
-        ));
+        )),
     }
-    if !rustup_present {
-        return Err(
-            "rustup is not installed; install it from https://rustup.rs, then retry `runtimes.install`"
-                .to_string(),
-        );
+}
+
+/// The directory Herd-owned runtimes live in:
+/// `<config_dir>/runtimes`.
+pub fn runtimes_root(config_dir: &Path) -> PathBuf {
+    config_dir.join("runtimes")
+}
+
+/// The directory one installed version lives in:
+/// `<config_dir>/runtimes/<runtime>/<version>`.
+pub fn install_dir(config_dir: &Path, runtime: &str, version: &str) -> PathBuf {
+    runtimes_root(config_dir).join(runtime).join(version)
+}
+
+/// The binary for a registry row: `source` decides the layout.
+/// Archive installs keep the upstream layout (a Node archive puts
+/// the binary in `bin/` on Unix), while a `system-manager` row
+/// stores the directory that holds the binary directly, so the
+/// binary is `dir/php` (or `dir/php.exe` on Windows).
+pub fn binary_path_for_install(source: &str, runtime: &str, dir: &Path) -> PathBuf {
+    let exe = if std::env::consts::EXE_SUFFIX.is_empty() {
+        runtime.to_string()
+    } else {
+        format!("{runtime}.exe")
+    };
+    match source {
+        SOURCE_NODE_ARCHIVE if !cfg!(windows) => dir.join("bin").join(exe),
+        _ => dir.join(exe),
     }
-    let toolchain = version.unwrap_or("stable");
-    if toolchain != "stable"
-        && toolchain != "nightly"
-        && toolchain != "beta"
-        && !is_plain_version(toolchain)
-    {
-        return Err(format!(
-            "invalid toolchain {toolchain:?}; use stable, nightly, beta, or a version like 1.85.0"
-        ));
+}
+
+/// The directory to put on PATH for a registry row: the binary's
+/// parent directory.
+pub fn bin_dir_for_install(source: &str, runtime: &str, dir: &Path) -> PathBuf {
+    binary_path_for_install(source, runtime, dir)
+        .parent()
+        .map(|parent| parent.to_path_buf())
+        .unwrap_or_else(|| dir.to_path_buf())
+}
+
+/// Directories to search for runtimes, Herd installs first (newest
+/// first) so a Herd-installed version shadows the system one, then
+/// the system PATH. Used by `runtimes.list` and by the
+/// `set_runtime` check, so a freshly installed version can be
+/// pinned right away. Directories are de-duplicated (two
+/// system-manager rows can point at the same bin dir when the
+/// manager upgrades in place).
+pub fn herd_search_dirs(installs: &[RuntimeInstall]) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for install in installs.iter().rev() {
+        let dir = bin_dir_for_install(&install.source, &install.runtime, Path::new(&install.path));
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
     }
-    Ok(InstallAction::ViaRustup { toolchain: toolchain.to_string() })
+    for dir in path_dirs() {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
 }
 
 /// Resolve the version reported after `runtimes.install`.
@@ -1013,49 +1240,246 @@ mod tests {
 
     #[test]
     fn install_plan_only_delegates_rust_to_rustup() {
+        let mut env = InstallEnv::test("linux");
+        env.rustup_present = true;
         assert_eq!(
-            install_plan("rust", Some("1.85.0"), true).unwrap(),
+            install_plan("rust", Some("1.85.0"), env).unwrap(),
             InstallAction::ViaRustup { toolchain: "1.85.0".into() }
         );
         assert_eq!(
-            install_plan("rust", None, true).unwrap(),
+            install_plan("rust", None, env).unwrap(),
             InstallAction::ViaRustup { toolchain: "stable".into() }
         );
         assert_eq!(
-            install_plan("rust", Some("nightly"), true).unwrap(),
+            install_plan("rust", Some("nightly"), env).unwrap(),
             InstallAction::ViaRustup { toolchain: "nightly".into() }
         );
         // Rust without rustup: clear error, no attempt.
-        let err = install_plan("rust", None, false).unwrap_err();
+        let no_rustup = InstallEnv::test("linux");
+        let err = install_plan("rust", None, no_rustup).unwrap_err();
         assert!(err.contains("rustup is not installed"), "{err}");
         // Bad toolchain name.
-        assert!(install_plan("rust", Some("banana"), true).is_err());
+        assert!(install_plan("rust", Some("banana"), env).is_err());
         // M-3: the descriptor must be whole. `extract_version`
         // finds a version token anywhere, so "release 1.85.0"
         // used to pass and reach rustup verbatim.
-        assert!(install_plan("rust", Some("release 1.85.0"), true).is_err());
-        assert!(install_plan("rust", Some("v1.85.0"), true).is_err());
-        assert!(install_plan("rust", Some("1.85.0 "), true).is_err());
-        assert!(install_plan("rust", Some("1.85.0.1"), true).is_err());
-        assert!(install_plan("rust", Some(""), true).is_err());
-        assert!(install_plan("rust", Some("nightly-2025-01-01"), true).is_err());
+        assert!(install_plan("rust", Some("release 1.85.0"), env).is_err());
+        assert!(install_plan("rust", Some("v1.85.0"), env).is_err());
+        assert!(install_plan("rust", Some("1.85.0 "), env).is_err());
+        assert!(install_plan("rust", Some("1.85.0.1"), env).is_err());
+        assert!(install_plan("rust", Some(""), env).is_err());
+        assert!(install_plan("rust", Some("nightly-2025-01-01"), env).is_err());
         // Two-part versions are still fine.
         assert_eq!(
-            install_plan("rust", Some("1.85"), true).unwrap(),
+            install_plan("rust", Some("1.85"), env).unwrap(),
             InstallAction::ViaRustup { toolchain: "1.85".into() }
         );
         assert_eq!(
-            install_plan("rust", Some("beta"), true).unwrap(),
+            install_plan("rust", Some("beta"), env).unwrap(),
             InstallAction::ViaRustup { toolchain: "beta".into() }
         );
         // Everything else: unsupported, with a manual hint.
-        let err = install_plan("node", Some("22"), true).unwrap_err();
-        assert!(err.contains("only supports rust"), "{err}");
-        assert!(err.contains("nodejs.org"), "{err}");
-        assert!(install_plan("go", None, true).unwrap_err().contains("go.dev"));
+        assert!(install_plan("go", None, env).unwrap_err().contains("go.dev"));
         // Unknown runtime name.
-        let err = install_plan("zig", None, true).unwrap_err();
+        let err = install_plan("zig", None, env).unwrap_err();
         assert!(err.contains("unknown runtime"), "{err}");
+    }
+
+    #[test]
+    fn install_plan_node_archive_on_every_os() {
+        for os in ["linux", "macos", "windows"] {
+            let env = InstallEnv::test(os);
+            assert_eq!(
+                install_plan("node", Some("22"), env).unwrap(),
+                InstallAction::ViaNodeArchive { requested: "22".into() }
+            );
+            assert_eq!(
+                install_plan("node", Some("22.23.5"), env).unwrap(),
+                InstallAction::ViaNodeArchive { requested: "22.23.5".into() }
+            );
+            // No version means the default LTS major.
+            assert_eq!(
+                install_plan("node", None, env).unwrap(),
+                InstallAction::ViaNodeArchive { requested: "22".into() }
+            );
+        }
+    }
+
+    #[test]
+    fn install_plan_node_rejects_non_lts_versions() {
+        let env = InstallEnv::test("linux");
+        // EOL majors, non-LTS majors, two-part versions, junk.
+        for bad in ["16", "18", "21", "25", "22.23", "banana", "22.x", "v22", "22.23.5.1"] {
+            assert!(install_plan("node", Some(bad), env).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn install_plan_php_windows_uses_zip() {
+        let env = InstallEnv::test("windows");
+        assert_eq!(
+            install_plan("php", Some("8.3"), env).unwrap(),
+            InstallAction::ViaPhpZip { requested: "8.3".into() }
+        );
+        assert_eq!(
+            install_plan("php", Some("8.3.37"), env).unwrap(),
+            InstallAction::ViaPhpZip { requested: "8.3.37".into() }
+        );
+        // No version means the default global minor.
+        assert_eq!(
+            install_plan("php", None, env).unwrap(),
+            InstallAction::ViaPhpZip { requested: "8.4".into() }
+        );
+    }
+
+    #[test]
+    fn install_plan_php_macos_delegates_to_brew() {
+        let mut env = InstallEnv::test("macos");
+        env.brew_present = true;
+        assert_eq!(
+            install_plan("php", Some("8.3"), env).unwrap(),
+            InstallAction::ViaSystemManager {
+                manager: SystemManager::Brew,
+                package: "php@8.3".into(),
+                requested: "8.3".into(),
+            }
+        );
+        // A full version still installs the minor's formula.
+        assert_eq!(
+            install_plan("php", Some("8.3.37"), env).unwrap(),
+            InstallAction::ViaSystemManager {
+                manager: SystemManager::Brew,
+                package: "php@8.3".into(),
+                requested: "8.3.37".into(),
+            }
+        );
+        // Without Homebrew: a clear error, no download attempt.
+        let no_brew = InstallEnv::test("macos");
+        let err = install_plan("php", Some("8.3"), no_brew).unwrap_err();
+        assert!(err.contains("brew.sh"), "{err}");
+    }
+
+    #[test]
+    fn install_plan_php_linux_delegates_to_apt_then_dnf() {
+        let mut apt = InstallEnv::test("linux");
+        apt.apt_present = true;
+        assert_eq!(
+            install_plan("php", Some("8.3"), apt).unwrap(),
+            InstallAction::ViaSystemManager {
+                manager: SystemManager::Apt,
+                package: "php8.3".into(),
+                requested: "8.3".into(),
+            }
+        );
+        let mut dnf = InstallEnv::test("linux");
+        dnf.dnf_present = true;
+        assert_eq!(
+            install_plan("php", Some("8.4"), dnf).unwrap(),
+            InstallAction::ViaSystemManager {
+                manager: SystemManager::Dnf,
+                package: "php".into(),
+                requested: "8.4".into(),
+            }
+        );
+        // Neither manager: a clear error, no download attempt.
+        let neither = InstallEnv::test("linux");
+        let err = install_plan("php", Some("8.3"), neither).unwrap_err();
+        assert!(err.contains("apt or dnf"), "{err}");
+    }
+
+    #[test]
+    fn install_plan_php_rejects_out_of_catalog() {
+        let env = InstallEnv::test("windows");
+        // 7.4 is EOL, 8.6 is too new for the catalog, 8.10 is not a minor.
+        for bad in ["7.4", "8.6", "8.10", "8.3.x", "banana", "8"] {
+            assert!(install_plan("php", Some(bad), env).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn install_dir_and_binary_paths() {
+        let config = Path::new("/cfg");
+        assert_eq!(runtimes_root(config), PathBuf::from("/cfg/runtimes"));
+        assert_eq!(
+            install_dir(config, "node", "22.23.5"),
+            PathBuf::from("/cfg/runtimes/node/22.23.5")
+        );
+        let node_dir = install_dir(config, "node", "22.23.5");
+        let php_dir = install_dir(config, "php", "8.3.37");
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                binary_path_for_install(SOURCE_NODE_ARCHIVE, "node", &node_dir),
+                node_dir.join("bin").join("node")
+            );
+            assert_eq!(
+                bin_dir_for_install(SOURCE_NODE_ARCHIVE, "node", &node_dir),
+                node_dir.join("bin")
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                binary_path_for_install(SOURCE_NODE_ARCHIVE, "node", &node_dir),
+                node_dir.join("node.exe")
+            );
+        }
+        assert_eq!(
+            binary_path_for_install(SOURCE_PHP_ZIP, "php", &php_dir),
+            php_dir.join(if cfg!(windows) { "php.exe" } else { "php" })
+        );
+        // A system-manager row stores the bin dir itself.
+        let brew_bin = PathBuf::from("/opt/homebrew/Cellar/php@8.3/8.3.37/bin");
+        assert_eq!(
+            binary_path_for_install(SOURCE_SYSTEM_MANAGER, "php", &brew_bin),
+            brew_bin.join(if cfg!(windows) { "php.exe" } else { "php" })
+        );
+        assert_eq!(bin_dir_for_install(SOURCE_SYSTEM_MANAGER, "php", &brew_bin), brew_bin);
+    }
+
+    #[test]
+    fn herd_search_dirs_orders_herd_first_newest_first() {
+        // The PATH override is process-global: hold the lock so
+        // no other override test runs concurrently (a poisoned
+        // lock from a panicking test is still usable).
+        let _path_lock = TEST_PATH_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        // Clears the override on drop, so a failing assert cannot
+        // poison later tests with a replaced PATH.
+        struct PathOverrideGuard;
+        impl Drop for PathOverrideGuard {
+            fn drop(&mut self) {
+                set_test_path_override(None);
+            }
+        }
+        // The system PATH is replaced, so the tail is deterministic.
+        set_test_path_override(Some(vec![PathBuf::from("/usr/bin")]));
+        let _guard = PathOverrideGuard;
+        let installs = vec![
+            RuntimeInstall {
+                runtime: "node".into(),
+                version: "22.23.5".into(),
+                path: "/cfg/runtimes/node/22.23.5".into(),
+                source: SOURCE_NODE_ARCHIVE.into(),
+                installed_at: 1,
+            },
+            RuntimeInstall {
+                runtime: "php".into(),
+                version: "8.3.37".into(),
+                path: "/usr/bin".into(),
+                source: SOURCE_SYSTEM_MANAGER.into(),
+                installed_at: 2,
+            },
+        ];
+        let dirs = herd_search_dirs(&installs);
+        // Newest install first (php, then node), then the system PATH.
+        assert_eq!(dirs[0], PathBuf::from("/usr/bin"));
+        #[cfg(unix)]
+        assert_eq!(dirs[1], PathBuf::from("/cfg/runtimes/node/22.23.5/bin"));
+        #[cfg(windows)]
+        assert_eq!(dirs[1], PathBuf::from("/cfg/runtimes/node/22.23.5"));
+        // /usr/bin appears once even though the php row and the
+        // system PATH both point at it.
+        assert_eq!(dirs.iter().filter(|d| d.as_path() == Path::new("/usr/bin")).count(), 1);
     }
 
     #[test]
