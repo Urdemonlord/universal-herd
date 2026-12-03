@@ -2174,6 +2174,11 @@ mod tests {
     /// that prints the version, plus a README and an npm symlink,
     /// mirroring the real layout. `root` is the archive's top dir
     /// (e.g. `node-v22.23.5-darwin-arm64`).
+    /// Unix-only: every caller is a `#[cfg(unix)]` test (the
+    /// symlink roundtrip and the Node fixture installs), so on
+    /// Windows the helper would be dead code and clippy
+    /// `-D warnings` fails the build.
+    #[cfg(unix)]
     fn fake_node_tar_gz(root: &str) -> Vec<u8> {
         let mut builder = tar::Builder::new(Vec::new());
         let script = b"#!/bin/sh\necho \"v22.23.5\"\n";
