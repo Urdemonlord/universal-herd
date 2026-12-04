@@ -351,23 +351,27 @@ fn companion_dependency_blocks_removal(
     install: &RuntimeInstall,
 ) -> Option<String> {
     let bin_dir = bin_dir_for_install(&install.source, &install.runtime, Path::new(&install.path));
+    // An entry pointing into the directory being removed does not
+    // survive the removal, in either list: the simulated resolution
+    // below must not count it, or a bin dir that is on PATH would
+    // make the guard pass while the binary it points at is deleted.
+    let outside_removed_dir = |info: &RuntimeInfo| {
+        info.path
+            .as_deref()
+            .map(|path| Path::new(path).parent() != Some(bin_dir.as_path()))
+            .unwrap_or(true)
+    };
     // Resolution without this install: its row is gone, and so are
-    // the companion entries from its bin dir.
+    // the companion and PATH entries from its bin dir.
     let installs_left: Vec<RuntimeInstall> = installs
         .iter()
         .filter(|row| !(row.runtime == install.runtime && row.version == install.version))
         .cloned()
         .collect();
-    let companions_left: Vec<RuntimeInfo> = companions
-        .iter()
-        .filter(|info| {
-            info.path
-                .as_deref()
-                .map(|path| Path::new(path).parent() != Some(bin_dir.as_path()))
-                .unwrap_or(true)
-        })
-        .cloned()
-        .collect();
+    let companions_left: Vec<RuntimeInfo> =
+        companions.iter().filter(|info| outside_removed_dir(info)).cloned().collect();
+    let detected_left: Vec<RuntimeInfo> =
+        detected.iter().filter(|info| outside_removed_dir(info)).cloned().collect();
     for pin in pins.iter().filter(|pin| pin.runtime != install.runtime) {
         let current = resolve_runtime_for_project(
             installs,
@@ -383,7 +387,7 @@ fn companion_dependency_blocks_removal(
                 &installs_left,
                 defaults,
                 Some(pin),
-                detected,
+                &detected_left,
                 &companions_left,
                 &pin.runtime,
             )
@@ -410,7 +414,7 @@ fn companion_dependency_blocks_removal(
                 &installs_left,
                 defaults,
                 None,
-                detected,
+                &detected_left,
                 &companions_left,
                 &default.runtime,
             )
@@ -3239,5 +3243,53 @@ mod tests {
                 .is_none(),
             "the pin resolves nowhere already, so removal makes nothing worse"
         );
+    }
+
+    /// A bin dir on PATH does not save the pin: the PATH entry
+    /// points at a binary inside the directory being removed, so
+    /// the simulated resolution must exclude it like the
+    /// companion entry, or the guard passes and the uninstall
+    /// deletes the binary the pin resolves to.
+    #[test]
+    fn companion_pin_blocks_removal_when_bin_dir_is_on_path() {
+        let node22 = companion_node_install("22.23.5");
+        let installs = vec![node22.clone()];
+        let npm_in_archive = companion_npm_in(&node22, "10.9.2");
+        let companions = vec![npm_in_archive.clone()];
+        let detected = vec![npm_in_archive];
+        let pins = vec![companion_pin("npm", "10.9.2")];
+        let reason = companion_dependency_blocks_removal(
+            &installs,
+            &[],
+            &pins,
+            &detected,
+            &companions,
+            &node22,
+        )
+        .expect("the pin depends on this archive, PATH entry included");
+        assert!(reason.contains("/srv/web"), "{reason}");
+        assert!(reason.contains("clear the pin"), "{reason}");
+    }
+
+    #[test]
+    fn companion_default_blocks_removal_when_bin_dir_is_on_path() {
+        let node22 = companion_node_install("22.23.5");
+        let installs = vec![node22.clone()];
+        let npm_in_archive = companion_npm_in(&node22, "10.9.2");
+        let companions = vec![npm_in_archive.clone()];
+        let detected = vec![npm_in_archive];
+        let defaults =
+            vec![RuntimeDefault { runtime: "npm".to_string(), version: "10".to_string() }];
+        let reason = companion_dependency_blocks_removal(
+            &installs,
+            &defaults,
+            &[],
+            &detected,
+            &companions,
+            &node22,
+        )
+        .expect("the default depends on this archive, PATH entry included");
+        assert!(reason.contains("global default for npm"), "{reason}");
+        assert!(reason.contains("clear the default"), "{reason}");
     }
 }

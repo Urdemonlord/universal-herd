@@ -916,10 +916,24 @@ pub fn resolve_installed_version(
             return Ok(Some((binary, row.version.clone(), "herd")));
         }
     }
-    if let Some(info) = companions
+    // Several copies of one version are one version, but two
+    // distinct versions matching one prefix are ambiguous: the
+    // row path above errors the same way, never a silent pick.
+    let matches: Vec<&RuntimeInfo> = companions
         .iter()
         .chain(detected.iter())
-        .find(|i| i.name == runtime && (i.version == wanted || i.version.starts_with(&prefix)))
+        .filter(|i| i.name == runtime && (i.version == wanted || i.version.starts_with(&prefix)))
+        .collect();
+    let mut versions: Vec<&str> = matches.iter().map(|i| i.version.as_str()).collect();
+    versions.sort_unstable();
+    versions.dedup();
+    if versions.len() > 1 {
+        return Err(ResolveError::Invalid(format!(
+            "version {wanted:?} of {runtime} matches several installed versions ({}); use a full version",
+            versions.join(", ")
+        )));
+    }
+    if let Some(info) = matches.first()
         && let Some(path) = &info.path
     {
         let binary = PathBuf::from(path);
@@ -2272,6 +2286,63 @@ mod tests {
             .expect("companion npm resolves");
         assert_eq!(resolved.0, npm_bin);
         assert_eq!(resolved.2, "herd");
+    }
+    /// A prefix naming two distinct companion versions is an
+    /// ambiguity error, never a silent pick of the first archive:
+    /// the row path errors the same way, and the helper's doc
+    /// promises no silent pick.
+    #[test]
+    fn resolve_companion_prefix_ambiguity_is_an_error() {
+        let companions = vec![
+            detected_info("npm", "10.9.2", "/tmp/herd-test/node/22/bin/npm"),
+            detected_info("npm", "10.8.2", "/tmp/herd-test/node/20/bin/npm"),
+        ];
+        let error = resolve_installed_version(&[], &[], &companions, "npm", "10")
+            .expect_err("prefix 10 matches two companion versions");
+        assert!(error.message().contains("10.9.2"), "{}", error.message());
+        assert!(error.message().contains("10.8.2"), "{}", error.message());
+    }
+
+    /// Several copies of one version are one version: two
+    /// archives carrying the same npm still resolve a prefix.
+    #[test]
+    fn resolve_companion_prefix_with_same_version_in_two_archives_is_not_ambiguous() {
+        let companions = vec![
+            detected_info("npm", "10.9.2", "/tmp/herd-test/node/22/bin/npm"),
+            detected_info("npm", "10.9.2", "/tmp/herd-test/node/20/bin/npm"),
+        ];
+        let resolved = resolve_installed_version(&[], &[], &companions, "npm", "10")
+            .unwrap()
+            .expect("one distinct version resolves");
+        assert_eq!(resolved.1, "10.9.2");
+    }
+
+    /// An exact version still wins outright, even when another
+    /// companion version shares its prefix.
+    #[test]
+    fn resolve_companion_exact_version_wins_over_other_prefix_matches() {
+        let companions = vec![
+            detected_info("npm", "10.9.2", "/tmp/herd-test/node/22/bin/npm"),
+            detected_info("npm", "10.8.2", "/tmp/herd-test/node/20/bin/npm"),
+        ];
+        let resolved = resolve_installed_version(&[], &[], &companions, "npm", "10.9.2")
+            .unwrap()
+            .expect("exact version resolves");
+        assert_eq!(resolved.1, "10.9.2");
+    }
+
+    /// The ambiguity check spans the whole detected lookup: a
+    /// companion version and a different system version matching
+    /// one prefix are two installed versions, not a precedence
+    /// pick.
+    #[test]
+    fn resolve_companion_prefix_ambiguity_spans_companion_and_system() {
+        let companions = vec![detected_info("npm", "10.9.2", "/tmp/herd-test/node/22/bin/npm")];
+        let detected = vec![detected_info("npm", "10.8.2", "/usr/bin/npm")];
+        let error = resolve_installed_version(&[], &detected, &companions, "npm", "10")
+            .expect_err("prefix 10 matches a companion and a system version");
+        assert!(error.message().contains("10.9.2"), "{}", error.message());
+        assert!(error.message().contains("10.8.2"), "{}", error.message());
     }
 
     /// The live probe runs only the requested runtime's binary:
