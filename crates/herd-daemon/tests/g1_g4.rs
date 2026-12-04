@@ -197,9 +197,25 @@ async fn g1_park_link_list_and_g4_service_lifecycle() {
     // `python3` start on a busy macOS CI runner took longer than
     // 3 s once (run 47313700716), with the process alive the whole
     // time, so the wait was the failure, not the server.
+    // Round 4 PR #35: time each poll so the next failure says
+    // WHERE the ~60 s went. Two stories fit "100 polls, ~60 s"
+    // and they point at different causes: if each `services.list`
+    // RPC takes ~500 ms (worst_rpc), the daemon-side TCP connect
+    // is burning its whole timeout every time; if the RPC is fast
+    // and the 100 ms sleep fires ~500 ms late (worst_sleep), the
+    // single-threaded test runtime is starved and the connect
+    // itself was never the slow part.
     let mut healthy = false;
+    let mut worst_rpc = Duration::ZERO;
+    let mut worst_sleep = Duration::ZERO;
+    let loop_start = std::time::Instant::now();
     for _ in 0..100 {
+        let rpc_start = std::time::Instant::now();
         let listed = client.ok("services.list", json!({})).await;
+        let rpc_elapsed = rpc_start.elapsed();
+        if rpc_elapsed > worst_rpc {
+            worst_rpc = rpc_elapsed;
+        }
         let services = listed["services"].as_array().unwrap();
         let websvc = services.iter().find(|s| s["name"] == "websvc").unwrap();
         assert_eq!(websvc["status"], "running");
@@ -207,18 +223,29 @@ async fn g1_park_link_list_and_g4_service_lifecycle() {
             healthy = true;
             break;
         }
+        let sleep_start = std::time::Instant::now();
         tokio::time::sleep(Duration::from_millis(100)).await;
+        let sleep_elapsed = sleep_start.elapsed();
+        if sleep_elapsed > worst_sleep {
+            worst_sleep = sleep_elapsed;
+        }
     }
+    let loop_elapsed = loop_start.elapsed();
     if !healthy {
         // Round 3 PR #35: two rounds of diagnosis failed for lack
         // of evidence (the child stays "running" while its port
         // never answers). Surface the child's own log, pid, and
-        // last exit code so the next failure explains itself
-        // instead of needing another blind round: a bind error
-        // or traceback in the log proves a spawn problem, the
-        // "Serving HTTP" banner proves it bound (and the connect
-        // path is at fault), an empty log proves it never got
-        // that far.
+        // last exit code so the next failure explains itself.
+        // CORRECTION (round 4): the round-3 comment's three-way
+        // reading was wrong for the banner case. CPython prints
+        // the "Serving HTTP" banner to stdout, which is
+        // block-buffered when redirected to a file: a bound, idle
+        // server leaves a 0-byte log (verified in the sandbox: 0
+        // bytes after 2 s idle, only the stderr request line
+        // appears after a request). So an empty log rules out a
+        // bind traceback (stderr, unbuffered) and served requests
+        // only; it cannot distinguish "never bound" from "bound
+        // and idle". The probes below are what split those two.
         let logs = client.ok("services.logs", json!({"name": "websvc", "lines": 50})).await;
         let listed = client.ok("services.list", json!({})).await;
         let entry = listed["services"]
@@ -228,9 +255,49 @@ async fn g1_park_link_list_and_g4_service_lifecycle() {
             .find(|s| s["name"] == "websvc")
             .cloned()
             .unwrap_or(Value::Null);
+        // Round 4 PR #35: post-mortem probes from the TEST
+        // process, bypassing the daemon's tokio connect path
+        // entirely (blocking std calls on a blocking thread, so
+        // the current-thread test runtime is not stalled). They
+        // sample the port state AFTER the loop, not during it,
+        // but the 2x2 is decisive in the common cases:
+        // connect ok + bind held = something IS listening, so the
+        // daemon's tokio connect/timer path is at fault;
+        // connect refused + bind free = nothing ever bound;
+        // connect timed out + bind held = a listener exists but
+        // the SYN hangs (backlog/filter); connect timed out +
+        // bind free = no listener yet the SYN hangs (filter/race).
+        let (probe_connect, probe_bind) = tokio::task::spawn_blocking(move || {
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+            let connect =
+                match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)) {
+                    Ok(stream) => {
+                        drop(stream);
+                        "ok".to_string()
+                    }
+                    Err(error) => format!("err({error:?})"),
+                };
+            let bind = match std::net::TcpListener::bind(addr) {
+                Ok(listener) => {
+                    drop(listener);
+                    "free".to_string()
+                }
+                Err(error) => format!("held({error:?})"),
+            };
+            (connect, bind)
+        })
+        .await
+        .unwrap();
         panic!(
-            "python http.server never became healthy; pid={} last_exit_code={} log={:?}",
-            entry["pid"], entry["last_exit_code"], logs["lines"]
+            "python http.server never became healthy; pid={} last_exit_code={} log={:?} loop={:?} worst_rpc={:?} worst_sleep={:?} probe_connect={} probe_bind={}",
+            entry["pid"],
+            entry["last_exit_code"],
+            logs["lines"],
+            loop_elapsed,
+            worst_rpc,
+            worst_sleep,
+            probe_connect,
+            probe_bind
         );
     }
     assert_eq!(client.err_code("services.remove", json!({"name": "websvc"})).await, -32602);
