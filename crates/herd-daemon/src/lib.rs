@@ -17,9 +17,10 @@ use proxy::ProxyHandle;
 use runtimes::{
     InstallAction, InstallEnv, ResolveError, RuntimeInfo, SOURCE_SYSTEM_MANAGER,
     bin_dir_for_install, binary_path_for_install, detect_runtimes, detect_runtimes_in,
-    find_program, herd_bin_dirs, herd_search_dirs, install_plan, known_runtime,
-    known_runtime_names, path_dirs, query_toolchain_version, report_installed_version,
-    resolve_installed_version, resolve_runtime_for_project, runtimes_root,
+    detect_runtimes_in_each, find_program, herd_bin_dirs, herd_search_dirs, install_plan,
+    known_runtime, known_runtime_names, path_dirs, query_toolchain_version,
+    report_installed_version, resolve_installed_version, resolve_runtime_for_project,
+    runtimes_root,
 };
 use serde_json::{Value, json};
 #[cfg(test)]
@@ -322,9 +323,106 @@ async fn detect_runtimes_path_only() -> Vec<RuntimeInfo> {
 /// PATH-only list alone.
 async fn detect_runtimes_companions(state: &DaemonState) -> Vec<RuntimeInfo> {
     let installs = state.store.read().await.state.runtime_installs.clone();
-    tokio::task::spawn_blocking(move || detect_runtimes_in(&herd_bin_dirs(&installs)))
+    // Each bin dir separately: `detect_runtimes_in` keeps only the
+    // first binary per name across all dirs, so an npm in an older
+    // Node archive would never appear next to the npm in the
+    // newest one.
+    tokio::task::spawn_blocking(move || detect_runtimes_in_each(&herd_bin_dirs(&installs)))
         .await
         .unwrap_or_default()
+}
+
+/// If a pin or default for a runtime other than `install.runtime`
+/// would stop resolving when `install` is removed, return a message
+/// saying so. A companion binary (npm inside a Herd Node archive)
+/// has no registry row of its own, so the same-runtime pin/default
+/// guard in `runtimes.uninstall` cannot see the dependency; removing
+/// the directory would break the pin or default the way removing a
+/// pinned version would. A pin/default that still resolves without
+/// this install (the same companion version in another archive, or
+/// on PATH) does not block, and one that is already broken does not
+/// block either: removing the directory makes neither worse.
+fn companion_dependency_blocks_removal(
+    installs: &[RuntimeInstall],
+    defaults: &[RuntimeDefault],
+    pins: &[RuntimePin],
+    detected: &[RuntimeInfo],
+    companions: &[RuntimeInfo],
+    install: &RuntimeInstall,
+) -> Option<String> {
+    let bin_dir = bin_dir_for_install(&install.source, &install.runtime, Path::new(&install.path));
+    // Resolution without this install: its row is gone, and so are
+    // the companion entries from its bin dir.
+    let installs_left: Vec<RuntimeInstall> = installs
+        .iter()
+        .filter(|row| !(row.runtime == install.runtime && row.version == install.version))
+        .cloned()
+        .collect();
+    let companions_left: Vec<RuntimeInfo> = companions
+        .iter()
+        .filter(|info| {
+            info.path
+                .as_deref()
+                .map(|path| Path::new(path).parent() != Some(bin_dir.as_path()))
+                .unwrap_or(true)
+        })
+        .cloned()
+        .collect();
+    for pin in pins.iter().filter(|pin| pin.runtime != install.runtime) {
+        let current = resolve_runtime_for_project(
+            installs,
+            defaults,
+            Some(pin),
+            detected,
+            companions,
+            &pin.runtime,
+        );
+        if let Ok(current) = current
+            && current.binary.parent() == Some(bin_dir.as_path())
+            && resolve_runtime_for_project(
+                &installs_left,
+                defaults,
+                Some(pin),
+                detected,
+                &companions_left,
+                &pin.runtime,
+            )
+            .is_err()
+        {
+            return Some(format!(
+                "version {} of {} is needed by the pin for project {} ({}), which resolves to a companion binary in this install's directory; clear the pin with `projects.clear_runtime` first",
+                install.version, install.runtime, pin.path, pin.runtime
+            ));
+        }
+    }
+    for default in defaults.iter().filter(|default| default.runtime != install.runtime) {
+        let current = resolve_runtime_for_project(
+            installs,
+            defaults,
+            None,
+            detected,
+            companions,
+            &default.runtime,
+        );
+        if let Ok(current) = current
+            && current.binary.parent() == Some(bin_dir.as_path())
+            && resolve_runtime_for_project(
+                &installs_left,
+                defaults,
+                None,
+                detected,
+                &companions_left,
+                &default.runtime,
+            )
+            .is_err()
+        {
+            return Some(format!(
+                "version {} of {} is needed by the global default for {} ({}); clear the default with `runtimes.use` first",
+                install.version, install.runtime, default.runtime, default.version
+            ));
+        }
+    }
+    None
 }
 
 /// Record a finished install in the registry. On a registry-save
@@ -1232,6 +1330,43 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                         ),
                     );
                 }
+            }
+            // A pin or default for another runtime can still
+            // depend on this install through a companion binary
+            // (npm inside a Node archive): the same-runtime guard
+            // above cannot see it. Refuse while the removal would
+            // break that pin or default. No probing when no other
+            // runtime has a pin or default at all.
+            let companion_block = {
+                let store = state.store.read().await;
+                let has_other_ref =
+                    store.state.runtime_pins.iter().any(|pin| pin.runtime != runtime)
+                        || store
+                            .state
+                            .runtime_defaults
+                            .iter()
+                            .any(|default| default.runtime != runtime);
+                if !has_other_ref {
+                    None
+                } else {
+                    let installs = store.state.runtime_installs.clone();
+                    let pins = store.state.runtime_pins.clone();
+                    let defaults = store.state.runtime_defaults.clone();
+                    drop(store);
+                    let detected = detect_runtimes_path_only().await;
+                    let companions = detect_runtimes_companions(&state).await;
+                    companion_dependency_blocks_removal(
+                        &installs,
+                        &defaults,
+                        &pins,
+                        &detected,
+                        &companions,
+                        &install,
+                    )
+                }
+            };
+            if let Some(reason) = companion_block {
+                return invalid_params(request.id, reason);
             }
             // System-manager installs belong to the OS package
             // manager: the daemon removes only its row, never the
@@ -2983,6 +3118,126 @@ mod tests {
         assert!(
             store.runtime_install("node", "22.23.5").is_none(),
             "no row must be recorded for a missing directory"
+        );
+    }
+
+    fn companion_node_install(version: &str) -> RuntimeInstall {
+        RuntimeInstall {
+            runtime: "node".to_string(),
+            version: version.to_string(),
+            path: format!("/tmp/herd-test/node/{version}"),
+            source: crate::runtimes::SOURCE_NODE_ARCHIVE.to_string(),
+            installed_at: 1_700_000_000,
+        }
+    }
+
+    fn companion_npm_in(node: &RuntimeInstall, version: &str) -> RuntimeInfo {
+        let bin = bin_dir_for_install(&node.source, &node.runtime, Path::new(&node.path));
+        RuntimeInfo {
+            name: "npm".to_string(),
+            display: "npm".to_string(),
+            binary: "npm".to_string(),
+            path: Some(bin.join("npm").to_string_lossy().into_owned()),
+            version: version.to_string(),
+        }
+    }
+
+    fn companion_pin(runtime: &str, version: &str) -> RuntimePin {
+        RuntimePin {
+            path: "/srv/web".to_string(),
+            runtime: runtime.to_string(),
+            version: Some(version.to_string()),
+        }
+    }
+
+    #[test]
+    fn companion_pin_blocks_removal_of_its_node_archive() {
+        let node22 = companion_node_install("22.23.5");
+        let installs = vec![node22.clone()];
+        let companions = vec![companion_npm_in(&node22, "10.9.2")];
+        let pins = vec![companion_pin("npm", "10.9.2")];
+        let reason =
+            companion_dependency_blocks_removal(&installs, &[], &pins, &[], &companions, &node22)
+                .expect("the pin depends on this archive");
+        assert!(reason.contains("/srv/web"), "{reason}");
+        assert!(reason.contains("clear the pin"), "{reason}");
+    }
+
+    #[test]
+    fn companion_pin_does_not_block_when_another_archive_provides_it() {
+        let node22 = companion_node_install("22.23.5");
+        let node20 = companion_node_install("20.18.1");
+        let installs = vec![node22.clone(), node20.clone()];
+        let companions =
+            vec![companion_npm_in(&node22, "10.9.2"), companion_npm_in(&node20, "10.9.2")];
+        let pins = vec![companion_pin("npm", "10.9.2")];
+        assert!(
+            companion_dependency_blocks_removal(&installs, &[], &pins, &[], &companions, &node22)
+                .is_none(),
+            "the pin still resolves through the other archive"
+        );
+    }
+
+    #[test]
+    fn companion_pin_on_path_only_does_not_block_removal() {
+        let node22 = companion_node_install("22.23.5");
+        let installs = vec![node22.clone()];
+        let detected = vec![RuntimeInfo {
+            name: "npm".to_string(),
+            display: "npm".to_string(),
+            binary: "npm".to_string(),
+            path: Some("/usr/bin/npm".to_string()),
+            version: "10.9.2".to_string(),
+        }];
+        let pins = vec![companion_pin("npm", "10.9.2")];
+        assert!(
+            companion_dependency_blocks_removal(&installs, &[], &pins, &detected, &[], &node22)
+                .is_none(),
+            "the pin resolves on PATH, not into this archive"
+        );
+    }
+
+    #[test]
+    fn companion_default_blocks_removal_of_its_node_archive() {
+        let node22 = companion_node_install("22.23.5");
+        let installs = vec![node22.clone()];
+        let companions = vec![companion_npm_in(&node22, "10.9.2")];
+        let defaults =
+            vec![RuntimeDefault { runtime: "npm".to_string(), version: "10".to_string() }];
+        let reason = companion_dependency_blocks_removal(
+            &installs,
+            &defaults,
+            &[],
+            &[],
+            &companions,
+            &node22,
+        )
+        .expect("the default depends on this archive");
+        assert!(reason.contains("global default for npm"), "{reason}");
+        assert!(reason.contains("clear the default"), "{reason}");
+    }
+
+    #[test]
+    fn same_runtime_pin_is_ignored_by_the_companion_guard() {
+        let node22 = companion_node_install("22.23.5");
+        let installs = vec![node22.clone()];
+        let pins = vec![companion_pin("node", "22.23.5")];
+        assert!(
+            companion_dependency_blocks_removal(&installs, &[], &pins, &[], &[], &node22).is_none(),
+            "the same-runtime guard handles this pin, not the companion guard"
+        );
+    }
+
+    #[test]
+    fn already_broken_companion_pin_does_not_block_removal() {
+        let node22 = companion_node_install("22.23.5");
+        let installs = vec![node22.clone()];
+        let companions = vec![companion_npm_in(&node22, "10.8.2")];
+        let pins = vec![companion_pin("npm", "10.9.2")];
+        assert!(
+            companion_dependency_blocks_removal(&installs, &[], &pins, &[], &companions, &node22)
+                .is_none(),
+            "the pin resolves nowhere already, so removal makes nothing worse"
         );
     }
 }

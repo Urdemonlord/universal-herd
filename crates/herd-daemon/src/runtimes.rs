@@ -506,6 +506,20 @@ pub fn detect_runtimes_in(search_dirs: &[PathBuf]) -> Vec<RuntimeInfo> {
     found
 }
 
+/// Detect runtimes in each directory separately and combine the
+/// results. `detect_runtimes_in` keeps only the first binary per
+/// name across all its dirs (the first dir wins), so with several
+/// registered bin dirs an npm in an older Node archive would never
+/// appear next to the npm in the newest one. Companions need every
+/// version, because a pin names one.
+pub fn detect_runtimes_in_each(search_dirs: &[PathBuf]) -> Vec<RuntimeInfo> {
+    let mut found = Vec::new();
+    for dir in search_dirs {
+        found.extend(detect_runtimes_in(std::slice::from_ref(dir)));
+    }
+    found
+}
+
 pub fn detect_runtimes() -> Vec<RuntimeInfo> {
     detect_runtimes_in(&path_dirs())
 }
@@ -2279,5 +2293,40 @@ mod tests {
         let live = live_system_manager_version(&row, "php").unwrap();
         assert_eq!(live, "8.3.37");
         assert!(!marker.exists(), "the probe must not execute other runtimes");
+    }
+
+    /// Each registered bin dir is detected separately: with npm
+    /// 10.9.2 in one Node archive and npm 10.8.2 in another, both
+    /// versions appear in the combined result. `detect_runtimes_in`
+    /// over both dirs at once keeps only the first npm per name.
+    #[test]
+    #[cfg(unix)]
+    fn detect_runtimes_in_each_keeps_every_bin_dir_version() {
+        use std::os::unix::fs::PermissionsExt;
+        let guard = TempDirGuard::new("herd-detect-each-dir");
+        let dir = guard.path();
+        let first = dir.join("first");
+        let second = dir.join("second");
+        for (bin_dir, version) in [(&first, "10.9.2"), (&second, "10.8.2")] {
+            fs::create_dir_all(bin_dir).unwrap();
+            let npm = bin_dir.join("npm");
+            fs::write(&npm, format!("#!/bin/sh\necho {version}\n")).unwrap();
+            fs::set_permissions(&npm, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let each = detect_runtimes_in_each(&[first.clone(), second.clone()]);
+        let versions: Vec<&str> = each
+            .iter()
+            .filter(|info| info.name == "npm")
+            .map(|info| info.version.as_str())
+            .collect();
+        assert_eq!(versions, vec!["10.9.2", "10.8.2"]);
+        // The combined call keeps only the first dir's npm.
+        let combined = detect_runtimes_in(&[first, second]);
+        let versions: Vec<&str> = combined
+            .iter()
+            .filter(|info| info.name == "npm")
+            .map(|info| info.version.as_str())
+            .collect();
+        assert_eq!(versions, vec!["10.9.2"]);
     }
 }
