@@ -1717,6 +1717,18 @@ pub fn read_pending_install(
     serde_json::from_str(&body).ok()
 }
 
+/// Whether a pending marker file exists for this install,
+/// regardless of whether it parses. Existence is the provenance
+/// signal: herd is the only writer of this file and it writes
+/// atomically (temp file + rename), so a file at this path proves
+/// herd's own flow owns the directory even if the content was
+/// damaged afterwards. Parseability is only needed where the
+/// marker's content is read (`read_pending_install`,
+/// `read_pending_installs`).
+pub fn pending_marker_exists(config_dir: &Path, runtime: &str, version: &str) -> bool {
+    pending_marker_path(config_dir, runtime, version).is_file()
+}
+
 /// All pending markers, skipping ones that do not parse. Only
 /// canonical `.json` files are read: a crash after writing the
 /// temp file leaves a `.tmp` with valid JSON, and treating it as

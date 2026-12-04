@@ -529,9 +529,18 @@ async fn record_installed(
         // rename, a #25 adoption requires it — and only then is
         // removal the right cleanup on a failed save. Without a
         // marker, keep the directory; the retry re-adopts it.
-        if install::read_pending_install(state.config_dir(), &installed.runtime, &installed.version)
-            .is_none()
-        {
+        // Round 3 PR #35: the signal is the marker FILE's
+        // existence, not whether it parses. Herd is the only
+        // writer and it writes atomically (temp + rename), so an
+        // existing file proves herd ownership even if the content
+        // was damaged afterwards; with parseability as the
+        // signal, a damaged marker would make every retry return
+        // "kept" and the install could never complete.
+        if !install::pending_marker_exists(
+            state.config_dir(),
+            &installed.runtime,
+            &installed.version,
+        ) {
             return Err(format!(
                 "installed {} {} but could not record it in the registry: {error}; the existing install at {dir_display} was kept because it predates herd's install markers (no pending marker); retry `runtimes.install` to adopt it again",
                 installed.runtime, installed.version
@@ -3463,6 +3472,36 @@ mod tests {
         assert!(err.contains("kept"), "{err}");
         assert!(err.contains(&install_dir.display().to_string()), "{err}");
         assert!(php_ini.exists(), "an adopted install must survive a failed save");
+    }
+
+    /// Round 3 PR #35: a marker file that exists but does not
+    /// parse is still proof of herd ownership (herd is the only
+    /// writer, and it writes atomically), so a failed registry
+    /// save must remove the directory instead of keeping it
+    /// forever: with parseability as the signal, every retry
+    /// would return "kept" and the install could never complete.
+    #[tokio::test]
+    async fn record_installed_removes_files_on_save_failure_with_corrupt_marker() {
+        let dir = TempDirGuard::new("record-corrupt-marker");
+        let state = DaemonState::load(dir.path()).unwrap();
+        let install_dir = dir.path().join("runtimes").join("php").join("8.3.37");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::write(install_dir.join("php"), b"fake").unwrap();
+        // A marker file with damaged content: herd's atomic writer
+        // can never produce this, only outside damage can.
+        let marker_dir = dir.path().join("runtimes").join(".pending");
+        fs::create_dir_all(&marker_dir).unwrap();
+        fs::write(marker_dir.join("php-8.3.37.json"), b"{not json").unwrap();
+        break_state_db(dir.path());
+        let installed = install::Installed {
+            runtime: "php".to_string(),
+            version: "8.3.37".to_string(),
+            path: install_dir.clone(),
+            source: crate::runtimes::SOURCE_PHP_ZIP,
+        };
+        let err = record_installed(&state, installed).await.unwrap_err();
+        assert!(err.contains("was removed"), "{err}");
+        assert!(!install_dir.exists(), "a damaged marker still proves herd ownership");
     }
 
     #[tokio::test]

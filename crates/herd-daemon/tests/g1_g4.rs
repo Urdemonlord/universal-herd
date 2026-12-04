@@ -209,7 +209,30 @@ async fn g1_park_link_list_and_g4_service_lifecycle() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(healthy, "python http.server never became healthy");
+    if !healthy {
+        // Round 3 PR #35: two rounds of diagnosis failed for lack
+        // of evidence (the child stays "running" while its port
+        // never answers). Surface the child's own log, pid, and
+        // last exit code so the next failure explains itself
+        // instead of needing another blind round: a bind error
+        // or traceback in the log proves a spawn problem, the
+        // "Serving HTTP" banner proves it bound (and the connect
+        // path is at fault), an empty log proves it never got
+        // that far.
+        let logs = client.ok("services.logs", json!({"name": "websvc", "lines": 50})).await;
+        let listed = client.ok("services.list", json!({})).await;
+        let entry = listed["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "websvc")
+            .cloned()
+            .unwrap_or(Value::Null);
+        panic!(
+            "python http.server never became healthy; pid={} last_exit_code={} log={:?}",
+            entry["pid"], entry["last_exit_code"], logs["lines"]
+        );
+    }
     assert_eq!(client.err_code("services.remove", json!({"name": "websvc"})).await, -32602);
 
     // Logs: a service that prints on start leaves the line in its log.
