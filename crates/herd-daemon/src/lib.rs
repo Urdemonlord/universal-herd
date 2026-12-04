@@ -10,21 +10,24 @@ use dns::DnsHandle;
 use herd_core::{ProjectCandidate, detect_project, scan_projects};
 use herd_protocol::{PROTOCOL_VERSION, Request, Response};
 use install::{
-    InstallUrls, RustlsHttpClient, install_node, install_php_system, install_php_windows,
+    InstallUrls, RustlsHttpClient, clear_pending_install, install_node, install_php_system,
+    install_php_windows, reconcile_pending_installs,
 };
 use proxy::ProxyHandle;
 use runtimes::{
-    InstallAction, InstallEnv, RuntimeInfo, SOURCE_SYSTEM_MANAGER, bin_dir_for_install,
-    binary_path_for_install, detect_runtimes_in, find_program, herd_search_dirs, install_plan,
+    InstallAction, InstallEnv, ResolveError, RuntimeInfo, SOURCE_SYSTEM_MANAGER,
+    bin_dir_for_install, binary_path_for_install, detect_runtimes, detect_runtimes_in,
+    detect_runtimes_in_each, find_program, herd_bin_dirs, herd_search_dirs, install_plan,
     known_runtime, known_runtime_names, path_dirs, query_toolchain_version,
-    report_installed_version, runtimes_root,
+    report_installed_version, resolve_installed_version, resolve_runtime_for_project,
+    runtimes_root,
 };
 use serde_json::{Value, json};
 #[cfg(test)]
 use state::Link;
 use state::{
-    DomainCert, RuntimeInstall, RuntimePin, ServiceDef, State, StateError, StateStore, auto_domain,
-    catalog_default, normalize_domain, validate_service_name,
+    DomainCert, RuntimeDefault, RuntimeInstall, RuntimePin, ServiceDef, State, StateError,
+    StateStore, auto_domain, catalog_default, normalize_domain, validate_service_name,
 };
 use std::{
     fs, io,
@@ -131,7 +134,9 @@ pub struct DaemonState {
     /// Serializes runtime operations (PR-A): `projects.set_runtime`
     /// and `runtimes.uninstall` both take this lock and hold it
     /// through the whole handler, so a pin cannot commit after
-    /// the uninstall check but before the removal. Lock order:
+    /// the uninstall check but before the removal. `runtimes.use`
+    /// (PR-B) takes it too, so a default cannot be set for a
+    /// version an uninstall is removing. Lock order:
     /// this lock before any store lock, never the reverse, and
     /// no other handler takes it. Holding it across the
     /// `spawn_blocking` removal is safe: the blocking closure
@@ -159,7 +164,13 @@ impl DaemonState {
         // drops and the lock is released.
         fs::create_dir_all(dir).map_err(StateError::Io)?;
         let daemon_lock = state::acquire_daemon_lock(dir)?;
-        let store = StateStore::load(dir)?;
+        let mut store = StateStore::load(dir)?;
+        // Finding #25 (PR-B): adopt orphaned archive installs
+        // (a crash between the rename and the registry row) and
+        // drop stale markers. Best-effort: a failed reconcile
+        // leaves the marker for the next startup and never fails
+        // daemon startup.
+        reconcile_pending_installs(dir, &mut store);
         let supervisor = Supervisor::new(dir.join("logs")).map_err(StateError::Io)?;
         Ok(Arc::new(Self {
             store: RwLock::new(store),
@@ -242,6 +253,15 @@ fn internal_error(id: Value, message: impl Into<String>) -> Response {
     Response::error(id, -32010, message)
 }
 
+/// Map a resolution failure to its JSON-RPC code: a caller error
+/// is -32602, broken daemon state is -32010.
+fn resolve_error(id: Value, error: ResolveError) -> Response {
+    match error {
+        ResolveError::Invalid(message) => invalid_params(id, message),
+        ResolveError::Internal(message) => internal_error(id, message),
+    }
+}
+
 /// Map a state error to its JSON-RPC code: bad input is -32602, IO and
 /// anything else is -32010.
 fn state_error(id: Value, error: StateError) -> Response {
@@ -285,6 +305,130 @@ async fn detect_runtimes_herd_aware(state: &DaemonState) -> Vec<RuntimeInfo> {
         .unwrap_or_default()
 }
 
+/// Detect runtimes from PATH only, without Herd installs
+/// prepended. Used by `runtimes.which` and `runtimes.use`, so the
+/// system step of §4.4 sees the real system versions instead of a
+/// Herd install shadowing them.
+async fn detect_runtimes_path_only() -> Vec<RuntimeInfo> {
+    tokio::task::spawn_blocking(detect_runtimes).await.unwrap_or_default()
+}
+
+/// Detect companion binaries in registered Herd bin dirs only,
+/// without PATH: npm inside a Herd Node archive has no registry
+/// row of its own, so it is invisible to PATH-only detection.
+/// Used by `runtimes.which` and `runtimes.use` alongside the
+/// PATH-only list, so an explicit pin or default naming a
+/// companion binary resolves even when that binary is absent
+/// from PATH. The system step (§4.4 step 4) still uses the
+/// PATH-only list alone.
+async fn detect_runtimes_companions(state: &DaemonState) -> Vec<RuntimeInfo> {
+    let installs = state.store.read().await.state.runtime_installs.clone();
+    // Each bin dir separately: `detect_runtimes_in` keeps only the
+    // first binary per name across all dirs, so an npm in an older
+    // Node archive would never appear next to the npm in the
+    // newest one.
+    tokio::task::spawn_blocking(move || detect_runtimes_in_each(&herd_bin_dirs(&installs)))
+        .await
+        .unwrap_or_default()
+}
+
+/// If a pin or default for a runtime other than `install.runtime`
+/// would stop resolving when `install` is removed, return a message
+/// saying so. A companion binary (npm inside a Herd Node archive)
+/// has no registry row of its own, so the same-runtime pin/default
+/// guard in `runtimes.uninstall` cannot see the dependency; removing
+/// the directory would break the pin or default the way removing a
+/// pinned version would. A pin/default that still resolves without
+/// this install (the same companion version in another archive, or
+/// on PATH) does not block, and one that is already broken does not
+/// block either: removing the directory makes neither worse.
+fn companion_dependency_blocks_removal(
+    installs: &[RuntimeInstall],
+    defaults: &[RuntimeDefault],
+    pins: &[RuntimePin],
+    detected: &[RuntimeInfo],
+    companions: &[RuntimeInfo],
+    install: &RuntimeInstall,
+) -> Option<String> {
+    let bin_dir = bin_dir_for_install(&install.source, &install.runtime, Path::new(&install.path));
+    // An entry pointing into the directory being removed does not
+    // survive the removal, in either list: the simulated resolution
+    // below must not count it, or a bin dir that is on PATH would
+    // make the guard pass while the binary it points at is deleted.
+    let outside_removed_dir = |info: &RuntimeInfo| {
+        info.path
+            .as_deref()
+            .map(|path| Path::new(path).parent() != Some(bin_dir.as_path()))
+            .unwrap_or(true)
+    };
+    // Resolution without this install: its row is gone, and so are
+    // the companion and PATH entries from its bin dir.
+    let installs_left: Vec<RuntimeInstall> = installs
+        .iter()
+        .filter(|row| !(row.runtime == install.runtime && row.version == install.version))
+        .cloned()
+        .collect();
+    let companions_left: Vec<RuntimeInfo> =
+        companions.iter().filter(|info| outside_removed_dir(info)).cloned().collect();
+    let detected_left: Vec<RuntimeInfo> =
+        detected.iter().filter(|info| outside_removed_dir(info)).cloned().collect();
+    for pin in pins.iter().filter(|pin| pin.runtime != install.runtime) {
+        let current = resolve_runtime_for_project(
+            installs,
+            defaults,
+            Some(pin),
+            detected,
+            companions,
+            &pin.runtime,
+        );
+        if let Ok(current) = current
+            && current.binary.parent() == Some(bin_dir.as_path())
+            && resolve_runtime_for_project(
+                &installs_left,
+                defaults,
+                Some(pin),
+                &detected_left,
+                &companions_left,
+                &pin.runtime,
+            )
+            .is_err()
+        {
+            return Some(format!(
+                "version {} of {} is needed by the pin for project {} ({}), which resolves to a companion binary in this install's directory; clear the pin with `projects.clear_runtime` first",
+                install.version, install.runtime, pin.path, pin.runtime
+            ));
+        }
+    }
+    for default in defaults.iter().filter(|default| default.runtime != install.runtime) {
+        let current = resolve_runtime_for_project(
+            installs,
+            defaults,
+            None,
+            detected,
+            companions,
+            &default.runtime,
+        );
+        if let Ok(current) = current
+            && current.binary.parent() == Some(bin_dir.as_path())
+            && resolve_runtime_for_project(
+                &installs_left,
+                defaults,
+                None,
+                &detected_left,
+                &companions_left,
+                &default.runtime,
+            )
+            .is_err()
+        {
+            return Some(format!(
+                "version {} of {} is needed by the global default for {} ({}); clear the default with `runtimes.use` first",
+                install.version, install.runtime, default.runtime, default.version
+            ));
+        }
+    }
+    None
+}
+
 /// Record a finished install in the registry. On a registry-save
 /// failure the installed directory is removed again, so the row
 /// and the files never disagree: a caller told the install failed
@@ -295,7 +439,12 @@ async fn detect_runtimes_herd_aware(state: &DaemonState) -> Vec<RuntimeInfo> {
 /// and deleting that would remove files the daemon did not
 /// install. A failed removal is reported, not discarded: the
 /// error names the path that is still there and what to do with
-/// it before retrying.
+/// it before retrying. Two concurrent installs for the same
+/// version cannot leave a row pointing at deleted files: the
+/// store write lock is held from the row save through the
+/// removal below, so a second install cannot save its row while
+/// this cleanup runs, and a row is only saved while its
+/// directory still exists (checked below, under the same lock).
 async fn record_installed(
     state: &DaemonState,
     installed: install::Installed,
@@ -311,19 +460,62 @@ async fn record_installed(
             .unwrap_or(0),
     };
     let mut store = state.store.write().await;
+    // A concurrent install for the same version may be cleaning
+    // up this directory after its own registry-save failure:
+    // refuse to record a row whose files are gone, instead of
+    // leaving a registry row that points at nothing. Checked
+    // under the store lock, so it cannot race with the cleanup
+    // below, which holds the same lock while it removes the
+    // directory.
+    if !installed.path.exists() {
+        return Err(format!(
+            "installed {} {} but its directory {} is no longer there; retry `runtimes.install`",
+            installed.runtime,
+            installed.version,
+            installed.path.display()
+        ));
+    }
     if let Err(error) = store.apply(|s| s.set_runtime_install(row)) {
         let dir = installed.path.clone();
         let dir_display = dir.display().to_string();
-        drop(store);
+        // A retry of an already-registered version (finding #25
+        // adoption with a leftover marker) must not delete the
+        // registered files when the save fails: the row is still
+        // there, so the directory belongs to a recorded install.
+        // `apply` rolled the in-memory state back, so the row
+        // below is the pre-existing one.
+        let already_registered =
+            store.runtime_install(&installed.runtime, &installed.version).is_some();
+        // No `drop(store)` here: the lock is held across the
+        // removal below, so the check above and the removal are
+        // one critical section. A concurrent install for the
+        // same version cannot save its row in between (its
+        // `record_installed` blocks on this lock), and when it
+        // runs afterwards the directory check above refuses a
+        // row for the removed files.
         if installed.source == SOURCE_SYSTEM_MANAGER {
             return Err(format!(
                 "installed {} {} but could not record it in the registry: {error}; the package-manager files were kept at {dir_display} (remove them by hand, or leave them: the install is not recorded, so a retry reinstalls them)",
                 installed.runtime, installed.version
             ));
         }
+        if already_registered {
+            return Err(format!(
+                "installed {} {} but could not record it in the registry: {error}; the existing install at {dir_display} was kept because it is already registered",
+                installed.runtime, installed.version
+            ));
+        }
         let removal = tokio::task::spawn_blocking(move || fs::remove_dir_all(&dir)).await;
+        // The directory is gone (or the removal failed); the
+        // lock can go before the marker cleanup below, which
+        // only touches a file next to the removed directory.
+        drop(store);
         match removal {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => {
+                // The directory is gone, so nothing is left to
+                // adopt: drop the pending marker too.
+                clear_pending_install(state.config_dir(), &installed.runtime, &installed.version);
+            }
             Ok(Err(io_error)) => {
                 return Err(format!(
                     "installed {} {} but could not record it in the registry: {error}; the install directory {dir_display} could not be removed ({io_error}); remove it by hand before retrying `runtimes.install`, or the retry reports \"already installed\"",
@@ -342,6 +534,8 @@ async fn record_installed(
             installed.runtime, installed.version
         ));
     }
+    // The row is durable: the pending marker's job is done.
+    clear_pending_install(state.config_dir(), &installed.runtime, &installed.version);
     Ok(installed)
 }
 
@@ -1113,8 +1307,24 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                         ),
                     );
                 }
+                // A minor default ("22") protects the patch it
+                // resolves to: the unique installed version of
+                // that line. It protects nothing when the line is
+                // ambiguous (two patches): the default is already
+                // broken there, and blocking the uninstall would
+                // trap the repair (uninstall one patch).
+                let default_uses = |default: &RuntimeDefault, version: &str| {
+                    default.version == version
+                        || version.starts_with(&format!("{}.", default.version))
+                };
                 if let Some(default) = store.state.runtime_defaults.iter().find(|default| {
-                    default.runtime == runtime && default.version == install.version
+                    default.runtime == runtime
+                        && default_uses(default, &install.version)
+                        && !store.state.runtime_installs.iter().any(|other| {
+                            other.runtime == runtime
+                                && other.version != install.version
+                                && default_uses(default, &other.version)
+                        })
                 }) {
                     return invalid_params(
                         request.id,
@@ -1124,6 +1334,43 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                         ),
                     );
                 }
+            }
+            // A pin or default for another runtime can still
+            // depend on this install through a companion binary
+            // (npm inside a Node archive): the same-runtime guard
+            // above cannot see it. Refuse while the removal would
+            // break that pin or default. No probing when no other
+            // runtime has a pin or default at all.
+            let companion_block = {
+                let store = state.store.read().await;
+                let has_other_ref =
+                    store.state.runtime_pins.iter().any(|pin| pin.runtime != runtime)
+                        || store
+                            .state
+                            .runtime_defaults
+                            .iter()
+                            .any(|default| default.runtime != runtime);
+                if !has_other_ref {
+                    None
+                } else {
+                    let installs = store.state.runtime_installs.clone();
+                    let pins = store.state.runtime_pins.clone();
+                    let defaults = store.state.runtime_defaults.clone();
+                    drop(store);
+                    let detected = detect_runtimes_path_only().await;
+                    let companions = detect_runtimes_companions(&state).await;
+                    companion_dependency_blocks_removal(
+                        &installs,
+                        &defaults,
+                        &pins,
+                        &detected,
+                        &companions,
+                        &install,
+                    )
+                }
+            };
+            if let Some(reason) = companion_block {
+                return invalid_params(request.id, reason);
             }
             // System-manager installs belong to the OS package
             // manager: the daemon removes only its row, never the
@@ -1174,6 +1421,184 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     json!({"runtime": runtime, "version": install.version, "uninstalled": true, "files_kept": files_kept}),
                 ),
                 Err(error) => state_error(request.id, error),
+            }
+        }
+        "runtimes.use" => {
+            let runtime = match required_str(&request, "runtime") {
+                Ok(runtime) => runtime.to_string(),
+                Err(response) => return response,
+            };
+            if known_runtime(&runtime).is_none() {
+                return invalid_params(
+                    request.id,
+                    format!(
+                        "unknown runtime {runtime:?}; known runtimes: {}",
+                        known_runtime_names().join(", ")
+                    ),
+                );
+            }
+            let version = match optional_version_param(&request) {
+                Ok(version) => version,
+                Err(response) => return response,
+            };
+            // One runtime-operation lock for the whole handler
+            // (see the `runtimes` field): a default cannot be set
+            // for a version an uninstall is removing.
+            let _runtime_lock = state.runtimes.lock().await;
+            match version {
+                Some(wanted) => {
+                    // The default must name an installed version:
+                    // a default pointing at nothing would fail
+                    // every later resolution instead of failing
+                    // here, clearly. The stored string is verbatim
+                    // ("8.4"); it resolves at resolve-time.
+                    let installs = {
+                        let store = state.store.read().await;
+                        store.state.runtime_installs.clone()
+                    };
+                    // PATH-only: a Herd install must not shadow
+                    // the system version this validation is about.
+                    // Companions (binaries in registered bin
+                    // dirs, e.g. npm inside a Herd Node archive)
+                    // are consulted too, so a default naming one
+                    // is not rejected as not installed.
+                    let detected = detect_runtimes_path_only().await;
+                    let companions = detect_runtimes_companions(&state).await;
+                    // Resolve on a blocking thread: for a
+                    // system-manager row the probe runs the
+                    // binary, and a Tokio worker must not block
+                    // on a child process.
+                    let runtime_for_resolve = runtime.clone();
+                    let wanted_for_resolve = wanted.clone();
+                    let resolved = tokio::task::spawn_blocking(move || {
+                        resolve_installed_version(
+                            &installs,
+                            &detected,
+                            &companions,
+                            &runtime_for_resolve,
+                            &wanted_for_resolve,
+                        )
+                    })
+                    .await;
+                    let resolved = match resolved {
+                        Ok(resolved) => resolved,
+                        Err(error) => {
+                            return internal_error(
+                                request.id,
+                                format!("resolve task failed: {error}"),
+                            );
+                        }
+                    };
+                    match resolved {
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            return invalid_params(
+                                request.id,
+                                format!(
+                                    "version {wanted:?} of {runtime} is not installed; install it with `runtimes.install`"
+                                ),
+                            );
+                        }
+                        Err(error) => return resolve_error(request.id, error),
+                    }
+                    let mut store = state.store.write().await;
+                    match store.apply(|s| {
+                        s.set_runtime_default(RuntimeDefault {
+                            runtime: runtime.clone(),
+                            version: wanted.clone(),
+                        })
+                    }) {
+                        Ok(()) => Response::success(
+                            request.id,
+                            json!({"runtime": runtime, "version": wanted}),
+                        ),
+                        Err(error) => state_error(request.id, error),
+                    }
+                }
+                None => {
+                    let mut store = state.store.write().await;
+                    match store.apply(|s| s.clear_runtime_default(&runtime)) {
+                        Ok(()) => Response::success(
+                            request.id,
+                            json!({"runtime": runtime, "version": Value::Null}),
+                        ),
+                        Err(error) => state_error(request.id, error),
+                    }
+                }
+            }
+        }
+        "runtimes.which" => {
+            let path = match canonical_dir(&request, "path") {
+                Ok(path) => path,
+                Err(response) => return response,
+            };
+            let runtime = match required_str(&request, "runtime") {
+                Ok(runtime) => runtime.to_string(),
+                Err(response) => return response,
+            };
+            if known_runtime(&runtime).is_none() {
+                return invalid_params(
+                    request.id,
+                    format!(
+                        "unknown runtime {runtime:?}; known runtimes: {}",
+                        known_runtime_names().join(", ")
+                    ),
+                );
+            }
+            // Read-only: no runtime-operation lock (same as
+            // `runtimes.list`). The path need not be a known
+            // project: without a pin the resolution falls through
+            // to the default and the system version.
+            let (installs, defaults, pin) = {
+                let store = state.store.read().await;
+                let path = path_string(&path);
+                (
+                    store.state.runtime_installs.clone(),
+                    store.state.runtime_defaults.clone(),
+                    store.runtime_pin(&path).cloned(),
+                )
+            };
+            // PATH-only: the system step (§4.4 step 4) must see
+            // the real system versions, not a Herd install
+            // shadowing them. Companions (binaries in registered
+            // bin dirs) are consulted for the pin and default
+            // steps only, so a pin naming one resolves even when
+            // it is absent from PATH.
+            let detected = detect_runtimes_path_only().await;
+            let companions = detect_runtimes_companions(&state).await;
+            // Resolve on a blocking thread (see `runtimes.use`):
+            // the system-manager probe runs the binary.
+            let runtime_for_resolve = runtime.clone();
+            let resolved = tokio::task::spawn_blocking(move || {
+                resolve_runtime_for_project(
+                    &installs,
+                    &defaults,
+                    pin.as_ref(),
+                    &detected,
+                    &companions,
+                    &runtime_for_resolve,
+                )
+            })
+            .await;
+            let resolved = match resolved {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    return internal_error(request.id, format!("resolve task failed: {error}"));
+                }
+            };
+            match resolved {
+                Ok(resolved) => Response::success(
+                    request.id,
+                    json!({
+                        "path": path,
+                        "runtime": runtime,
+                        "binary": resolved.binary,
+                        "version": resolved.version,
+                        "source": resolved.source,
+                        "via": resolved.via,
+                    }),
+                ),
+                Err(error) => resolve_error(request.id, error),
             }
         }
         "projects.set_runtime" => {
@@ -2616,6 +3041,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn record_installed_keeps_registered_files_on_save_failure() {
+        let dir = TempDirGuard::new("record-registered");
+        // Seed a registry row for the version first, then break
+        // the save: a retry of this already-registered version
+        // (finding #25 adoption with a leftover marker) must not
+        // delete the registered files when the row cannot be
+        // re-saved.
+        let install_dir = dir.path().join("runtimes").join("node").join("22.23.5");
+        fs::create_dir_all(install_dir.join("bin")).unwrap();
+        let marker = install_dir.join("bin").join("node");
+        fs::write(&marker, b"fake").unwrap();
+        {
+            let mut store = StateStore::load(dir.path()).unwrap();
+            store
+                .apply(|s| {
+                    s.set_runtime_install(RuntimeInstall {
+                        runtime: "node".to_string(),
+                        version: "22.23.5".to_string(),
+                        path: install_dir.to_string_lossy().into_owned(),
+                        source: crate::runtimes::SOURCE_NODE_ARCHIVE.to_string(),
+                        installed_at: 1_700_000_000,
+                    })
+                })
+                .unwrap();
+        }
+        let state = DaemonState::load(dir.path()).unwrap();
+        break_state_db(dir.path());
+        let installed = install::Installed {
+            runtime: "node".to_string(),
+            version: "22.23.5".to_string(),
+            path: install_dir.clone(),
+            source: crate::runtimes::SOURCE_NODE_ARCHIVE,
+        };
+        let err = record_installed(&state, installed).await.unwrap_err();
+        assert!(err.contains("already registered"), "{err}");
+        assert!(marker.exists(), "a registered install must survive a failed save");
+    }
+
+    #[tokio::test]
     async fn record_installed_reports_a_failed_cleanup() {
         let dir = TempDirGuard::new("record-cleanup");
         let state = DaemonState::load(dir.path()).unwrap();
@@ -2635,5 +3099,197 @@ mod tests {
         assert!(err.contains(&file.display().to_string()), "{err}");
         assert!(err.contains("remove it by hand"), "{err}");
         assert!(file.exists(), "the path must still be there for the operator to remove");
+    }
+
+    #[tokio::test]
+    async fn record_installed_refuses_a_missing_directory() {
+        let dir = TempDirGuard::new("record-missing-dir");
+        let state = DaemonState::load(dir.path()).unwrap();
+        // The directory vanished between the install and the
+        // registry save (a concurrent install's cleanup removed
+        // it after its own save failed): recording a row for it
+        // would leave the registry pointing at nothing.
+        let missing = dir.path().join("runtimes").join("node").join("22.23.5");
+        let installed = install::Installed {
+            runtime: "node".to_string(),
+            version: "22.23.5".to_string(),
+            path: missing.clone(),
+            source: crate::runtimes::SOURCE_NODE_ARCHIVE,
+        };
+        let err = record_installed(&state, installed).await.unwrap_err();
+        assert!(err.contains("no longer there"), "{err}");
+        let store = StateStore::load(dir.path()).unwrap();
+        assert!(
+            store.runtime_install("node", "22.23.5").is_none(),
+            "no row must be recorded for a missing directory"
+        );
+    }
+
+    fn companion_node_install(version: &str) -> RuntimeInstall {
+        RuntimeInstall {
+            runtime: "node".to_string(),
+            version: version.to_string(),
+            path: format!("/tmp/herd-test/node/{version}"),
+            source: crate::runtimes::SOURCE_NODE_ARCHIVE.to_string(),
+            installed_at: 1_700_000_000,
+        }
+    }
+
+    fn companion_npm_in(node: &RuntimeInstall, version: &str) -> RuntimeInfo {
+        let bin = bin_dir_for_install(&node.source, &node.runtime, Path::new(&node.path));
+        RuntimeInfo {
+            name: "npm".to_string(),
+            display: "npm".to_string(),
+            binary: "npm".to_string(),
+            path: Some(bin.join("npm").to_string_lossy().into_owned()),
+            version: version.to_string(),
+        }
+    }
+
+    fn companion_pin(runtime: &str, version: &str) -> RuntimePin {
+        RuntimePin {
+            path: "/srv/web".to_string(),
+            runtime: runtime.to_string(),
+            version: Some(version.to_string()),
+        }
+    }
+
+    #[test]
+    fn companion_pin_blocks_removal_of_its_node_archive() {
+        let node22 = companion_node_install("22.23.5");
+        let installs = vec![node22.clone()];
+        let companions = vec![companion_npm_in(&node22, "10.9.2")];
+        let pins = vec![companion_pin("npm", "10.9.2")];
+        let reason =
+            companion_dependency_blocks_removal(&installs, &[], &pins, &[], &companions, &node22)
+                .expect("the pin depends on this archive");
+        assert!(reason.contains("/srv/web"), "{reason}");
+        assert!(reason.contains("clear the pin"), "{reason}");
+    }
+
+    #[test]
+    fn companion_pin_does_not_block_when_another_archive_provides_it() {
+        let node22 = companion_node_install("22.23.5");
+        let node20 = companion_node_install("20.18.1");
+        let installs = vec![node22.clone(), node20.clone()];
+        let companions =
+            vec![companion_npm_in(&node22, "10.9.2"), companion_npm_in(&node20, "10.9.2")];
+        let pins = vec![companion_pin("npm", "10.9.2")];
+        assert!(
+            companion_dependency_blocks_removal(&installs, &[], &pins, &[], &companions, &node22)
+                .is_none(),
+            "the pin still resolves through the other archive"
+        );
+    }
+
+    #[test]
+    fn companion_pin_on_path_only_does_not_block_removal() {
+        let node22 = companion_node_install("22.23.5");
+        let installs = vec![node22.clone()];
+        let detected = vec![RuntimeInfo {
+            name: "npm".to_string(),
+            display: "npm".to_string(),
+            binary: "npm".to_string(),
+            path: Some("/usr/bin/npm".to_string()),
+            version: "10.9.2".to_string(),
+        }];
+        let pins = vec![companion_pin("npm", "10.9.2")];
+        assert!(
+            companion_dependency_blocks_removal(&installs, &[], &pins, &detected, &[], &node22)
+                .is_none(),
+            "the pin resolves on PATH, not into this archive"
+        );
+    }
+
+    #[test]
+    fn companion_default_blocks_removal_of_its_node_archive() {
+        let node22 = companion_node_install("22.23.5");
+        let installs = vec![node22.clone()];
+        let companions = vec![companion_npm_in(&node22, "10.9.2")];
+        let defaults =
+            vec![RuntimeDefault { runtime: "npm".to_string(), version: "10".to_string() }];
+        let reason = companion_dependency_blocks_removal(
+            &installs,
+            &defaults,
+            &[],
+            &[],
+            &companions,
+            &node22,
+        )
+        .expect("the default depends on this archive");
+        assert!(reason.contains("global default for npm"), "{reason}");
+        assert!(reason.contains("clear the default"), "{reason}");
+    }
+
+    #[test]
+    fn same_runtime_pin_is_ignored_by_the_companion_guard() {
+        let node22 = companion_node_install("22.23.5");
+        let installs = vec![node22.clone()];
+        let pins = vec![companion_pin("node", "22.23.5")];
+        assert!(
+            companion_dependency_blocks_removal(&installs, &[], &pins, &[], &[], &node22).is_none(),
+            "the same-runtime guard handles this pin, not the companion guard"
+        );
+    }
+
+    #[test]
+    fn already_broken_companion_pin_does_not_block_removal() {
+        let node22 = companion_node_install("22.23.5");
+        let installs = vec![node22.clone()];
+        let companions = vec![companion_npm_in(&node22, "10.8.2")];
+        let pins = vec![companion_pin("npm", "10.9.2")];
+        assert!(
+            companion_dependency_blocks_removal(&installs, &[], &pins, &[], &companions, &node22)
+                .is_none(),
+            "the pin resolves nowhere already, so removal makes nothing worse"
+        );
+    }
+
+    /// A bin dir on PATH does not save the pin: the PATH entry
+    /// points at a binary inside the directory being removed, so
+    /// the simulated resolution must exclude it like the
+    /// companion entry, or the guard passes and the uninstall
+    /// deletes the binary the pin resolves to.
+    #[test]
+    fn companion_pin_blocks_removal_when_bin_dir_is_on_path() {
+        let node22 = companion_node_install("22.23.5");
+        let installs = vec![node22.clone()];
+        let npm_in_archive = companion_npm_in(&node22, "10.9.2");
+        let companions = vec![npm_in_archive.clone()];
+        let detected = vec![npm_in_archive];
+        let pins = vec![companion_pin("npm", "10.9.2")];
+        let reason = companion_dependency_blocks_removal(
+            &installs,
+            &[],
+            &pins,
+            &detected,
+            &companions,
+            &node22,
+        )
+        .expect("the pin depends on this archive, PATH entry included");
+        assert!(reason.contains("/srv/web"), "{reason}");
+        assert!(reason.contains("clear the pin"), "{reason}");
+    }
+
+    #[test]
+    fn companion_default_blocks_removal_when_bin_dir_is_on_path() {
+        let node22 = companion_node_install("22.23.5");
+        let installs = vec![node22.clone()];
+        let npm_in_archive = companion_npm_in(&node22, "10.9.2");
+        let companions = vec![npm_in_archive.clone()];
+        let detected = vec![npm_in_archive];
+        let defaults =
+            vec![RuntimeDefault { runtime: "npm".to_string(), version: "10".to_string() }];
+        let reason = companion_dependency_blocks_removal(
+            &installs,
+            &defaults,
+            &[],
+            &detected,
+            &companions,
+            &node22,
+        )
+        .expect("the default depends on this archive, PATH entry included");
+        assert!(reason.contains("global default for npm"), "{reason}");
+        assert!(reason.contains("clear the default"), "{reason}");
     }
 }

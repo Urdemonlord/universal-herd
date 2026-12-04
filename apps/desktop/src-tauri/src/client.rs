@@ -294,7 +294,7 @@ mod tests {
 
     // The shapes below pin the exact JSON the desktop UI reads for
     // PR-4 (status DNS/TLS). They come from the daemon dispatch in
-    // `crates/herd-daemon/src/lib.rs` at protocol 1.7, cross-checked
+    // `crates/herd-daemon/src/lib.rs` at protocol 1.8, cross-checked
     // against `docs/daemon-dns-pr2.md` and `docs/daemon-proxy-pr1.md`.
     // A mock returning a different shape must fail here first, not
     // silently render wrong in the UI.

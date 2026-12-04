@@ -1,8 +1,9 @@
-//! End-to-end tests for the PR-A runtime registry (`runtimes.list`
-//! `source`/`defaults`, `runtimes.uninstall`, and the `set_runtime`
-//! rejection) against a real daemon served on a port 0 listener,
-//! with the state file pointed at a temp dir. Follows the
-//! `g2_g3.rs` pattern: one test function runs the whole flow
+//! End-to-end tests for the runtime registry (`runtimes.list`
+//! `source`/`defaults`, `runtimes.uninstall`, the `set_runtime`
+//! rejection, PR-B `runtimes.use`/`which`, and finding #25
+//! orphan recovery) against a real daemon served on a port 0
+//! listener, with the state file pointed at a temp dir. Follows
+//! the `g2_g3.rs` pattern: one test function runs the whole flow
 //! sequentially.
 //!
 //! The registry rows are seeded directly through `StateStore`
@@ -14,7 +15,7 @@
 //! when `HERD_LIVE_DOWNLOAD=1` is set.
 
 #[cfg(unix)]
-use herd_daemon::state::{RuntimeInstall, StateStore};
+use herd_daemon::state::{RuntimeDefault, RuntimeInstall, StateStore};
 use herd_daemon::{DaemonState, serve};
 use herd_protocol::{Request, Response};
 use serde_json::{Value, json};
@@ -124,10 +125,15 @@ async fn start_daemon(config_dir: &std::path::Path) -> (Client, u16) {
     (Client::connect(port).await, port)
 }
 
-/// A fake installed runtime: a `bin/node` shell script that prints
-/// the given version, plus the registry row pointing at it.
+/// A fake install directory: a `bin/<runtime>` shell script that
+/// prints the given version. No registry row: the directory an
+/// interrupted install leaves behind.
 #[cfg(unix)]
-fn seed_fake_install(config_dir: &std::path::Path, runtime: &str, version: &str, source: &str) {
+fn fake_install_dir(
+    config_dir: &std::path::Path,
+    runtime: &str,
+    version: &str,
+) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let dir = config_dir.join("runtimes").join(runtime).join(version);
     let bin = dir.join("bin");
@@ -137,6 +143,14 @@ fn seed_fake_install(config_dir: &std::path::Path, runtime: &str, version: &str,
         if runtime == "node" { format!("v{version}") } else { format!("{runtime} {version}") };
     fs::write(&script, format!("#!/bin/sh\necho {printed}\n")).unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}
+
+/// A fake installed runtime: a `bin/node` shell script that prints
+/// the given version, plus the registry row pointing at it.
+#[cfg(unix)]
+fn seed_fake_install(config_dir: &std::path::Path, runtime: &str, version: &str, source: &str) {
+    let dir = fake_install_dir(config_dir, runtime, version);
     let mut store = StateStore::load(config_dir).unwrap();
     store
         .apply(|s| {
@@ -334,7 +348,7 @@ async fn schema_v1_database_loads_through_the_daemon() {
     }
     let (mut client, _port) = start_daemon(&config_dir).await;
     let status = client.ok("system.status", json!({})).await;
-    assert_eq!(status["protocol"], "1.7");
+    assert_eq!(status["protocol"], "1.8");
     let listed = client.ok("runtimes.list", json!({})).await;
     assert!(listed["runtimes"].is_array());
     // The database on disk is version 2 now.
@@ -527,4 +541,238 @@ async fn set_runtime_and_uninstall_cannot_interleave() {
         let pinned = store.state.runtime_pins.iter().any(|p| p.runtime == "node");
         assert!(!(pinned && !install_dir.exists()), "a pin survives a removed install");
     }
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn runtimes_use_and_which_end_to_end() {
+    let dir_guard = TempDirGuard::new("herd-runtime-use-which-test");
+    let base = dir_guard.path().clone();
+    let config_dir = base.join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    let web = base.join("web");
+    fs::create_dir_all(&web).unwrap();
+    fs::write(web.join("package.json"), "{}").unwrap();
+    seed_fake_install(&config_dir, "node", "22.23.5", "node-archive");
+    let (mut client, _port) = start_daemon(&config_dir).await;
+
+    // No pin, no default: the system version. The path need not
+    // be a known project for the read-only `which`. No exact
+    // version is asserted: the sandbox has Node v24.22.1 and
+    // runners differ.
+    let response = client.call("runtimes.which", json!({"path": web, "runtime": "node"})).await;
+    match response.error {
+        None => {
+            let which = response.result.unwrap();
+            assert_eq!(which["source"], "system");
+            assert_eq!(which["via"], "system");
+            assert!(!which["version"].as_str().unwrap().is_empty());
+            // The binary must be a real PATH binary, outside the
+            // seeded Herd install: Herd-first detection used to
+            // return the Herd binary mislabelled as system.
+            let binary = which["binary"].as_str().unwrap();
+            assert!(
+                !std::path::Path::new(binary).starts_with(config_dir.join("runtimes")),
+                "the system case must return a PATH binary, not the seeded Herd install: {binary}"
+            );
+        }
+        Some(error) => {
+            // A runner with no Node at all: the error must name
+            // the install command, not fail silently.
+            assert!(error.message.contains("runtimes.install"), "{}", error.message);
+        }
+    }
+
+    // `use node 22` stores "22" verbatim; the default shows in
+    // `runtimes.list` and `which` resolves through it.
+    let used = client.ok("runtimes.use", json!({"runtime": "node", "version": "22"})).await;
+    assert_eq!(used["runtime"], "node");
+    assert_eq!(used["version"], "22");
+    let listed = client.ok("runtimes.list", json!({})).await;
+    assert_eq!(listed["defaults"], json!({"node": "22"}));
+    let which = client.ok("runtimes.which", json!({"path": web, "runtime": "node"})).await;
+    assert_eq!(which["version"], "22.23.5");
+    assert_eq!(which["source"], "herd");
+    assert_eq!(which["via"], "default");
+    assert_eq!(
+        which["binary"],
+        json!(config_dir.join("runtimes").join("node").join("22.23.5").join("bin").join("node"))
+    );
+
+    client.ok("projects.link", json!({"path": web, "domain": "myapp"})).await;
+    // A versionless pin follows the default.
+    client.ok("projects.set_runtime", json!({"path": web, "runtime": "node"})).await;
+    let which = client.ok("runtimes.which", json!({"path": web, "runtime": "node"})).await;
+    assert_eq!(which["via"], "default");
+    assert_eq!(which["version"], "22.23.5");
+    // A versioned pin wins over the default.
+    client
+        .ok("projects.set_runtime", json!({"path": web, "runtime": "node", "version": "22.23.5"}))
+        .await;
+    let which = client.ok("runtimes.which", json!({"path": web, "runtime": "node"})).await;
+    assert_eq!(which["via"], "pin");
+    assert_eq!(which["version"], "22.23.5");
+
+    // Clearing the default drops the versionless pin back to
+    // the system version (or the install error, on a runner
+    // with no Node).
+    client.ok("projects.set_runtime", json!({"path": web, "runtime": "node"})).await;
+    let cleared = client.ok("runtimes.use", json!({"runtime": "node"})).await;
+    assert_eq!(cleared["version"], Value::Null);
+    let listed = client.ok("runtimes.list", json!({})).await;
+    assert_eq!(listed["defaults"], json!({}));
+    let response = client.call("runtimes.which", json!({"path": web, "runtime": "node"})).await;
+    match response.error {
+        None => assert_eq!(response.result.unwrap()["via"], "system"),
+        Some(error) => assert!(error.message.contains("runtimes.install"), "{}", error.message),
+    }
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn runtimes_use_rejects_uninstalled_and_ambiguous() {
+    let dir_guard = TempDirGuard::new("herd-runtime-use-reject-test");
+    let config_dir = dir_guard.path().join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    seed_fake_install(&config_dir, "node", "22.23.5", "node-archive");
+    seed_fake_install(&config_dir, "node", "22.22.0", "node-archive");
+    let (mut client, _port) = start_daemon(&config_dir).await;
+
+    // An uninstalled version names the install command.
+    let message =
+        client.err_message("runtimes.use", json!({"runtime": "node", "version": "99.99.99"})).await;
+    assert!(message.contains("runtimes.install"), "{message}");
+    // "22" names two installs: refused, with both named.
+    let message =
+        client.err_message("runtimes.use", json!({"runtime": "node", "version": "22"})).await;
+    assert!(message.contains("22.23.5") && message.contains("22.22.0"), "{message}");
+    // Clearing a default that does not exist is an error.
+    assert_eq!(client.err_code("runtimes.use", json!({"runtime": "node"})).await, -32602);
+    // Unknown runtimes are refused by both methods.
+    assert_eq!(
+        client.err_code("runtimes.use", json!({"runtime": "zig", "version": "1"})).await,
+        -32602
+    );
+    assert_eq!(
+        client.err_code("runtimes.which", json!({"path": "/tmp", "runtime": "zig"})).await,
+        -32602
+    );
+    // A path that does not exist is a caller error.
+    assert_eq!(
+        client
+            .err_code(
+                "runtimes.which",
+                json!({"path": config_dir.join("no-such-dir"), "runtime": "node"})
+            )
+            .await,
+        -32602
+    );
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn runtimes_uninstall_protects_minor_default() {
+    let dir_guard = TempDirGuard::new("herd-runtime-minor-default-test");
+    let config_dir = dir_guard.path().join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    seed_fake_install(&config_dir, "node", "22.23.5", "node-archive");
+    let (mut client, _port) = start_daemon(&config_dir).await;
+
+    // A minor default protects the unique patch it resolves to.
+    client.ok("runtimes.use", json!({"runtime": "node", "version": "22"})).await;
+    let message = client
+        .err_message("runtimes.uninstall", json!({"runtime": "node", "version": "22.23.5"}))
+        .await;
+    assert!(message.contains("global default"), "{message}");
+    let listed = client.ok("runtimes.list", json!({})).await;
+    assert!(
+        listed["runtimes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["name"] == "node" && r["version"] == "22.23.5"),
+        "the protected install must still be listed: {:?}",
+        listed["runtimes"]
+    );
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn runtimes_uninstall_of_ambiguous_minor_default_is_the_repair() {
+    let dir_guard = TempDirGuard::new("herd-runtime-ambiguous-default-test");
+    let config_dir = dir_guard.path().join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    seed_fake_install(&config_dir, "node", "22.23.5", "node-archive");
+    seed_fake_install(&config_dir, "node", "22.22.0", "node-archive");
+    // A minor default set when one patch existed, then a second
+    // patch installed: the default is ambiguous. Set it directly
+    // in the store (`runtimes.use` would refuse the ambiguous
+    // minor); uninstalling one patch is the repair, so the guard
+    // must not block it.
+    {
+        let mut store = StateStore::load(&config_dir).unwrap();
+        store
+            .apply(|s| {
+                s.set_runtime_default(RuntimeDefault {
+                    runtime: "node".to_string(),
+                    version: "22".to_string(),
+                })
+            })
+            .unwrap();
+    }
+    let (mut client, _port) = start_daemon(&config_dir).await;
+    let uninstalled =
+        client.ok("runtimes.uninstall", json!({"runtime": "node", "version": "22.23.5"})).await;
+    assert_eq!(uninstalled["uninstalled"], true);
+    // The default now resolves to the remaining patch.
+    let web = dir_guard.path().join("web");
+    fs::create_dir_all(&web).unwrap();
+    let which = client.ok("runtimes.which", json!({"path": web, "runtime": "node"})).await;
+    assert_eq!(which["version"], "22.22.0");
+    assert_eq!(which["via"], "default");
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn startup_reconciles_pending_installs() {
+    use herd_daemon::install::{read_pending_install, write_pending_install};
+    let dir_guard = TempDirGuard::new("herd-runtime-pending-test");
+    let base = dir_guard.path().clone();
+    let config_dir = base.join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+
+    // Case 1: an orphaned directory with a matching marker is
+    // adopted into the registry on startup.
+    fake_install_dir(&config_dir, "node", "22.23.5");
+    write_pending_install(&config_dir, "node", "22.23.5", "node-archive").unwrap();
+    // Case 2: a marker with no directory is dropped.
+    write_pending_install(&config_dir, "php", "8.3.37", "php-zip").unwrap();
+    // Case 3: a marker whose directory reports the wrong version
+    // is left alone, with no row written.
+    let wrong_dir = fake_install_dir(&config_dir, "node", "22.22.0");
+    fs::write(wrong_dir.join("bin").join("node"), "#!/bin/sh\necho v22.23.5\n").unwrap();
+    write_pending_install(&config_dir, "node", "22.22.0", "node-archive").unwrap();
+
+    // Starting the daemon runs the reconcile in `DaemonState::load`.
+    let (mut client, _port) = start_daemon(&config_dir).await;
+    let listed = client.ok("runtimes.list", json!({})).await;
+    let runtimes = listed["runtimes"].as_array().unwrap();
+    let adopted = runtimes
+        .iter()
+        .find(|r| r["name"] == "node" && r["version"] == "22.23.5")
+        .expect("orphaned node 22.23.5 adopted");
+    assert_eq!(adopted["source"], "herd");
+    assert!(
+        !runtimes.iter().any(|r| r["name"] == "node" && r["version"] == "22.22.0"),
+        "the wrong-version directory must not be adopted: {runtimes:?}"
+    );
+    assert!(
+        !runtimes.iter().any(|r| r["name"] == "php" && r["version"] == "8.3.37"),
+        "a marker with no directory must not create a row: {runtimes:?}"
+    );
+    // The adopted and dropped markers are gone; the mismatched
+    // one stays for the reinstall path to refuse clearly.
+    assert!(read_pending_install(&config_dir, "node", "22.23.5").is_none());
+    assert!(read_pending_install(&config_dir, "php", "8.3.37").is_none());
+    assert!(read_pending_install(&config_dir, "node", "22.22.0").is_some());
 }

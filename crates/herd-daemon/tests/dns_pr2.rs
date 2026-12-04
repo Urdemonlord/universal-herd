@@ -246,7 +246,7 @@ async fn dns_answers_forward_and_doctor() {
     let mut client = Client::connect(port).await;
 
     let status = client.ok("system.status", json!({})).await;
-    assert_eq!(status["protocol"], "1.7");
+    assert_eq!(status["protocol"], "1.8");
 
     // DNS starts stopped; stopping a stopped DNS server is -32602.
     let dns_status = client.ok("dns.status", json!({})).await;
