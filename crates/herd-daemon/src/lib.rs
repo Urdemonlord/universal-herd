@@ -10,8 +10,8 @@ use dns::DnsHandle;
 use herd_core::{ProjectCandidate, detect_project, scan_projects};
 use herd_protocol::{PROTOCOL_VERSION, Request, Response};
 use install::{
-    InstallUrls, RustlsHttpClient, clear_pending_install, install_node, install_php_system,
-    install_php_windows, reconcile_pending_installs,
+    InstallUrls, Installed, RustlsHttpClient, clear_pending_install, ensure_composer_phar,
+    install_node, install_php_system, install_php_windows, reconcile_pending_installs,
 };
 use proxy::ProxyHandle;
 use runtimes::{
@@ -758,6 +758,67 @@ fn path_string(path: &Path) -> String {
     path.to_string_lossy().to_string()
 }
 
+/// How many times `projects.serve` retries starting `php -S`
+/// when the chosen port is already taken (design section 6.1:
+/// bind port 0 first, small retry on EADDRINUSE).
+const SERVE_PORT_ATTEMPTS: usize = 3;
+
+/// Docroot for a PHP project (design section 3.3): the first
+/// candidate holding `index.php`, `public` then the project
+/// root.
+fn php_docroot(project: &Path) -> PathBuf {
+    let public = project.join("public");
+    if public.join("index.php").is_file() { public } else { project.to_path_buf() }
+}
+
+/// Router script for `php -S`: `<docroot>/index.php` when it
+/// exists, so a Laravel `public/index.php` works as the front
+/// controller (design section 3.3).
+fn php_router(docroot: &Path) -> Option<PathBuf> {
+    let router = docroot.join("index.php");
+    router.is_file().then_some(router)
+}
+
+/// Service name for a served project: `php-<domain>` (design
+/// section 3.3), with dots sanitized because service names
+/// allow only `a-z, 0-9, '-'` (state.rs `validate_service_name`).
+fn php_service_name(domain: &str) -> String {
+    format!("php-{}", domain.replace('.', "-"))
+}
+
+/// Synthesize the `php -S` service definition for a project
+/// (design section 3.3): the absolute php binary, a loopback
+/// address, the docroot, and the router when one exists.
+fn php_service_def(project: &Path, domain: &str, binary: &Path, port: u16) -> ServiceDef {
+    let docroot = php_docroot(project);
+    let mut args = vec![
+        "-S".to_string(),
+        format!("127.0.0.1:{port}"),
+        "-t".to_string(),
+        docroot.to_string_lossy().into_owned(),
+    ];
+    if let Some(router) = php_router(&docroot) {
+        args.push(router.to_string_lossy().into_owned());
+    }
+    ServiceDef {
+        name: php_service_name(domain),
+        command: binary.to_string_lossy().into_owned(),
+        args,
+        port: Some(port),
+        workdir: Some(project.to_string_lossy().into_owned()),
+        kind: Some("php".to_string()),
+    }
+}
+
+/// A free loopback port: bind 127.0.0.1:0, read the port,
+/// release. The caller binds it again immediately; a collision
+/// in between is retried by the serve handler (design
+/// section 6.1).
+async fn free_loopback_port() -> io::Result<u16> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    Ok(listener.local_addr()?.port())
+}
+
 /// Stage the previous leaf pair on a blocking thread: staging
 /// copies the key and restricts it with `icacls` on Windows,
 /// which runs several synchronous processes and must not block
@@ -907,18 +968,39 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 request.params.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
             let store = state.store.read().await;
             let found = known_projects(&store, depth);
-            let projects: Vec<Value> = found
-                .iter()
-                .map(|(p, domain, source)| {
-                    let runtime = store
-                        .runtime_pin(&path_string(&p.path))
-                        .map(|pin| json!({"runtime": pin.runtime, "version": pin.version}));
-                    json!({
-                        "name": p.name, "path": p.path, "kind": p.kind, "manifest": p.manifest,
-                        "domain": domain, "source": source, "runtime": runtime,
+            // The running service names, once: `serving` is derived
+            // from running services (design section 5.2), not new
+            // state. Same rule as `route_target`: a running service
+            // whose workdir is the project, declaring a port. Not
+            // limited to kind "php": a user's own service (a Node
+            // server, say) also serves the project through the
+            // proxy, and is honestly reported as serving.
+            let mut supervisor = state.supervisor.lock().await;
+            let running: std::collections::HashSet<String> =
+                supervisor.running_names().into_iter().collect();
+            let mut projects = Vec::with_capacity(found.len());
+            for (p, domain, source) in &found {
+                let runtime = store
+                    .runtime_pin(&path_string(&p.path))
+                    .map(|pin| json!({"runtime": pin.runtime, "version": pin.version}));
+                let serving = store
+                    .state
+                    .services
+                    .iter()
+                    .find(|def| {
+                        def.port.is_some()
+                            && running.contains(&def.name)
+                            && def
+                                .workdir
+                                .as_deref()
+                                .is_some_and(|workdir| same_project(Path::new(workdir), &p.path))
                     })
-                })
-                .collect();
+                    .map(|def| json!({"port": def.port}));
+                projects.push(json!({
+                    "name": p.name, "path": p.path, "kind": p.kind, "manifest": p.manifest,
+                    "domain": domain, "source": source, "runtime": runtime, "serving": serving,
+                }));
+            }
             Response::success(
                 request.id,
                 json!({
@@ -1167,15 +1249,34 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 }
                 InstallAction::ViaPhpZip { requested } => {
                     let config_dir = state.config_dir().to_path_buf();
-                    let result = tokio::task::spawn_blocking(move || {
-                        install_php_windows(
-                            &config_dir,
-                            &requested,
-                            &InstallUrls::default(),
-                            &RustlsHttpClient::new(),
-                        )
-                    })
-                    .await;
+                    let result =
+                        tokio::task::spawn_blocking(move || -> Result<Installed, String> {
+                            let installed = install_php_windows(
+                                &config_dir,
+                                &requested,
+                                &InstallUrls::default(),
+                                &RustlsHttpClient::new(),
+                            )?;
+                            // Design section 4.2: a PHP install also
+                            // provisions composer.phar. It runs before
+                            // the registry row is recorded, so a phar
+                            // failure leaves no half-installed row; the
+                            // retry adopts the PHP directory that is
+                            // already in place.
+                            ensure_composer_phar(
+                                &config_dir,
+                                &InstallUrls::default(),
+                                &RustlsHttpClient::new(),
+                            )
+                            .map_err(|error| {
+                                format!(
+                                    "{error}; PHP itself is installed at {}",
+                                    installed.path.display()
+                                )
+                            })?;
+                            Ok(installed)
+                        })
+                        .await;
                     let installed = match result {
                         Ok(Ok(installed)) => installed,
                         Ok(Err(message)) => return internal_error(request.id, message),
@@ -1195,10 +1296,27 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     }
                 }
                 InstallAction::ViaSystemManager { manager, package, requested } => {
-                    let result = tokio::task::spawn_blocking(move || {
-                        install_php_system(&requested, manager, &package)
-                    })
-                    .await;
+                    let config_dir = state.config_dir().to_path_buf();
+                    let result =
+                        tokio::task::spawn_blocking(move || -> Result<Installed, String> {
+                            let installed = install_php_system(&requested, manager, &package)?;
+                            // Same composer.phar provisioning as the zip
+                            // arm (design section 4.2), before the
+                            // registry row is recorded.
+                            ensure_composer_phar(
+                                &config_dir,
+                                &InstallUrls::default(),
+                                &RustlsHttpClient::new(),
+                            )
+                            .map_err(|error| {
+                                format!(
+                                    "{error}; PHP itself is installed at {}",
+                                    installed.path.display()
+                                )
+                            })?;
+                            Ok(installed)
+                        })
+                        .await;
                     let installed = match result {
                         Ok(Ok(installed)) => installed,
                         Ok(Err(message)) => return internal_error(request.id, message),
@@ -1690,6 +1808,247 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(()) => Response::success(request.id, json!({"path": path, "pinned": false})),
                 Err(error) => state_error(request.id, error),
             }
+        }
+        "projects.serve" => {
+            let path = match canonical_dir(&request, "path") {
+                Ok(path) => path,
+                Err(response) => return response,
+            };
+            // One runtime-operation lock for the whole handler (see
+            // the `runtimes` field): the resolve + create + start
+            // cannot interleave with an uninstall removing the
+            // resolved version.
+            let _runtime_lock = state.runtimes.lock().await;
+            // A known project with a domain, same check as
+            // `projects.set_runtime`.
+            let (domain, pin) = {
+                let store = state.store.read().await;
+                let found = known_projects(&store, KNOWN_SCAN_DEPTH);
+                let Some((_, domain, _)) =
+                    found.iter().find(|(p, _, _)| same_project(&p.path, &path))
+                else {
+                    return invalid_params(
+                        request.id,
+                        format!(
+                            "path {} is not a known project; park or link it first",
+                            path.display()
+                        ),
+                    );
+                };
+                let Some(domain) = domain.clone() else {
+                    return invalid_params(
+                        request.id,
+                        format!(
+                            "project {} has no domain; link it with `projects.link` first",
+                            path.display()
+                        ),
+                    );
+                };
+                let pin = store.runtime_pin(&path_string(&path)).cloned();
+                (domain, pin)
+            };
+            // A pin to another runtime is not silently ignored:
+            // serve only serves PHP (design Q6), so say so.
+            if let Some(pin) = &pin
+                && pin.runtime != "php"
+            {
+                let pinned = match &pin.version {
+                    Some(version) => format!("{} {version}", pin.runtime),
+                    None => format!("{} (default)", pin.runtime),
+                };
+                return invalid_params(
+                    request.id,
+                    format!(
+                        "project {} is pinned to {pinned}; `projects.serve` only serves PHP, clear the pin with `projects.clear_runtime` first",
+                        path.display()
+                    ),
+                );
+            }
+            // Resolve php via section 4.4, same pattern as
+            // `runtimes.which`: PATH-only detection + companions,
+            // resolve on a blocking thread (the system-manager
+            // probe runs the binary).
+            let (installs, defaults) = {
+                let store = state.store.read().await;
+                (store.state.runtime_installs.clone(), store.state.runtime_defaults.clone())
+            };
+            let detected = detect_runtimes_path_only().await;
+            let companions = detect_runtimes_companions(&state).await;
+            let resolved = match tokio::task::spawn_blocking(move || {
+                resolve_runtime_for_project(
+                    &installs,
+                    &defaults,
+                    pin.as_ref(),
+                    &detected,
+                    &companions,
+                    "php",
+                )
+            })
+            .await
+            {
+                Ok(Ok(resolved)) => resolved,
+                Ok(Err(error)) => return resolve_error(request.id, error),
+                Err(error) => {
+                    return internal_error(request.id, format!("resolve task failed: {error}"));
+                }
+            };
+            let name = php_service_name(&domain);
+            if name.len() > 64 {
+                return invalid_params(
+                    request.id,
+                    format!(
+                        "domain {domain:?} is too long to serve: the service name {name:?} exceeds 64 characters"
+                    ),
+                );
+            }
+            let path_text = path_string(&path);
+            let mut last_error = String::new();
+            for _attempt in 0..SERVE_PORT_ATTEMPTS {
+                let port = match free_loopback_port().await {
+                    Ok(port) => port,
+                    Err(error) => {
+                        return internal_error(
+                            request.id,
+                            format!("cannot allocate a port: {error}"),
+                        );
+                    }
+                };
+                let def = php_service_def(&path, &domain, &resolved.binary, port);
+                // Add + start under the store write lock (lock
+                // order: store, then supervisor, as in
+                // `services.start`), so a concurrent serve sees
+                // the definition and fails cleanly instead of
+                // racing the start.
+                let started = {
+                    let mut store = state.store.write().await;
+                    let mut supervisor = state.supervisor.lock().await;
+                    if supervisor.is_running(&name) {
+                        let port = store
+                            .service(&name)
+                            .and_then(|def| def.port)
+                            .map(|port| format!(" (port {port})"))
+                            .unwrap_or_default();
+                        return invalid_params(
+                            request.id,
+                            format!(
+                                "project {} is already serving at http://{domain}{port}",
+                                path.display()
+                            ),
+                        );
+                    }
+                    // A stale definition from an earlier serve
+                    // (the daemon was restarted, or a previous
+                    // serve crashed): it names this project and
+                    // this kind, so it is ours to replace.
+                    // Anything else with the same name belongs
+                    // to the user.
+                    if let Some(existing) = store.service(&name) {
+                        let ours = existing.kind.as_deref() == Some("php")
+                            && existing
+                                .workdir
+                                .as_deref()
+                                .is_some_and(|workdir| same_project(Path::new(workdir), &path));
+                        if ours {
+                            if let Err(error) = store.apply(|s| s.remove_service(&name)) {
+                                return state_error(request.id, error);
+                            }
+                        } else {
+                            return invalid_params(
+                                request.id,
+                                format!(
+                                    "service {name:?} already exists; remove it with `services.remove` first"
+                                ),
+                            );
+                        }
+                    }
+                    match store.apply(|s| s.add_service(def.clone())) {
+                        Ok(()) => match supervisor.start(&def).await {
+                            Ok(_) => Ok(()),
+                            Err(message) => {
+                                // Roll the definition back so a
+                                // failed serve leaves nothing
+                                // behind to trap the next attempt.
+                                let rollback = store.apply(|s| s.remove_service(&name));
+                                Err((message, rollback.err().map(|error| error.to_string())))
+                            }
+                        },
+                        Err(error) => return state_error(request.id, error),
+                    }
+                };
+                match started {
+                    Ok(()) => {
+                        return Response::success(
+                            request.id,
+                            json!({
+                                "path": path_text, "domain": domain,
+                                "url": format!("http://{domain}"),
+                                "port": port, "runtime": "php", "version": resolved.version,
+                                "note": "php -S is a single-threaded development server; concurrent requests queue.",
+                            }),
+                        );
+                    }
+                    Err((message, rollback_error)) => {
+                        last_error = match rollback_error {
+                            Some(rollback) => format!(
+                                "{message} (also failed to remove the service definition: {rollback})"
+                            ),
+                            None => message,
+                        };
+                        // Retry with a fresh port: the usual cause
+                        // is a collision in the window between the
+                        // port allocation and the php bind (design
+                        // section 6.1). A non-port failure surfaces
+                        // unchanged after the last attempt.
+                    }
+                }
+            }
+            internal_error(
+                request.id,
+                format!(
+                    "could not start php -S after {SERVE_PORT_ATTEMPTS} attempts; last error: {last_error}"
+                ),
+            )
+        }
+        "projects.unserve" => {
+            // Unserve must also work after the directory was
+            // deleted, so resolve the stored path without
+            // requiring it to exist (same as `projects.unlink`).
+            let path = match required_str(&request, "path") {
+                Ok(raw) => path_string(&stored_dir(Path::new(raw))),
+                Err(response) => return response,
+            };
+            // Find the serve definitions by workdir, not by
+            // domain: the domain is unrecoverable for a deleted
+            // parked project, and a project linked twice can
+            // have two serve definitions on one workdir.
+            let mut store = state.store.write().await;
+            let mut supervisor = state.supervisor.lock().await;
+            let names: Vec<String> = store
+                .state
+                .services
+                .iter()
+                .filter(|def| {
+                    def.kind.as_deref() == Some("php")
+                        && def.workdir.as_deref().is_some_and(|workdir| {
+                            same_project(Path::new(workdir), Path::new(&path))
+                        })
+                })
+                .map(|def| def.name.clone())
+                .collect();
+            for name in &names {
+                if supervisor.is_running(name)
+                    && let Err(message) = supervisor.stop(name).await
+                {
+                    return internal_error(
+                        request.id,
+                        format!("cannot stop service {name:?}: {message}"),
+                    );
+                }
+                if let Err(error) = store.apply(|s| s.remove_service(name)) {
+                    return state_error(request.id, error);
+                }
+            }
+            Response::success(request.id, json!({"path": path, "serving": false}))
         }
         "domains.secure" => {
             let domain = match required_str(&request, "domain").and_then(|raw| {
@@ -2460,6 +2819,9 @@ pub fn read_token() -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtimes::{
+        TEST_PATH_LOCK, clear_test_path_prepend, set_test_path_override, set_test_path_prepend,
+    };
 
     /// An exclusive temp dir that is removed when the guard
     /// drops, so a panic mid-test never leaves the fixture
@@ -3291,5 +3653,379 @@ mod tests {
         .expect("the default depends on this archive, PATH entry included");
         assert!(reason.contains("global default for npm"), "{reason}");
         assert!(reason.contains("clear the default"), "{reason}");
+    }
+
+    /// One dispatch call, unwrapped to either the result value or
+    /// the (code, message) error. The serve tests use this instead
+    /// of repeating the match on `Response`.
+    async fn dispatch_result(
+        state: &Arc<DaemonState>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, (i32, String)> {
+        let response = dispatch(rpc_request(method, params), Arc::clone(state)).await;
+        match (response.result, response.error) {
+            (Some(result), None) => Ok(result),
+            (None, Some(error)) => Err((error.code, error.message)),
+            (result, error) => {
+                panic!("malformed response for {method}: result={result:?} error={error:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn php_docroot_prefers_public_index_php() {
+        let guard = TempDirGuard::new("herd-php-docroot");
+        let project = guard.path().join("app");
+        fs::create_dir_all(project.join("public")).unwrap();
+        fs::write(project.join("public").join("index.php"), "<?php echo 1;").unwrap();
+        assert_eq!(php_docroot(&project), project.join("public"));
+        assert_eq!(
+            php_router(&project.join("public")),
+            Some(project.join("public").join("index.php"))
+        );
+    }
+
+    #[test]
+    fn php_docroot_falls_back_to_project_root() {
+        let guard = TempDirGuard::new("herd-php-docroot-root");
+        let project = guard.path().join("app");
+        fs::create_dir_all(&project).unwrap();
+        assert_eq!(php_docroot(&project), project);
+        assert_eq!(php_router(&project), None);
+    }
+
+    #[test]
+    fn php_service_name_sanitizes_dots() {
+        assert_eq!(php_service_name("myapp.test"), "php-myapp-test");
+    }
+
+    #[test]
+    fn php_service_def_args_include_router_when_present() {
+        let guard = TempDirGuard::new("herd-php-def");
+        let project = guard.path().join("app");
+        fs::create_dir_all(project.join("public")).unwrap();
+        fs::write(project.join("public").join("index.php"), "<?php echo 1;").unwrap();
+        let def = php_service_def(&project, "myapp.test", Path::new("/usr/bin/php"), 8123);
+        assert_eq!(def.name, "php-myapp-test");
+        assert_eq!(def.command, "/usr/bin/php");
+        assert_eq!(def.port, Some(8123));
+        assert_eq!(def.workdir.as_deref(), Some(project.to_str().unwrap()));
+        assert_eq!(def.kind.as_deref(), Some("php"));
+        assert_eq!(
+            def.args,
+            vec![
+                "-S".to_string(),
+                "127.0.0.1:8123".to_string(),
+                "-t".to_string(),
+                project.join("public").to_string_lossy().into_owned(),
+                project.join("public").join("index.php").to_string_lossy().into_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn php_service_def_args_omit_router_when_absent() {
+        let guard = TempDirGuard::new("herd-php-def-norouter");
+        let project = guard.path().join("app");
+        fs::create_dir_all(&project).unwrap();
+        let def = php_service_def(&project, "myapp.test", Path::new("/usr/bin/php"), 8123);
+        assert_eq!(
+            def.args,
+            vec![
+                "-S".to_string(),
+                "127.0.0.1:8123".to_string(),
+                "-t".to_string(),
+                project.to_string_lossy().into_owned(),
+            ]
+        );
+    }
+
+    /// A fake `php` for the serve tests (Unix only): answers
+    /// `--version` like real PHP and mimics `php -S` by binding
+    /// the requested loopback address and answering every GET
+    /// with 200. Real PHP execution stays unverified in the
+    /// sandbox (see DIAGNOSIS.md); this proves resolve ->
+    /// ServiceDef -> supervisor -> proxy routing.
+    #[cfg(unix)]
+    const FAKE_PHP_SCRIPT: &str = r#"#!/usr/bin/env python3
+import http.server
+import sys
+
+if "--version" in sys.argv:
+    print("PHP 8.3.12 (cli) (built: Dec  3 2026 00:00:00) (NTS)")
+    sys.exit(0)
+
+# Mimic `php -S 127.0.0.1:PORT -t DOCROOT [ROUTER]`.
+addr = sys.argv[sys.argv.index("-S") + 1]
+host, port = addr.rsplit(":", 1)
+docroot = sys.argv[sys.argv.index("-t") + 1]
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"fake-php-ok"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+http.server.HTTPServer((host, int(port)), Handler).serve_forever()
+"#;
+
+    /// Holds TEST_PATH_LOCK and a test PATH prepend/override for
+    /// the whole serve test body, clearing both on drop. The serve
+    /// tests run on a current-thread runtime so the (non-Send)
+    /// lock guard may be held across awaits; without the lock, a
+    /// sync override test on another thread could swap the PATH
+    /// mid-detection.
+    #[cfg(unix)]
+    struct ServePathLock {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    #[cfg(unix)]
+    impl ServePathLock {
+        fn prepend(dir: &Path) -> Self {
+            let lock = TEST_PATH_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            set_test_path_prepend(vec![dir.to_path_buf()]);
+            Self { _lock: lock }
+        }
+
+        fn replace_with_empty() -> Self {
+            let lock = TEST_PATH_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            set_test_path_override(Some(vec![]));
+            Self { _lock: lock }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ServePathLock {
+        fn drop(&mut self) {
+            clear_test_path_prepend();
+            set_test_path_override(None);
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_executable(dir: &Path, name: &str, contents: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        fs::write(&path, contents).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn fake_php_bin(base: &Path) -> PathBuf {
+        let dir = base.join("fakebin");
+        fs::create_dir_all(&dir).unwrap();
+        write_executable(&dir, "php", FAKE_PHP_SCRIPT);
+        dir
+    }
+
+    #[cfg(unix)]
+    fn fake_node_bin(dir: &Path) {
+        write_executable(dir, "node", "#!/bin/sh\necho v24.22.1\n");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg(unix)]
+    async fn serve_and_unserve_with_fake_php() {
+        let guard = TempDirGuard::new("herd-serve");
+        let base = guard.path();
+        let fakebin = fake_php_bin(base);
+        let _path = ServePathLock::prepend(&fakebin);
+        let config_dir = base.join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let web = base.join("web");
+        fs::create_dir_all(web.join("public")).unwrap();
+        fs::write(web.join("composer.json"), "{}").unwrap();
+        fs::write(web.join("public").join("index.php"), "<?php echo 'hi';").unwrap();
+        let state = DaemonState::load(&config_dir).unwrap();
+
+        let linked =
+            dispatch_result(&state, "projects.link", json!({"path": web, "domain": "myapp"}))
+                .await
+                .unwrap();
+        assert_eq!(linked["domain"], "myapp.test");
+
+        let served = dispatch_result(&state, "projects.serve", json!({"path": web})).await.unwrap();
+        assert_eq!(served["domain"], "myapp.test");
+        assert_eq!(served["url"], "http://myapp.test");
+        assert_eq!(served["runtime"], "php");
+        assert_eq!(served["version"], "8.3.12");
+        assert!(served["port"].as_u64().is_some_and(|port| port > 0), "{served}");
+        assert!(
+            served["note"].as_str().is_some_and(|note| note.contains("single-threaded")),
+            "{served}"
+        );
+        let port = served["port"].as_u64().unwrap();
+
+        // A second serve refuses: the site is already serving.
+        let (_, message) =
+            dispatch_result(&state, "projects.serve", json!({"path": web})).await.unwrap_err();
+        assert!(message.contains("already serving"), "{message}");
+
+        // The synthesized definition is a php service on the project.
+        let services = dispatch_result(&state, "services.list", json!({})).await.unwrap();
+        let def = services["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|service| service["name"] == "php-myapp-test")
+            .expect("serve must create the php service");
+        assert_eq!(def["kind"], "php");
+        assert_eq!(def["status"], "running");
+        assert_eq!(def["port"], port);
+        let args = def["args"].as_array().unwrap();
+        assert_eq!(args[0], "-S");
+        assert_eq!(args[1], format!("127.0.0.1:{port}"));
+        assert_eq!(args[2], "-t");
+        assert_eq!(args[3].as_str(), Some(web.join("public").to_str().unwrap()));
+        assert_eq!(args[4].as_str(), Some(web.join("public").join("index.php").to_str().unwrap()));
+
+        // projects.list reports the serving port.
+        let listed = dispatch_result(&state, "projects.list", json!({})).await.unwrap();
+        let project = listed["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["path"].as_str() == Some(web.to_str().unwrap()))
+            .expect("project must be listed");
+        assert_eq!(project["serving"]["port"], port);
+
+        // Unserve stops the service and removes its definition.
+        let unserved =
+            dispatch_result(&state, "projects.unserve", json!({"path": web})).await.unwrap();
+        assert_eq!(unserved["serving"], false);
+        let services = dispatch_result(&state, "services.list", json!({})).await.unwrap();
+        assert!(
+            !services["services"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|service| service["name"] == "php-myapp-test"),
+            "unserve must remove the synthesized service"
+        );
+        let listed = dispatch_result(&state, "projects.list", json!({})).await.unwrap();
+        let project = listed["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["path"].as_str() == Some(web.to_str().unwrap()))
+            .unwrap();
+        assert_eq!(project["serving"], Value::Null);
+
+        // Unserve is idempotent, and serving again works after it.
+        let unserved =
+            dispatch_result(&state, "projects.unserve", json!({"path": web})).await.unwrap();
+        assert_eq!(unserved["serving"], false);
+        let served = dispatch_result(&state, "projects.serve", json!({"path": web})).await.unwrap();
+        assert!(served["port"].as_u64().is_some());
+        dispatch_result(&state, "projects.unserve", json!({"path": web})).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg(unix)]
+    async fn serve_requires_a_known_project() {
+        let guard = TempDirGuard::new("herd-serve-unknown");
+        let base = guard.path();
+        let fakebin = fake_php_bin(base);
+        let _path = ServePathLock::prepend(&fakebin);
+        let config_dir = base.join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let web = base.join("web");
+        fs::create_dir_all(&web).unwrap();
+        fs::write(web.join("composer.json"), "{}").unwrap();
+        let state = DaemonState::load(&config_dir).unwrap();
+
+        let (code, message) =
+            dispatch_result(&state, "projects.serve", json!({"path": web})).await.unwrap_err();
+        assert_eq!(code, -32602);
+        assert!(message.contains("not a known project"), "{message}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg(unix)]
+    async fn serve_requires_a_domain() {
+        let guard = TempDirGuard::new("herd-serve-nodomain");
+        let base = guard.path();
+        let fakebin = fake_php_bin(base);
+        let _path = ServePathLock::prepend(&fakebin);
+        let config_dir = base.join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let root = base.join("park");
+        let nested = root.join("nested").join("app");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("composer.json"), "{}").unwrap();
+        let state = DaemonState::load(&config_dir).unwrap();
+        dispatch_result(&state, "projects.park", json!({"path": root})).await.unwrap();
+
+        let (code, message) =
+            dispatch_result(&state, "projects.serve", json!({"path": nested})).await.unwrap_err();
+        assert_eq!(code, -32602);
+        assert!(message.contains("no domain"), "{message}");
+        assert!(message.contains("link"), "{message}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg(unix)]
+    async fn serve_refuses_a_non_php_pin() {
+        let guard = TempDirGuard::new("herd-serve-nonphp");
+        let base = guard.path();
+        let fakebin = fake_php_bin(base);
+        fake_node_bin(&fakebin);
+        let _path = ServePathLock::prepend(&fakebin);
+        let config_dir = base.join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let web = base.join("web");
+        fs::create_dir_all(&web).unwrap();
+        fs::write(web.join("composer.json"), "{}").unwrap();
+        let state = DaemonState::load(&config_dir).unwrap();
+        dispatch_result(&state, "projects.link", json!({"path": web, "domain": "myapp"}))
+            .await
+            .unwrap();
+        dispatch_result(
+            &state,
+            "projects.set_runtime",
+            json!({"path": web, "runtime": "node", "version": "24.22.1"}),
+        )
+        .await
+        .unwrap();
+
+        let (code, message) =
+            dispatch_result(&state, "projects.serve", json!({"path": web})).await.unwrap_err();
+        assert_eq!(code, -32602);
+        assert!(message.contains("pinned to node"), "{message}");
+        assert!(message.contains("clear_runtime"), "{message}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg(unix)]
+    async fn serve_fails_when_no_php_is_available() {
+        let guard = TempDirGuard::new("herd-serve-nophp");
+        let base = guard.path();
+        // An empty PATH hides every real binary, so the test is
+        // hermetic on machines that do have PHP installed.
+        let _path = ServePathLock::replace_with_empty();
+        let config_dir = base.join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let web = base.join("web");
+        fs::create_dir_all(&web).unwrap();
+        fs::write(web.join("composer.json"), "{}").unwrap();
+        let state = DaemonState::load(&config_dir).unwrap();
+        dispatch_result(&state, "projects.link", json!({"path": web, "domain": "myapp"}))
+            .await
+            .unwrap();
+
+        let (code, message) =
+            dispatch_result(&state, "projects.serve", json!({"path": web})).await.unwrap_err();
+        assert_eq!(code, -32602);
+        assert!(message.contains("runtimes.install"), "{message}");
     }
 }

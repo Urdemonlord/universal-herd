@@ -1,0 +1,279 @@
+//! End-to-end test of the PR-C serve methods against a real daemon
+//! served on a port 0 listener, with the state file pointed at a
+//! temp dir. Follows the `proxy_pr1.rs` pattern: one test function
+//! runs the whole flow sequentially.
+//!
+//! A fake `php` (a Python script) answers `--version` like PHP
+//! 8.3.12 and mimics `php -S` by binding the requested loopback
+//! address and answering every GET with 200. That proves resolve
+//! -> ServiceDef -> supervisor -> proxy route -> HTTP 200 through
+//! the proxy. It does NOT prove real PHP executes `.php` files:
+//! the sandbox has no PHP, so that stays a live-verify step on a
+//! machine with real PHP (design section 6.3, DIAGNOSIS.md).
+//!
+//! Unix-only: the fake `php` is an extensionless script, which
+//! Windows detection would not resolve as `php.exe`.
+
+#![cfg(unix)]
+
+use herd_daemon::{DaemonState, serve};
+use herd_protocol::{Request, Response};
+use serde_json::{Value, json};
+use std::{fs, path::PathBuf, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+};
+
+struct Client {
+    stream: tokio::net::tcp::OwnedWriteHalf,
+    reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
+    next_id: u64,
+}
+
+impl Client {
+    async fn connect(port: u16) -> Self {
+        let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (read, write) = stream.into_split();
+        Self { stream: write, reader: BufReader::new(read), next_id: 1 }
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Response {
+        let id = self.next_id;
+        self.next_id += 1;
+        let request = Request {
+            jsonrpc: "2.0".into(),
+            id: json!(id),
+            method: method.into(),
+            params,
+            token: Some("test-token".to_string()),
+        };
+        let mut bytes = serde_json::to_vec(&request).unwrap();
+        bytes.push(b'\n');
+        let line = match tokio::time::timeout(Duration::from_secs(30), async {
+            self.stream.write_all(&bytes).await.unwrap();
+            let mut line = String::new();
+            self.reader.read_line(&mut line).await.unwrap();
+            line
+        })
+        .await
+        {
+            Ok(line) => line,
+            Err(_) => panic!("RPC call {method} timed out after 30s"),
+        };
+        serde_json::from_str(&line).unwrap()
+    }
+
+    async fn ok(&mut self, method: &str, params: Value) -> Value {
+        let response = self.call(method, params).await;
+        assert!(response.error.is_none(), "{method} failed: {:?}", response.error);
+        response.result.unwrap()
+    }
+}
+
+/// Exclusive temp dir, removed on drop. Duplicated per file
+/// because each integration test is its own crate (precedent
+/// R2A-17).
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+static TEMP_DIR_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        for _ in 0..100 {
+            let n = TEMP_DIR_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path =
+                std::env::temp_dir().join(format!("{prefix}-{}-{nanos}-{n}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self { path },
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("cannot create temp dir {}: {error}", path.display()),
+            }
+        }
+        panic!("cannot create an exclusive temp dir for {prefix}");
+    }
+
+    fn path(&self) -> &PathBuf {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// A bound loopback listener held open so its port cannot be
+/// handed out again while a second port is chosen (R2A-22).
+async fn reserve_port() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").await.unwrap()
+}
+
+/// Wait until something accepts TCP on `port` (an upstream that is
+/// still starting up), up to ~2s.
+async fn wait_for_tcp(port: u16) {
+    for _ in 0..40 {
+        if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("nothing listening on 127.0.0.1:{port} after 2s");
+}
+
+/// One raw HTTP GET through the proxy. Returns (status, body).
+async fn http_get(port: u16, host: &str, path: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let text = String::from_utf8_lossy(&buf).to_string();
+    let status: u16 = text.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+    (status, body)
+}
+
+/// Fake `php`: `--version` like PHP 8.3.12, `php -S` by binding
+/// the requested loopback address and answering every GET with 200.
+const FAKE_PHP_SCRIPT: &str = r#"#!/usr/bin/env python3
+import http.server
+import sys
+
+if "--version" in sys.argv:
+    print("PHP 8.3.12 (cli) (built: Dec  3 2026 00:00:00) (NTS)")
+    sys.exit(0)
+
+# Mimic `php -S 127.0.0.1:PORT -t DOCROOT [ROUTER]`.
+addr = sys.argv[sys.argv.index("-S") + 1]
+host, port = addr.rsplit(":", 1)
+docroot = sys.argv[sys.argv.index("-t") + 1]
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"fake-php-ok"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+http.server.HTTPServer((host, int(port)), Handler).serve_forever()
+"#;
+
+/// Clears the test PATH prepend on drop, so a failing assert
+/// cannot poison later tests in this binary.
+struct FakePhpGuard;
+
+impl Drop for FakePhpGuard {
+    fn drop(&mut self) {
+        herd_daemon::runtimes::clear_test_path_prepend();
+    }
+}
+
+#[tokio::test]
+async fn serve_routes_through_proxy_and_unserve_falls_back() {
+    let guard = TempDirGuard::new("herd-serve-prc-test");
+    let base = guard.path();
+    let config_dir = base.join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+
+    // Fake php on the test PATH.
+    let fakebin = base.join("fakebin");
+    fs::create_dir_all(&fakebin).unwrap();
+    let php = fakebin.join("php");
+    fs::write(&php, FAKE_PHP_SCRIPT).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&php).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&php, perms).unwrap();
+    }
+    herd_daemon::runtimes::set_test_path_prepend(vec![fakebin]);
+    let _fake_php = FakePhpGuard;
+
+    // A PHP project: composer.json marker, Laravel-style
+    // public/index.php front controller, no static index.html
+    // (so the unserved route is the placeholder, not static).
+    let web = base.join("web");
+    fs::create_dir_all(web.join("public")).unwrap();
+    fs::write(web.join("composer.json"), "{}").unwrap();
+    fs::write(web.join("public").join("index.php"), "<?php echo 'hi';").unwrap();
+    let web = fs::canonicalize(&web).unwrap();
+
+    let state = DaemonState::load(&config_dir).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let serve_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        serve(listener, serve_state, "test-token".to_string()).await.unwrap();
+    });
+    let mut client = Client::connect(port).await;
+
+    let status = client.ok("system.status", json!({})).await;
+    assert_eq!(status["protocol"], "1.9");
+
+    client.ok("projects.link", json!({"path": web, "domain": "myapp"})).await;
+
+    let served = client.ok("projects.serve", json!({"path": web})).await;
+    assert_eq!(served["domain"], "myapp.test");
+    assert_eq!(served["url"], "http://myapp.test");
+    assert_eq!(served["runtime"], "php");
+    assert_eq!(served["version"], "8.3.12");
+    let serve_port = served["port"].as_u64().expect("serve must report a port") as u16;
+    assert_ne!(serve_port, 0);
+
+    // The route for the domain is the proxy to the php service.
+    let routes = client.ok("proxy.routes", json!({})).await;
+    let route = routes["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["domain"] == "myapp.test")
+        .cloned()
+        .unwrap_or_else(|| panic!("no route for myapp.test: {routes}"));
+    assert_eq!(route["target"], "proxy");
+    assert_eq!(route["service"], "php-myapp-test");
+    assert_eq!(route["port"], serve_port);
+
+    // Start the proxy and prove a real HTTP request reaches the
+    // fake php through it.
+    let proxy_reservation = reserve_port().await;
+    let tls_reservation = reserve_port().await;
+    let proxy_port = proxy_reservation.local_addr().unwrap().port();
+    let tls_port = tls_reservation.local_addr().unwrap().port();
+    assert_ne!(proxy_port, tls_port, "reserved HTTP and TLS ports must differ");
+    drop(proxy_reservation);
+    drop(tls_reservation);
+    client.ok("proxy.start", json!({"port": proxy_port, "tls_port": tls_port})).await;
+    wait_for_tcp(serve_port).await;
+    let (status, body) = http_get(proxy_port, "myapp.test", "/").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, "fake-php-ok");
+
+    // Unserve: the service stops, its definition is gone, and
+    // the route falls back to the placeholder (no index.html).
+    let unserved = client.ok("projects.unserve", json!({"path": web})).await;
+    assert_eq!(unserved["serving"], false);
+    let routes = client.ok("proxy.routes", json!({})).await;
+    let route = routes["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["domain"] == "myapp.test")
+        .cloned()
+        .unwrap();
+    assert_eq!(route["target"], "placeholder");
+
+    client.ok("proxy.stop", json!({})).await;
+}

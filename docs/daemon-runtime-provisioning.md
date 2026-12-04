@@ -1,0 +1,153 @@
+# Daemon runtime provisioning (PR-C: serve)
+
+Dokumen ini pasangan `runtime-provisioning-design.md`: PR-A
+(install + registry) dan PR-B (defaults + resolution) sudah
+jalan; PR ini menutup ketiganya dengan serve per site dan
+`herd php` / `herd composer`. Protocol: **1.9** (naik dari
+1.8; method atau field baru wajib menaikkan versi protokol,
+bukan cuma versi aplikasi). Skema tetap 2: tidak ada tabel
+baru, serve hanya menambah baris `services` lewat
+`add_service` yang sudah ada.
+
+## Method baru
+
+| Method | Params | Hasil |
+|---|---|---|
+| `projects.serve` | `path` | `{"path", "domain", "url", "port", "runtime", "version", "note"}` |
+| `projects.unserve` | `path` | `{"path", "serving": false}` |
+
+`projects.list` diperkaya: tiap proyek mendapat field
+`"serving"`, `null` atau `{"port": N}`, turunan dari service
+yang berjalan, bukan field state baru.
+
+## `projects.serve`
+
+1. Proyek harus dikenal (cek yang sama dengan
+   `projects.set_runtime`) DAN punya domain (link menang, lalu
+   auto-domain). Proyek bersarang tanpa domain ditolak dengan
+   pesan yang menyebut `projects.link`.
+2. Pin ke runtime selain php ditolak dengan jelas (serve hanya
+   melayani PHP, desain Q6); tanpa penolakan ini pin node akan
+   diabaikan diam-diam karena resolver memfilter pin per
+   runtime.
+3. PHP di-resolve mengikuti §4.4 (pin php -> default php ->
+   sistem php), pola yang sama dengan `runtimes.which`:
+   deteksi PATH-only + companion, resolve di blocking thread.
+   Bila tidak ada PHP, error resolver sendiri yang menyebut
+   `runtimes.install`.
+4. Daemon mensintesis `ServiceDef` kind `"php"` bernama
+   `php-<domain>` (titik disanitasi jadi `-`, karena nama
+   service hanya mengizinkan `a-z, 0-9, '-'`), lalu
+   `add_service` + `Supervisor::start`. Bila start gagal,
+   definisi dihapus lagi supaya serve yang gagal tidak
+   meninggalkan definisi mati. Serve kedua selagi berjalan
+   ditolak ("already serving", beserta portnya).
+5. Port dialokasi dengan bind 127.0.0.1:0 lalu dilepas; bila
+   start gagal, ulangi dengan port baru, maks 3 percobaan
+   total, lalu kembalikan error terakhir (desain §6.1; TOCTOU
+   diterima).
+
+Satu lock `runtimes` dipegang selama handler (resolve +
+create + start tidak bisa disela uninstall), lalu lock store
+write dipegang selama add + start (urutan lock store lalu
+supervisor, seperti `services.start`).
+
+### Docroot dan router
+
+Docroot = kandidat pertama yang berisi `index.php` di antara
+`public` lalu root proyek. Router = `<docroot>/index.php`
+bila ada, jadi front controller Laravel
+(`public/index.php`) jalan; bila tidak ada `index.php` di
+mana pun, docroot = root proyek dan tanpa argumen router.
+
+Argumen service: `["-S", "127.0.0.1:<port>", "-t",
+<docroot>]` + router bila ada. Command = path absolut
+binary PHP hasil resolve.
+
+### Rute
+
+Tidak ada perubahan proxy: `route_target` sudah
+memprioritaskan service yang berjalan dengan workdir =
+proyek dan mendeklarasikan port, jadi domain proyek
+otomatis mengarah ke `php -S`. Setelah unserve, rute
+kembali ke static / placeholder seperti sebelumnya.
+
+### Batas `php -S`
+
+`php -S` single-threaded dan hanya untuk development:
+respons serve membawa field `note` yang menyatakannya
+("php -S is a single-threaded development server;
+concurrent requests queue"), dan CHANGELOG mencatatnya.
+Tidak ada php-fpm / FastCGI / nginx di PR ini.
+
+## `projects.unserve`
+
+Mencari definisi serve berdasarkan workdir (kind `"php"`),
+bukan domain: domain tidak bisa diturunkan untuk proyek
+parked yang direktorinya sudah dihapus, dan satu proyek
+yang di-link dua kali bisa punya dua definisi serve.
+Setiap definisi yang cocok dihentikan (bila berjalan) dan
+dihapus. Bila tidak ada yang cocok, tetap berhasil dengan
+`{"serving": false}` (idempotent).
+
+## `herd php` / `herd composer`
+
+Keduanya subcommand top-level CLI yang memanggil
+`runtimes.which` dengan path = direktori kerja saat ini,
+lalu men-spawn binary hasil resolve dengan argumen
+pengguna (verbatim, termasuk yang diawali `-`), mewarisi
+stdio, dan keluar dengan exit code anaknya.
+
+- `herd php artisan migrate` = `php artisan migrate`
+  dengan php proyek itu.
+- `herd composer install` = `php <composer.phar>
+  install` dengan php proyek itu. Bila phar belum ada,
+  error jelas: jalankan `herd runtimes install php` dulu.
+
+## `composer.phar`
+
+`runtimes.install php` juga mengunduh `composer.phar`
+terbaru dari getcomposer.org ke
+`<config_dir>/runtimes/composer/composer.phar` (desain
+§4.2), di kedua arm php (zip Windows dan system-manager),
+SEBELUM baris registry dicatat: kegagalan phar tidak
+meninggalkan baris setengah jadi, dan retry mengadopsi
+direktori PHP yang sudah ada. Unduh memakai `HttpClient`
++ `verify_file_sha256` yang sudah ada, temp + rename
+atomik, dan idempotent (phar yang sudah ada dan cocok
+checksum-nya tidak diunduh ulang). Checksum diambil dari
+file SHA-256 penerbit
+(`https://getcomposer.org/composer.phar.sha256`) dan harus
+ter-parse sebagai satu digest 64-hex; tanpa ekspektasi yang
+bisa dipercaya, install gagal (desain §4.3 aturan 2).
+
+## Yang tidak ada di sini
+
+Desktop pin UI (v0.4.0), auto-start (Q5), per-version
+php.ini (Q7), ukuran disk di `runtimes.list` (Q8), managed
+database, php-fpm / FastCGI / nginx, Xdebug, Windows ARM,
+PHP 7.4/8.6, menebak start command Node (Q6).
+
+## Tes
+
+- Unit: sintesis `php_service_def` / docroot / router /
+  nama service; `ensure_composer_phar` dengan
+  `FixtureHttpClient` (unduh + verifikasi, lewati file yang
+  cocok, ganti file korup, tolak digest buruk dan file
+  checksum malformed).
+- Dispatch (`lib.rs`): serve butuh proyek dikenal, butuh
+  domain, menolak pin non-php, gagal jelas tanpa PHP, dan
+  siklus serve -> list -> serve kedua ditolak -> unserve ->
+  serve lagi, semua dengan fake `php` (skrip Python yang
+  menjawab `--version` dan mengikat seperti `php -S`).
+- Integrasi (`tests/serve_prc.rs`): daemon sungguhan +
+  proxy sungguhan; GET lewat proxy dengan Host
+  `myapp.test` mengembalikan 200 dari fake php, lalu
+  unserve mengembalikan rute ke placeholder.
+- Live (`HERD_LIVE_DOWNLOAD=1`): unduh `composer.phar`
+  sungguhan dari getcomposer.org + verifikasi terhadap
+  checksum penerbit + idempotence.
+- Belum terbukti di sandbox (tidak ada PHP): eksekusi
+  `index.php` sungguhan oleh `php -S`, router Laravel,
+  ganti pin lalu request memakai versi baru. Itu tes live
+  desain §6.3 di Windows/macOS dengan PHP nyata.

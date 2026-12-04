@@ -67,12 +67,12 @@ laptop. The project stays open source (MIT) and follows Pakem
   **Usulan**, needs a certificate, never discussed with Arya.
 - Runtime provisioning: install + per-site switch for PHP/Node/etc.
   (Laravel Herd parity: Herd bundles PHP 7.4-8.5, per-site pin via
-  isolate). **Usulan**, partially implemented (PR-A + PR-B):
+  isolate). **Usulan**, implemented (PR-A + PR-B + PR-C):
   `runtimes install`/`uninstall`/`list` for Node (all OS) and PHP
   (Windows zip, macOS/Linux via the OS package manager), schema 1
-  to 2, protocol 1.7 (PR-A) and 1.8 with `runtimes use`/`which`
-  (PR-B). Still open: per-site serve and `herd php`/`composer`
-  (PR-C), runtime pin UI.
+  to 2, protocol 1.7 (PR-A), 1.8 with `runtimes use`/`which`
+  (PR-B), and 1.9 with per-site serve and `herd php`/`composer`
+  (PR-C). Still open: runtime pin UI.
 - Managed database services: download + manage MySQL, PostgreSQL, Redis
   as named services (Herd Pro parity). **Usulan**, today services only
   run binaries that already exist on the machine.

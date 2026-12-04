@@ -348,7 +348,7 @@ async fn schema_v1_database_loads_through_the_daemon() {
     }
     let (mut client, _port) = start_daemon(&config_dir).await;
     let status = client.ok("system.status", json!({})).await;
-    assert_eq!(status["protocol"], "1.8");
+    assert_eq!(status["protocol"], "1.9");
     let listed = client.ok("runtimes.list", json!({})).await;
     assert!(listed["runtimes"].is_array());
     // The database on disk is version 2 now.
@@ -775,4 +775,53 @@ async fn startup_reconciles_pending_installs() {
     assert!(read_pending_install(&config_dir, "node", "22.23.5").is_none());
     assert!(read_pending_install(&config_dir, "php", "8.3.37").is_none());
     assert!(read_pending_install(&config_dir, "node", "22.22.0").is_some());
+}
+
+/// A real composer.phar download from getcomposer.org, through
+/// the same `ensure_composer_phar` the PHP install arms call:
+/// fetch the publisher checksum, download the phar, verify, and
+/// place it. Only runs when `HERD_LIVE_DOWNLOAD=1` is set, so CI
+/// never touches the network for it; run it in the sandbox with
+/// the variable set before opening the PR. A second call proves
+/// idempotence (the matching file is kept, not re-downloaded).
+#[test]
+fn live_composer_phar_download_and_verify() {
+    if std::env::var("HERD_LIVE_DOWNLOAD").as_deref() != Ok("1") {
+        eprintln!("skipping live composer.phar test (set HERD_LIVE_DOWNLOAD=1 to run it)");
+        return;
+    }
+    use herd_daemon::install::{
+        HttpClient, InstallUrls, RustlsHttpClient, composer_phar_path, ensure_composer_phar,
+        sha256_hex,
+    };
+    let dir_guard = TempDirGuard::new("herd-composer-live-test");
+    let base = dir_guard.path().clone();
+    let config_dir = base.join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    let urls = InstallUrls::default();
+    let http = RustlsHttpClient::new();
+    let placed = ensure_composer_phar(&config_dir, &urls, &http)
+        .expect("live composer.phar download must succeed");
+    assert_eq!(placed, composer_phar_path(&config_dir));
+    let bytes = fs::read(&placed).unwrap();
+    assert!(bytes.len() > 1_000_000, "composer.phar is ~3 MB, got {}", bytes.len());
+    assert!(bytes.starts_with(b"#!/usr/bin/env php\n<?php"), "composer.phar must be a PHP archive");
+    // The placed file verifies against the publisher checksum
+    // fetched live, not just against itself.
+    let expected = String::from_utf8(
+        http.fetch_bytes(
+            &urls.composer_phar_sha256,
+            8 * 1024 * 1024,
+            std::time::Duration::from_secs(30),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let expected = expected.split_whitespace().next().unwrap();
+    assert_eq!(sha256_hex(&bytes), expected);
+    // Idempotent: the second call keeps the file (same mtime).
+    let before = fs::metadata(&placed).unwrap().modified().unwrap();
+    let placed_again = ensure_composer_phar(&config_dir, &urls, &http).unwrap();
+    assert_eq!(placed_again, placed);
+    assert_eq!(fs::metadata(&placed).unwrap().modified().unwrap(), before);
 }

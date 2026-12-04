@@ -62,6 +62,25 @@ enum Command {
     },
     /// Check the DNS, proxy, and CA layers and report each one.
     Doctor,
+    /// Run the PHP binary this project resolves to (pin, then
+    /// global default, then system), passing all arguments
+    /// through verbatim: `herd php artisan migrate`.
+    Php {
+        /// Arguments passed verbatim to the resolved php binary;
+        /// values starting with `-` are accepted, not parsed as
+        /// flags.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Run Composer with the PHP binary this project resolves to:
+    /// `herd composer install`. The phar is provisioned by
+    /// `herd runtimes install php`.
+    Composer {
+        /// Arguments passed verbatim to Composer; values starting
+        /// with `-` are accepted, not parsed as flags.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -95,6 +114,13 @@ enum ProjectCommand {
     },
     /// Remove a project's runtime pin.
     ClearRuntime { path: PathBuf },
+    /// Serve a project with `php -S` on its `.test` domain, using
+    /// the PHP binary the project resolves to (pin, then global
+    /// default, then system).
+    Serve { path: PathBuf },
+    /// Stop serving a project started with `projects serve` and
+    /// remove its synthesized service.
+    Unserve { path: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -320,6 +346,16 @@ async fn main() -> Result<()> {
             let absolute = herd_daemon::stored_dir(&path);
             print_call("projects.clear_runtime", json!({"path": absolute})).await
         }
+        Command::Projects { command: ProjectCommand::Serve { path } } => {
+            let absolute = canonical_dir(&path)?;
+            print_call("projects.serve", json!({"path": absolute})).await
+        }
+        Command::Projects { command: ProjectCommand::Unserve { path } } => {
+            // Unserve must also work after the directory was deleted,
+            // so resolve the stored path without requiring it to exist.
+            let absolute = herd_daemon::stored_dir(&path);
+            print_call("projects.unserve", json!({"path": absolute})).await
+        }
         Command::Runtimes { command: RuntimeCommand::List } => {
             print_call("runtimes.list", json!({})).await
         }
@@ -423,6 +459,8 @@ async fn main() -> Result<()> {
             }
         }
         Command::Doctor => print_call("system.doctor", json!({})).await,
+        Command::Php { args } => run_php(&args).await,
+        Command::Composer { args } => run_composer(&args).await,
         Command::Services { command: ServiceCommand::List } => {
             print_call("services.list", json!({})).await
         }
@@ -546,4 +584,58 @@ async fn call(method: &str, params: Value) -> Result<Value> {
         anyhow::bail!("daemon error {}: {}", error.code, error.message);
     }
     Ok(response.result.unwrap_or(Value::Null))
+}
+
+/// Resolve the php binary for the current directory via
+/// `runtimes.which` (project pin, then global default, then the
+/// system version), then run it with the user's arguments,
+/// inheriting stdio, and exit with the child's exit code. This
+/// is `herd php`; `herd composer` shares the resolution.
+async fn resolve_php_binary() -> Result<String> {
+    let cwd = std::env::current_dir()?;
+    let which = call("runtimes.which", json!({"path": cwd, "runtime": "php"})).await?;
+    which["binary"]
+        .as_str()
+        .map(str::to_string)
+        .context("`runtimes.which` returned no binary for php")
+}
+
+/// Run the resolved php binary with the user's arguments
+/// (`herd php`), inheriting stdio, and exit with the child's
+/// exit code.
+async fn run_php(args: &[String]) -> Result<()> {
+    let binary = resolve_php_binary().await?;
+    let code = spawn_inherit(&binary, args).await?;
+    std::process::exit(code);
+}
+
+/// Run Composer with the resolved php binary (`herd composer`):
+/// `php <composer.phar> <args>`. The phar is provisioned by
+/// `runtimes.install php` (design section 4.2).
+async fn run_composer(args: &[String]) -> Result<()> {
+    let config_dir = herd_daemon::config_dir()?;
+    let phar = herd_daemon::install::composer_phar_path(&config_dir);
+    if !phar.exists() {
+        anyhow::bail!("composer.phar is not installed; run `herd runtimes install php` first");
+    }
+    let binary = resolve_php_binary().await?;
+    let mut full_args = vec![phar.to_string_lossy().into_owned()];
+    full_args.extend(args.iter().cloned());
+    let code = spawn_inherit(&binary, &full_args).await?;
+    std::process::exit(code);
+}
+
+/// Spawn a binary with inherited stdio and wait for it,
+/// returning its exit code (1 when the process was killed by a
+/// signal instead of exiting).
+async fn spawn_inherit(binary: &str, args: &[String]) -> Result<i32> {
+    let mut child = tokio::process::Command::new(binary)
+        .args(args)
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+        .with_context(|| format!("cannot run {binary}"))?;
+    let status = child.wait().await?;
+    Ok(status.code().unwrap_or(1))
 }
