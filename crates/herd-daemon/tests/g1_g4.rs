@@ -89,6 +89,41 @@ fn free_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
+/// Run a command and return its stdout, trimmed and truncated.
+/// Best-effort diagnostics only: a command that cannot spawn
+/// reports as unavailable, and a non-zero exit with empty stdout
+/// is an empty answer (lsof exits 1 when nothing matches), not
+/// an error. Never panics.
+fn run_capture(program: &str, args: &[&str]) -> String {
+    let output = std::process::Command::new(program).args(args).output();
+    match output {
+        Ok(output) => {
+            let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            text.chars().take(1500).collect()
+        }
+        Err(error) => format!("unavailable: {error}"),
+    }
+}
+
+/// `lsof` for one pid's TCP sockets: `-a` is required, without
+/// it lsof ORs `-p` and `-i` and lists other processes' sockets
+/// too. Tried as `lsof` first, then `/usr/sbin/lsof` (its system
+/// location on macOS) when the bare name cannot spawn. An empty
+/// answer means the pid holds no TCP sockets.
+fn run_capture_lsof(pid: u64) -> String {
+    let pid_string = pid.to_string();
+    let args = ["-a", "-p", pid_string.as_str(), "-n", "-P", "-i", "TCP"];
+    let first = run_capture("lsof", &args);
+    if !first.starts_with("unavailable: ") {
+        return if first.is_empty() { "(no TCP sockets)".to_string() } else { first };
+    }
+    let second = run_capture("/usr/sbin/lsof", &args);
+    if second.starts_with("unavailable: ") {
+        return second;
+    }
+    if second.is_empty() { "(no TCP sockets)".to_string() } else { second }
+}
+
 #[tokio::test]
 async fn g1_park_link_list_and_g4_service_lifecycle() {
     let base = std::env::temp_dir().join(format!("herd-g1g4-test-{}", std::process::id()));
@@ -288,8 +323,31 @@ async fn g1_park_link_list_and_g4_service_lifecycle() {
         })
         .await
         .unwrap();
+        // Round 5 PR #35: inspect the child itself. The round-4
+        // probe says "no listener, SYN hangs" but cannot say WHAT
+        // the pid is doing. `ps` shows its real command line,
+        // parent, and state (T = stopped, Z = zombie, S/R = alive);
+        // `lsof -a -p PID -i TCP` shows every TCP socket it holds
+        // (a LISTEN line on another address/port proves it bound
+        // elsewhere, no lines prove it never bound). Both are
+        // best-effort and run on a blocking thread like the probe.
+        let child_pid = entry["pid"].as_u64().unwrap_or(0);
+        let (child_ps, child_sockets) = if child_pid == 0 {
+            ("(no pid)".to_string(), "(no pid)".to_string())
+        } else {
+            tokio::task::spawn_blocking(move || {
+                let ps = run_capture(
+                    "ps",
+                    &["-p", &child_pid.to_string(), "-o", "pid,ppid,stat,command"],
+                );
+                let lsof = run_capture_lsof(child_pid);
+                (ps, lsof)
+            })
+            .await
+            .unwrap()
+        };
         panic!(
-            "python http.server never became healthy; pid={} last_exit_code={} log={:?} loop={:?} worst_rpc={:?} worst_sleep={:?} probe_connect={} probe_bind={}",
+            "python http.server never became healthy; pid={} last_exit_code={} log={:?} loop={:?} worst_rpc={:?} worst_sleep={:?} probe_connect={} probe_bind={} child_ps={} child_sockets={}",
             entry["pid"],
             entry["last_exit_code"],
             logs["lines"],
@@ -297,7 +355,9 @@ async fn g1_park_link_list_and_g4_service_lifecycle() {
             worst_rpc,
             worst_sleep,
             probe_connect,
-            probe_bind
+            probe_bind,
+            child_ps,
+            child_sockets
         );
     }
     assert_eq!(client.err_code("services.remove", json!({"name": "websvc"})).await, -32602);
