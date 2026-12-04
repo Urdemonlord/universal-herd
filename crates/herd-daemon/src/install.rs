@@ -163,8 +163,10 @@ pub fn ensure_composer_phar(
         let _ = fs::remove_file(&temp);
         return Err(error);
     }
-    fs::rename(&temp, &dest)
-        .map_err(|error| format!("cannot place {}: {error}", dest.display()))?;
+    if let Err(error) = fs::rename(&temp, &dest) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("cannot place {}: {error}", dest.display()));
+    }
     Ok(dest)
 }
 
@@ -1827,6 +1829,19 @@ pub fn reconcile_pending_installs(config_dir: &Path, store: &mut StateStore) {
     for pending in read_pending_installs(config_dir) {
         match try_adopt_pending(config_dir, &pending) {
             Ok(Some(installed)) => {
+                // Round 1 PR #35: a PHP row must never be recorded
+                // without composer.phar. The phar is provisioned
+                // by the install handler, after the PHP install
+                // itself; if that step failed, the marker stays
+                // and the retry adopts the directory and provisions
+                // the phar. Recording the row here would report
+                // PHP as installed while `herd composer` has
+                // nothing to run. (The check is existence only:
+                // a placed phar always matched the publisher
+                // digest when it was placed.)
+                if installed.runtime == "php" && !composer_phar_path(config_dir).is_file() {
+                    continue;
+                }
                 let row = RuntimeInstall {
                     runtime: installed.runtime.clone(),
                     version: installed.version.clone(),
@@ -1996,6 +2011,25 @@ pub fn install_php_windows(
         // `install_node`).
         if let Some(installed) = adopt_orphan_install(config_dir, "php", &full)? {
             return Ok(installed);
+        }
+        // Round 1 PR #35: a directory that probes to the
+        // requested version is adopted even without a marker
+        // (a PHP install from before markers existed, or a
+        // registered install being re-run). The caller then
+        // provisions composer.phar and upserts the registry
+        // row, so reinstalling an existing PHP is the recovery
+        // for a missing phar instead of an error. A directory
+        // that probes to another version, or not at all, is
+        // still refused as before.
+        if let Ok(probed) = probe_installed("php", SOURCE_PHP_ZIP, &dir)
+            && probed == full
+        {
+            return Ok(Installed {
+                runtime: "php".to_string(),
+                version: full,
+                path: dir,
+                source: SOURCE_PHP_ZIP,
+            });
         }
         return Err(format!(
             "PHP {full} is already installed at {}; run `runtimes.uninstall` first",
@@ -2854,6 +2888,53 @@ mod tests {
         );
     }
 
+    /// Round 1 PR #35: a PHP directory from before PR-C (no
+    /// pending marker) that probes to the requested version is
+    /// adopted, so re-running the install provisions
+    /// composer.phar instead of refusing "already installed".
+    #[test]
+    #[cfg(unix)]
+    fn install_php_windows_adopts_an_existing_directory_that_probes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDirGuard::new("php-adopt-no-marker");
+        let install = install_dir(&dir, "php", "8.3.37");
+        fs::create_dir_all(&install).unwrap();
+        let php = install.join("php");
+        fs::write(&php, "#!/bin/sh\necho \"PHP 8.3.37 (cli) (built: Dec  3 2026)\"\n").unwrap();
+        fs::set_permissions(&php, fs::Permissions::from_mode(0o755)).unwrap();
+        let urls = InstallUrls {
+            php_releases_api: "https://fixtures.invalid/php-api".to_string(),
+            php_downloads: "https://fixtures.invalid/php-dl".to_string(),
+            ..InstallUrls::default()
+        };
+        // No fixture bytes registered: adoption must not download.
+        let http = FixtureHttpClient::default();
+        let adopted = install_php_windows(&dir, "8.3.37", &urls, &http).unwrap();
+        assert_eq!(adopted.version, "8.3.37");
+        assert_eq!(adopted.path, install);
+        assert_eq!(adopted.source, SOURCE_PHP_ZIP);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn install_php_windows_still_refuses_a_mismatched_existing_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDirGuard::new("php-adopt-mismatch");
+        let install = install_dir(&dir, "php", "8.3.37");
+        fs::create_dir_all(&install).unwrap();
+        let php = install.join("php");
+        fs::write(&php, "#!/bin/sh\necho \"PHP 8.3.36 (cli) (built: Dec  3 2026)\"\n").unwrap();
+        fs::set_permissions(&php, fs::Permissions::from_mode(0o755)).unwrap();
+        let urls = InstallUrls {
+            php_releases_api: "https://fixtures.invalid/php-api".to_string(),
+            php_downloads: "https://fixtures.invalid/php-dl".to_string(),
+            ..InstallUrls::default()
+        };
+        let http = FixtureHttpClient::default();
+        let error = install_php_windows(&dir, "8.3.37", &urls, &http).unwrap_err();
+        assert!(error.contains("already installed"), "unexpected error: {error}");
+    }
+
     #[test]
     fn install_php_windows_rejects_a_wrong_sbom_hash() {
         let dir = TempDirGuard::new("php-bad-sbom");
@@ -3532,6 +3613,29 @@ chmod +x "$DIR/bin/php"
         let error = ensure_composer_phar(&dir, &urls, &http).unwrap_err();
         assert!(error.contains("SHA-256 mismatch"), "unexpected error: {error}");
         assert!(!composer_phar_path(&dir).exists());
+    }
+
+    #[test]
+    fn ensure_composer_phar_removes_temp_when_placement_fails() {
+        let dir = TempDirGuard::new("composer-phar-placement");
+        let phar = b"fake-composer-phar";
+        let digest = sha256_hex(phar);
+        let dest = composer_phar_path(&dir);
+        // A directory at the destination makes the final rename
+        // fail; the verified temp download must not be left behind.
+        fs::create_dir_all(&dest).unwrap();
+        let urls = composer_fixture_urls();
+        let http = FixtureHttpClient::default()
+            .with(&urls.composer_phar_sha256, format!("{digest}\n"))
+            .with(&urls.composer_phar, phar.to_vec());
+        let error = ensure_composer_phar(&dir, &urls, &http).unwrap_err();
+        assert!(error.contains("cannot place"), "unexpected error: {error}");
+        let leftovers: Vec<_> = fs::read_dir(dest.parent().unwrap())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".composer-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp download left behind: {leftovers:?}");
     }
 
     #[test]

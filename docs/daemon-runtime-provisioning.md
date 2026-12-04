@@ -64,6 +64,15 @@ Argumen service: `["-S", "127.0.0.1:<port>", "-t",
 <docroot>]` + router bila ada. Command = path absolut
 binary PHP hasil resolve.
 
+Batasan: `php -S` menjalankan router untuk setiap request,
+termasuk aset statis; router harus mengembalikan `false`
+supaya file dilayani apa adanya, dan `public/index.php`
+Laravel tidak pernah mengembalikan `false`. Jadi request ke
+aset statis di docroot (mis. `/css/app.css`) ditangani front
+controller, bukan dilayani langsung sebagai file. Router
+sintesis ala `server.php` Laravel adalah keputusan desain
+yang masih terbuka, bukan bagian PR ini.
+
 ### Rute
 
 Tidak ada perubahan proxy: `route_target` sudah

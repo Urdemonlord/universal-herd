@@ -65,6 +65,7 @@ enum Command {
     /// Run the PHP binary this project resolves to (pin, then
     /// global default, then system), passing all arguments
     /// through verbatim: `herd php artisan migrate`.
+    #[command(disable_help_flag = true)]
     Php {
         /// Arguments passed verbatim to the resolved php binary;
         /// values starting with `-` are accepted, not parsed as
@@ -75,6 +76,7 @@ enum Command {
     /// Run Composer with the PHP binary this project resolves to:
     /// `herd composer install`. The phar is provisioned by
     /// `herd runtimes install php`.
+    #[command(disable_help_flag = true)]
     Composer {
         /// Arguments passed verbatim to Composer; values starting
         /// with `-` are accepted, not parsed as flags.
@@ -626,8 +628,9 @@ async fn run_composer(args: &[String]) -> Result<()> {
 }
 
 /// Spawn a binary with inherited stdio and wait for it,
-/// returning its exit code (1 when the process was killed by a
-/// signal instead of exiting).
+/// returning its exit code. On Unix a child killed by a signal
+/// reports 128 + the signal number, so callers can tell a signal
+/// death from a normal failure; elsewhere it is 1.
 async fn spawn_inherit(binary: &str, args: &[String]) -> Result<i32> {
     let mut child = tokio::process::Command::new(binary)
         .args(args)
@@ -637,5 +640,36 @@ async fn spawn_inherit(binary: &str, args: &[String]) -> Result<i32> {
         .spawn()
         .with_context(|| format!("cannot run {binary}"))?;
     let status = child.wait().await?;
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return Ok(128 + signal);
+    }
     Ok(status.code().unwrap_or(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn php_help_flag_is_forwarded_to_the_child() {
+        let cli = Cli::try_parse_from(["herd", "php", "--help"]).expect("parse must succeed");
+        let Command::Php { args } = cli.command else { panic!("expected Php") };
+        assert_eq!(args, vec!["--help".to_string()]);
+    }
+
+    #[test]
+    fn composer_help_flag_is_forwarded_to_the_child() {
+        let cli = Cli::try_parse_from(["herd", "composer", "--help"]).expect("parse must succeed");
+        let Command::Composer { args } = cli.command else { panic!("expected Composer") };
+        assert_eq!(args, vec!["--help".to_string()]);
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn spawn_inherit_maps_signal_death_to_128_plus_signal() {
+        let code =
+            spawn_inherit("sh", &["-c".to_string(), "kill -TERM $$".to_string()]).await.unwrap();
+        assert_eq!(code, 128 + 15);
+    }
 }

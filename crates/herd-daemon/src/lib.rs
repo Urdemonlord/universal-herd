@@ -332,6 +332,22 @@ async fn detect_runtimes_companions(state: &DaemonState) -> Vec<RuntimeInfo> {
         .unwrap_or_default()
 }
 
+/// The pin for a path, or for the nearest ancestor that has
+/// one: `herd php` runs from anywhere inside a project (often a
+/// subdirectory like `public`), and the containing project's pin
+/// is the one that applies. Exact path first, then ancestors,
+/// nearest wins.
+fn pin_for_path_or_ancestor(pins: &[RuntimePin], path: &Path) -> Option<RuntimePin> {
+    let mut current = Some(path);
+    while let Some(dir) = current {
+        if let Some(pin) = pins.iter().find(|pin| pin.path == path_string(dir)) {
+            return Some(pin.clone());
+        }
+        current = dir.parent();
+    }
+    None
+}
+
 /// If a pin or default for a runtime other than `install.runtime`
 /// would stop resolving when `install` is removed, return a message
 /// saying so. A companion binary (npm inside a Herd Node archive)
@@ -1669,11 +1685,10 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             // to the default and the system version.
             let (installs, defaults, pin) = {
                 let store = state.store.read().await;
-                let path = path_string(&path);
                 (
                     store.state.runtime_installs.clone(),
                     store.state.runtime_defaults.clone(),
-                    store.runtime_pin(&path).cloned(),
+                    pin_for_path_or_ancestor(&store.state.runtime_pins, &path),
                 )
             };
             // PATH-only: the system step (§4.4 step 4) must see
@@ -2819,6 +2834,10 @@ pub fn read_token() -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Round 1 PR #35: every consumer of these is `cfg(unix)`
+    // (the fake-php serve tests), so on Windows the import was
+    // unused and clippy failed the build.
+    #[cfg(unix)]
     use crate::runtimes::{
         TEST_PATH_LOCK, clear_test_path_prepend, set_test_path_override, set_test_path_prepend,
     };
@@ -3658,6 +3677,10 @@ mod tests {
     /// One dispatch call, unwrapped to either the result value or
     /// the (code, message) error. The serve tests use this instead
     /// of repeating the match on `Response`.
+    // Round 1 PR #35: the only callers are the `cfg(unix)` serve
+    // tests, so on Windows this was never used and clippy failed
+    // the build.
+    #[cfg(unix)]
     async fn dispatch_result(
         state: &Arc<DaemonState>,
         method: &str,
@@ -3846,6 +3869,11 @@ http.server.HTTPServer((host, int(port)), Handler).serve_forever()
         fs::create_dir_all(web.join("public")).unwrap();
         fs::write(web.join("composer.json"), "{}").unwrap();
         fs::write(web.join("public").join("index.php"), "<?php echo 'hi';").unwrap();
+        // Round 1 PR #35: serve canonicalizes the project path,
+        // so on macOS the service reports /private/var/... while
+        // this test compared against /var/... (the symlinked temp
+        // dir). Canonicalize here, like serve_prc.rs does.
+        let web = fs::canonicalize(&web).unwrap();
         let state = DaemonState::load(&config_dir).unwrap();
 
         let linked =

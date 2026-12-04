@@ -72,7 +72,9 @@ laptop. The project stays open source (MIT) and follows Pakem
   (Windows zip, macOS/Linux via the OS package manager), schema 1
   to 2, protocol 1.7 (PR-A), 1.8 with `runtimes use`/`which`
   (PR-B), and 1.9 with per-site serve and `herd php`/`composer`
-  (PR-C). Still open: runtime pin UI.
+  (PR-C; live PHP execution proven on Linux only, Windows/macOS
+  and framework routing not live-tested). Still open: runtime
+  pin UI.
 - Managed database services: download + manage MySQL, PostgreSQL, Redis
   as named services (Herd Pro parity). **Usulan**, today services only
   run binaries that already exist on the machine.

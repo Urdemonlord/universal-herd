@@ -19,7 +19,13 @@
 use herd_daemon::{DaemonState, serve};
 use herd_protocol::{Request, Response};
 use serde_json::{Value, json};
-use std::{fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -181,6 +187,73 @@ impl Drop for FakePhpGuard {
     }
 }
 
+/// One synchronous JSON-RPC call over a blocking TCP
+/// connection, for use in Drop (which cannot await). Best
+/// effort: every failure is swallowed, the daemon may already
+/// be gone.
+fn rpc_sync(port: u16, method: &str, params: Value) {
+    let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else { return };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let request = Request {
+        jsonrpc: "2.0".into(),
+        id: json!(0),
+        method: method.into(),
+        params,
+        token: Some("test-token".to_string()),
+    };
+    let Ok(mut bytes) = serde_json::to_vec(&request) else { return };
+    bytes.push(b'\n');
+    if stream.write_all(&bytes).is_err() {
+        return;
+    }
+    let mut buf = [0u8; 4096];
+    let _ = stream.read(&mut buf);
+}
+
+/// Stops a served project and the proxy when dropped, so a
+/// failing assertion after `projects.serve` cannot leak the
+/// fake PHP process (the supervisor runs it with
+/// `kill_on_drop(false)`, so only an explicit stop ends it).
+/// Disarm after an explicit unserve.
+struct ServeGuard {
+    port: u16,
+    web: PathBuf,
+    armed: bool,
+}
+
+impl ServeGuard {
+    fn new(port: u16, web: PathBuf) -> Self {
+        Self { port, web, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ServeGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        rpc_sync(self.port, "projects.unserve", json!({"path": self.web}));
+        rpc_sync(self.port, "proxy.stop", json!({}));
+    }
+}
+
+/// Wait until nothing accepts TCP on `port` (a process that was
+/// listening is gone), up to ~2s.
+async fn wait_for_port_free(port: u16) {
+    for _ in 0..40 {
+        if TcpStream::connect(("127.0.0.1", port)).await.is_err() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("127.0.0.1:{port} still listening after 2s");
+}
+
 #[tokio::test]
 async fn serve_routes_through_proxy_and_unserve_falls_back() {
     let guard = TempDirGuard::new("herd-serve-prc-test");
@@ -232,6 +305,9 @@ async fn serve_routes_through_proxy_and_unserve_falls_back() {
     assert_eq!(served["version"], "8.3.12");
     let serve_port = served["port"].as_u64().expect("serve must report a port") as u16;
     assert_ne!(serve_port, 0);
+    // Panic-safe cleanup: a failing assertion below must not
+    // leak the fake PHP process.
+    let mut serve_guard = ServeGuard::new(port, web.clone());
 
     // The route for the domain is the proxy to the php service.
     let routes = client.ok("proxy.routes", json!({})).await;
@@ -276,4 +352,58 @@ async fn serve_routes_through_proxy_and_unserve_falls_back() {
     assert_eq!(route["target"], "placeholder");
 
     client.ok("proxy.stop", json!({})).await;
+    serve_guard.disarm();
+}
+
+/// Round 1 PR #35: a failing assertion after serve must not
+/// leak the fake PHP process. The guard is dropped while the
+/// test unwinds, and its Drop unserves, so the serve port is
+/// free again afterwards.
+#[tokio::test]
+async fn serve_guard_cleans_up_when_the_test_panics_after_serve() {
+    let guard = TempDirGuard::new("herd-serve-panic-cleanup-test");
+    let base = guard.path();
+    let config_dir = base.join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+
+    let fakebin = base.join("fakebin");
+    fs::create_dir_all(&fakebin).unwrap();
+    let php = fakebin.join("php");
+    fs::write(&php, FAKE_PHP_SCRIPT).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&php).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&php, perms).unwrap();
+    }
+    herd_daemon::runtimes::set_test_path_prepend(vec![fakebin]);
+    let _fake_php = FakePhpGuard;
+
+    let web = base.join("web");
+    fs::create_dir_all(web.join("public")).unwrap();
+    fs::write(web.join("composer.json"), "{}").unwrap();
+    fs::write(web.join("public").join("index.php"), "<?php echo 'hi';").unwrap();
+    let web = fs::canonicalize(&web).unwrap();
+
+    let state = DaemonState::load(&config_dir).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let serve_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        serve(listener, serve_state, "test-token".to_string()).await.unwrap();
+    });
+    let mut client = Client::connect(port).await;
+    client.ok("projects.link", json!({"path": web, "domain": "cleanup"})).await;
+    let served = client.ok("projects.serve", json!({"path": web})).await;
+    let serve_port = served["port"].as_u64().expect("serve must report a port") as u16;
+    wait_for_tcp(serve_port).await;
+
+    // The guard is dropped while this closure unwinds.
+    let serve_guard = ServeGuard::new(port, web.clone());
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = serve_guard;
+        panic!("simulated test failure after serve");
+    }));
+    assert!(panicked.is_err());
+    wait_for_port_free(serve_port).await;
 }

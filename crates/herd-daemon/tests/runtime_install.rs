@@ -628,6 +628,31 @@ async fn runtimes_use_and_which_end_to_end() {
     }
 }
 
+/// Round 1 PR #35: `runtimes.which` from a subdirectory of a
+/// pinned project resolves the containing project's pin, not the
+/// default or the system version.
+#[tokio::test]
+#[cfg(unix)]
+async fn runtimes_which_from_a_subdirectory_uses_the_project_pin() {
+    let dir_guard = TempDirGuard::new("herd-runtime-which-subdir-test");
+    let base = dir_guard.path().clone();
+    let config_dir = base.join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    let web = base.join("web");
+    fs::create_dir_all(web.join("public")).unwrap();
+    fs::write(web.join("package.json"), "{}").unwrap();
+    seed_fake_install(&config_dir, "node", "22.23.5", "node-archive");
+    let (mut client, _port) = start_daemon(&config_dir).await;
+    client.ok("projects.link", json!({"path": web, "domain": "myapp"})).await;
+    client
+        .ok("projects.set_runtime", json!({"path": web, "runtime": "node", "version": "22.23.5"}))
+        .await;
+    let which =
+        client.ok("runtimes.which", json!({"path": web.join("public"), "runtime": "node"})).await;
+    assert_eq!(which["via"], "pin");
+    assert_eq!(which["version"], "22.23.5");
+}
+
 #[tokio::test]
 #[cfg(unix)]
 async fn runtimes_use_rejects_uninstalled_and_ambiguous() {
@@ -775,6 +800,72 @@ async fn startup_reconciles_pending_installs() {
     assert!(read_pending_install(&config_dir, "node", "22.23.5").is_none());
     assert!(read_pending_install(&config_dir, "php", "8.3.37").is_none());
     assert!(read_pending_install(&config_dir, "node", "22.22.0").is_some());
+}
+
+/// A fake PHP zip install: `php` at the install root (the zip
+/// layout), printing the given version. `fake_install_dir` puts
+/// the binary under `bin/`, which is the Node archive layout,
+/// not the PHP zip one.
+#[cfg(unix)]
+fn fake_php_zip_dir(config_dir: &std::path::Path, version: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = config_dir.join("runtimes").join("php").join(version);
+    fs::create_dir_all(&dir).unwrap();
+    let php = dir.join("php");
+    fs::write(&php, format!("#!/bin/sh\necho \"PHP {version} (cli) (built: Dec  3 2026)\"\n"))
+        .unwrap();
+    fs::set_permissions(&php, fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}
+
+/// Round 1 PR #35: a PHP orphan whose marker says the install
+/// never finished must not get a registry row while
+/// composer.phar is missing; the marker stays so the reinstall
+/// path can adopt the directory and provision the phar.
+#[tokio::test]
+#[cfg(unix)]
+async fn startup_reconcile_skips_php_without_composer_phar() {
+    use herd_daemon::install::{composer_phar_path, read_pending_install, write_pending_install};
+    let dir_guard = TempDirGuard::new("herd-runtime-php-phar-test");
+    let base = dir_guard.path().clone();
+    let config_dir = base.join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    fake_php_zip_dir(&config_dir, "8.3.37");
+    write_pending_install(&config_dir, "php", "8.3.37", "php-zip").unwrap();
+    assert!(!composer_phar_path(&config_dir).exists());
+    let (mut client, _port) = start_daemon(&config_dir).await;
+    let listed = client.ok("runtimes.list", json!({})).await;
+    let runtimes = listed["runtimes"].as_array().unwrap();
+    assert!(
+        !runtimes.iter().any(|r| r["name"] == "php" && r["version"] == "8.3.37"),
+        "a PHP row without composer.phar must not be recorded: {runtimes:?}"
+    );
+    assert!(read_pending_install(&config_dir, "php", "8.3.37").is_some());
+}
+
+/// Same orphan with the phar present: adopted like any other
+/// pending install (preservation test for the gate above).
+#[tokio::test]
+#[cfg(unix)]
+async fn startup_reconcile_adopts_php_with_composer_phar() {
+    use herd_daemon::install::{composer_phar_path, read_pending_install, write_pending_install};
+    let dir_guard = TempDirGuard::new("herd-runtime-php-phar-ok-test");
+    let base = dir_guard.path().clone();
+    let config_dir = base.join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    fake_php_zip_dir(&config_dir, "8.3.37");
+    write_pending_install(&config_dir, "php", "8.3.37", "php-zip").unwrap();
+    let phar = composer_phar_path(&config_dir);
+    fs::create_dir_all(phar.parent().unwrap()).unwrap();
+    fs::write(&phar, b"fake-phar").unwrap();
+    let (mut client, _port) = start_daemon(&config_dir).await;
+    let listed = client.ok("runtimes.list", json!({})).await;
+    let runtimes = listed["runtimes"].as_array().unwrap();
+    assert!(
+        runtimes.iter().any(|r| r["name"] == "php" && r["version"] == "8.3.37"),
+        "a PHP orphan with composer.phar must be adopted: {runtimes:?}"
+    );
+    assert!(read_pending_install(&config_dir, "php", "8.3.37").is_none());
 }
 
 /// A real composer.phar download from getcomposer.org, through
