@@ -177,9 +177,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
 http.server.HTTPServer((host, int(port)), Handler).serve_forever()
 "#;
 
-/// Clears the test PATH prepend on drop, so a failing assert
-/// cannot poison later tests in this binary.
-struct FakePhpGuard;
+/// Holds TEST_PATH_LOCK and the fake-PHP path prepend for the
+/// whole test body, clearing the prepend on drop, so a failing
+/// assert cannot poison later tests in this binary. The lock is
+/// held in a struct field (like `ServePathLock` in the lib
+/// tests) so the guard can be held across awaits: the daemon
+/// tasks never take this lock, so no deadlock is possible, and
+/// the lock only serializes the two serve tests against each
+/// other on the process-global path.
+struct FakePhpGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl FakePhpGuard {
+    fn new(dir: PathBuf) -> Self {
+        let lock =
+            herd_daemon::runtimes::TEST_PATH_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        herd_daemon::runtimes::set_test_path_prepend(vec![dir]);
+        Self { _lock: lock }
+    }
+}
 
 impl Drop for FakePhpGuard {
     fn drop(&mut self) {
@@ -254,7 +271,7 @@ async fn wait_for_port_free(port: u16) {
     panic!("127.0.0.1:{port} still listening after 2s");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn serve_routes_through_proxy_and_unserve_falls_back() {
     let guard = TempDirGuard::new("herd-serve-prc-test");
     let base = guard.path();
@@ -272,8 +289,7 @@ async fn serve_routes_through_proxy_and_unserve_falls_back() {
         perms.set_mode(0o755);
         fs::set_permissions(&php, perms).unwrap();
     }
-    herd_daemon::runtimes::set_test_path_prepend(vec![fakebin]);
-    let _fake_php = FakePhpGuard;
+    let _fake_php = FakePhpGuard::new(fakebin);
 
     // A PHP project: composer.json marker, Laravel-style
     // public/index.php front controller, no static index.html
@@ -359,7 +375,7 @@ async fn serve_routes_through_proxy_and_unserve_falls_back() {
 /// leak the fake PHP process. The guard is dropped while the
 /// test unwinds, and its Drop unserves, so the serve port is
 /// free again afterwards.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn serve_guard_cleans_up_when_the_test_panics_after_serve() {
     let guard = TempDirGuard::new("herd-serve-panic-cleanup-test");
     let base = guard.path();
@@ -376,8 +392,7 @@ async fn serve_guard_cleans_up_when_the_test_panics_after_serve() {
         perms.set_mode(0o755);
         fs::set_permissions(&php, perms).unwrap();
     }
-    herd_daemon::runtimes::set_test_path_prepend(vec![fakebin]);
-    let _fake_php = FakePhpGuard;
+    let _fake_php = FakePhpGuard::new(fakebin);
 
     let web = base.join("web");
     fs::create_dir_all(web.join("public")).unwrap();

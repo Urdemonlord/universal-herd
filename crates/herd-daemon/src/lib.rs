@@ -521,6 +521,22 @@ async fn record_installed(
                 installed.runtime, installed.version
             ));
         }
+        // Round 2 PR #35: a directory adopted without a pending
+        // marker (F13: a PHP install from before markers existed)
+        // is pre-existing user files, not something this attempt
+        // created. A marker means herd's own install flow owns
+        // the directory — a fresh install writes it before the
+        // rename, a #25 adoption requires it — and only then is
+        // removal the right cleanup on a failed save. Without a
+        // marker, keep the directory; the retry re-adopts it.
+        if install::read_pending_install(state.config_dir(), &installed.runtime, &installed.version)
+            .is_none()
+        {
+            return Err(format!(
+                "installed {} {} but could not record it in the registry: {error}; the existing install at {dir_display} was kept because it predates herd's install markers (no pending marker); retry `runtimes.install` to adopt it again",
+                installed.runtime, installed.version
+            ));
+        }
         let removal = tokio::task::spawn_blocking(move || fs::remove_dir_all(&dir)).await;
         // The directory is gone (or the removal failed); the
         // lock can go before the marker cleanup below, which
@@ -3421,6 +3437,34 @@ mod tests {
         assert!(marker.exists(), "system-manager files must survive a failed save");
     }
 
+    /// Round 2 PR #35: a PHP directory adopted without a pending
+    /// marker (F13: an install from before markers existed) is
+    /// pre-existing user files, not something this attempt
+    /// created. A failed registry save must keep it, including a
+    /// customized php.ini; the retry re-adopts the directory.
+    #[tokio::test]
+    async fn record_installed_keeps_adopted_files_on_save_failure() {
+        let dir = TempDirGuard::new("record-adopted");
+        let state = DaemonState::load(dir.path()).unwrap();
+        // A pre-existing PHP install, no pending marker anywhere:
+        // this is exactly what the F13 adoption hands over.
+        let install_dir = dir.path().join("runtimes").join("php").join("8.3.37");
+        fs::create_dir_all(&install_dir).unwrap();
+        let php_ini = install_dir.join("php.ini");
+        fs::write(&php_ini, b"; customized\n").unwrap();
+        break_state_db(dir.path());
+        let installed = install::Installed {
+            runtime: "php".to_string(),
+            version: "8.3.37".to_string(),
+            path: install_dir.clone(),
+            source: crate::runtimes::SOURCE_PHP_ZIP,
+        };
+        let err = record_installed(&state, installed).await.unwrap_err();
+        assert!(err.contains("kept"), "{err}");
+        assert!(err.contains(&install_dir.display().to_string()), "{err}");
+        assert!(php_ini.exists(), "an adopted install must survive a failed save");
+    }
+
     #[tokio::test]
     async fn record_installed_keeps_registered_files_on_save_failure() {
         let dir = TempDirGuard::new("record-registered");
@@ -3466,9 +3510,18 @@ mod tests {
         let state = DaemonState::load(dir.path()).unwrap();
         // The install dir is a regular file, so remove_dir_all
         // fails even as root: the error must name the path and
-        // say to remove it by hand.
+        // say to remove it by hand. The pending marker marks this
+        // as a fresh install (herd-owned files), so the failed
+        // cleanup path is reached instead of the adopted-dir keep.
         let file = dir.path().join("install-dir");
         fs::write(&file, b"not a dir").unwrap();
+        install::write_pending_install(
+            dir.path(),
+            "node",
+            "22.23.5",
+            crate::runtimes::SOURCE_NODE_ARCHIVE,
+        )
+        .unwrap();
         break_state_db(dir.path());
         let installed = install::Installed {
             runtime: "node".to_string(),

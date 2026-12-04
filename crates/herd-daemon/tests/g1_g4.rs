@@ -193,8 +193,12 @@ async fn g1_park_link_list_and_g4_service_lifecycle() {
     assert_eq!(client.err_code("services.start", json!({"name": "websvc"})).await, -32602);
     // Health: the http server answers on its port, so healthy becomes
     // true. Binding takes a moment after spawn, so poll briefly.
+    // Round 2 PR #35: 100 polls (~10 s), not 30 (~3 s). A cold
+    // `python3` start on a busy macOS CI runner took longer than
+    // 3 s once (run 47313700716), with the process alive the whole
+    // time, so the wait was the failure, not the server.
     let mut healthy = false;
-    for _ in 0..30 {
+    for _ in 0..100 {
         let listed = client.ok("services.list", json!({})).await;
         let services = listed["services"].as_array().unwrap();
         let websvc = services.iter().find(|s| s["name"] == "websvc").unwrap();
