@@ -854,10 +854,16 @@ fn php_escape_single_quoted(path: &str) -> String {
 /// it. Written under `<config_dir>/routers/`, never in the user's
 /// repo, and only when `<docroot>/index.php` exists: without a
 /// front controller `php -S` already serves statics directly, so
-/// no router is needed. The request path is decoded with
-/// `rawurldecode` (a `+` in a path is a literal plus, not a space)
-/// and the prefix check uses `strpos(...) === 0`, which works on
-/// PHP 7 as well as PHP 8 (`str_starts_with` needs PHP 8.0+).
+/// no router is needed. The request path is taken as sent
+/// (origin-form): the query and fragment are cut by hand instead
+/// of `parse_url`, which would read a leading `//` as an
+/// authority and validate a different path than PHP serves. It
+/// is decoded with `rawurldecode` (a `+` in a path is a literal
+/// plus, not a space), and a path containing a NUL byte skips
+/// `realpath` (it would throw in PHP 8) and falls through to
+/// the front controller. The prefix check uses `strpos(...) ===
+/// 0`, which works on PHP 7 as well as PHP 8
+/// (`str_starts_with` needs PHP 8.0+).
 fn synthesized_router_php(docroot: &Path, domain: &str) -> String {
     let docroot = php_escape_single_quoted(&docroot.to_string_lossy());
     format!(
@@ -867,9 +873,18 @@ fn synthesized_router_php(docroot: &Path, domain: &str) -> String {
 // else falls through to the front controller. Do not edit: this
 // file is regenerated on every serve and removed on unserve.
 $docroot = '{docroot}';
-$request_path = rawurldecode(parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH));
+// The path as sent (origin-form): cut the query and fragment by
+// hand instead of a URL parser, which would read a leading "//" as
+// an authority and validate a different path than PHP serves.
+// A NUL byte skips realpath (it would throw in PHP 8) and falls
+// through to the front controller.
+$uri = $_SERVER['REQUEST_URI'];
+$cut = strcspn($uri, '?#');
+$request_path = rawurldecode(substr($uri, 0, $cut));
 $real_docroot = realpath($docroot);
-$candidate = $real_docroot === false ? false : realpath($real_docroot . $request_path);
+$candidate = strpos($request_path, "\0") !== false || $real_docroot === false
+    ? false
+    : realpath($real_docroot . $request_path);
 if ($candidate !== false && is_file($candidate) && strpos($candidate, $real_docroot . DIRECTORY_SEPARATOR) === 0) {{
     return false;
 }}
@@ -2125,17 +2140,18 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     // serve crashed): it names this project and
                     // this kind, so it is ours to replace.
                     // Anything else with the same name belongs
-                    // to the user.
-                    if let Some(existing) = store.service(&name) {
+                    // to the user. Only the ownership is decided
+                    // here; the removal happens after the router
+                    // is written, so a failed write leaves the
+                    // definition in place (round 9 C9-4).
+                    let stale = if let Some(existing) = store.service(&name) {
                         let ours = existing.kind.as_deref() == Some("php")
                             && existing
                                 .workdir
                                 .as_deref()
                                 .is_some_and(|workdir| same_project(Path::new(workdir), &path));
                         if ours {
-                            if let Err(error) = store.apply(|s| s.remove_service(&name)) {
-                                return state_error(request.id, error);
-                            }
+                            true
                         } else {
                             return invalid_params(
                                 request.id,
@@ -2144,18 +2160,23 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                                 ),
                             );
                         }
-                    }
+                    } else {
+                        false
+                    };
                     // The synthesized router (PR #36 F4a): only
                     // when a front controller exists; without one
                     // `php -S` serves statics directly and no router
-                    // is needed. Written here, after the conflict
-                    // checks and under the same locks unserve
-                    // takes: a rejected serve must not touch the
-                    // running project's router (round 8 R1), and
-                    // unserve cannot delete a router serve just
-                    // wrote (round 8 R2). Written once per
-                    // attempt, so a retry rewrites the same
-                    // deterministic content.
+                    // is needed. Written here, after the
+                    // already-serving and ownership checks but
+                    // before the stale definition is removed, and
+                    // under the same locks unserve takes: a
+                    // rejected serve must not touch the running
+                    // project's router (round 8 R1), a failed
+                    // write leaves the stale definition in place
+                    // (round 9 C9-4), and unserve cannot delete a
+                    // router serve just wrote (round 8 R2).
+                    // Written once per attempt, so a retry
+                    // rewrites the same deterministic content.
                     let docroot = php_docroot(&path);
                     let router = match php_router(&docroot) {
                         Some(_) => {
@@ -2176,6 +2197,15 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                         }
                         None => None,
                     };
+                    // Remove the stale definition now that the
+                    // router is written. If this fails, the
+                    // router just written has no definition to
+                    // serve, so remove it too (best-effort, like
+                    // the add_service error arm below).
+                    if stale && let Err(error) = store.apply(|s| s.remove_service(&name)) {
+                        let _ = remove_synthesized_router(state.config_dir(), &name);
+                        return state_error(request.id, error);
+                    }
                     let def =
                         php_service_def(&path, &domain, &resolved.binary, port, router.as_deref());
                     match store.apply(|s| s.add_service(def.clone())) {
@@ -4139,18 +4169,16 @@ mod tests {
 
     #[test]
     fn synthesized_router_decodes_percent_encoded_paths() {
-        // C1/R5: REQUEST_URI stays percent-encoded (parse_url
-        // does not decode), so the path must be decoded with
-        // rawurldecode before the filesystem lookup, or files
-        // with spaces or non-ASCII names fall through to the
-        // front controller. rawurldecode, not urldecode: a `+`
-        // in a path is a literal plus, not a space.
+        // C1/R5: REQUEST_URI stays percent-encoded, so the path
+        // must be decoded with rawurldecode before the
+        // filesystem lookup, or files with spaces or non-ASCII
+        // names fall through to the front controller.
+        // rawurldecode, not urldecode: a `+` in a path is a
+        // literal plus, not a space.
         let docroot = Path::new("/srv/myapp/public");
         let content = synthesized_router_php(docroot, "myapp.test");
         assert!(
-            content.contains(
-                "$request_path = rawurldecode(parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH));"
-            ),
+            content.contains("$request_path = rawurldecode(substr($uri, 0, $cut));"),
             "{content}"
         );
         assert!(!content.contains("$request_path = parse_url("), "{content}");
@@ -4169,6 +4197,32 @@ mod tests {
             content.contains("strpos($candidate, $real_docroot . DIRECTORY_SEPARATOR) === 0"),
             "{content}"
         );
+    }
+
+    #[test]
+    fn synthesized_router_extracts_origin_form_path() {
+        // R9-1: parse_url treats a leading "//" as an authority,
+        // so the guard would validate a different path than PHP
+        // serves. The path is taken as sent (origin-form): the
+        // query and fragment are cut by hand, then rawurldecode.
+        let docroot = Path::new("/srv/myapp/public");
+        let content = synthesized_router_php(docroot, "myapp.test");
+        assert!(!content.contains("parse_url"), "{content}");
+        assert!(content.contains("$cut = strcspn($uri, '?#');"), "{content}");
+        assert!(
+            content.contains("$request_path = rawurldecode(substr($uri, 0, $cut));"),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn synthesized_router_rejects_nul_byte_paths() {
+        // R9-3: a decoded NUL byte would make realpath() throw
+        // in PHP 8 (HTTP 500). Such a path must skip realpath
+        // and fall through to index.php.
+        let docroot = Path::new("/srv/myapp/public");
+        let content = synthesized_router_php(docroot, "myapp.test");
+        assert!(content.contains("strpos($request_path, \"\\0\") !== false"), "{content}");
     }
 
     #[test]
@@ -4531,6 +4585,50 @@ http.server.HTTPServer((host, int(port)), Handler).serve_forever()
         assert!(after.contains(shop_a.join("public").to_str().unwrap()), "{after}");
         assert!(!after.contains(shop_b.join("public").to_str().unwrap()), "{after}");
         dispatch_result(&state, "projects.unserve", json!({"path": shop_a})).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg(unix)]
+    async fn router_write_failure_keeps_stale_definition() {
+        // C9-4: the stale definition must survive a failed router
+        // write. The router is written before the stale
+        // definition is removed, so a write failure returns an
+        // error with the definition still in place.
+        let guard = TempDirGuard::new("herd-serve-stale-router");
+        let base = guard.path();
+        let fakebin = fake_php_bin(base);
+        let _path = ServePathLock::prepend(&fakebin);
+        let config_dir = base.join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        // Block the router write: a plain file where the routers
+        // directory would be makes create_dir_all fail.
+        fs::write(config_dir.join("routers"), "not a directory").unwrap();
+        let web = base.join("web");
+        fs::create_dir_all(web.join("public")).unwrap();
+        fs::write(web.join("composer.json"), "{}").unwrap();
+        fs::write(web.join("public").join("index.php"), "<?php echo 'hi';").unwrap();
+        let web = fs::canonicalize(&web).unwrap();
+        let state = DaemonState::load(&config_dir).unwrap();
+        dispatch_result(&state, "projects.link", json!({"path": web, "domain": "myapp"}))
+            .await
+            .unwrap();
+        // Seed a stale definition directly: kind php, same
+        // workdir, never started, so the supervisor has no
+        // child for it.
+        let name = php_service_name("myapp.test");
+        let def = php_service_def(&web, "myapp.test", &fakebin.join("php"), 18080, None);
+        {
+            let mut store = state.store.write().await;
+            store.apply(|s| s.add_service(def)).unwrap();
+        }
+        let (code, message) =
+            dispatch_result(&state, "projects.serve", json!({"path": web})).await.unwrap_err();
+        assert!(message.contains("cannot write the synthesized router"), "{code} {message}");
+        let store = state.store.read().await;
+        assert!(
+            store.service(&name).is_some(),
+            "stale definition must survive a failed router write"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

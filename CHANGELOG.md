@@ -23,16 +23,20 @@ in spirit: one section per release, grouped by area.
   is written on serve and removed on unserve and on failed serve
   (rollback). Without `index.php` in the docroot there is no
   router, as before. Protocol stays 1.9: no new method or field.
--  Service names are now up to 128 characters (was 64), because the
-   injective escaping lengthens names and the old limit rejected
-   domains that served before (e.g. a 55-character label plus
-   `.test`). The router now decodes percent-encoded paths
-   (`rawurldecode`, so files with spaces or non-ASCII names are
-   served directly) and uses `strpos(...) === 0` instead of
-   `str_starts_with`, so it also works on PHP 7. A serve rejected
-   as already serving no longer rewrites the running project's
-   router; the router is written only after the conflict checks,
-   under the same locks unserve takes.
+-  Service names are now up to 128 characters (was 64). The
+   injective escaping lengthens names, so the old 64-character
+   limit would reject domains that served before under the new
+   encoding (e.g. a 55-character label plus `.test` becomes a
+   65-character name).
+-  The router decodes percent-encoded paths (`rawurldecode`, so
+   files with spaces or non-ASCII names are served directly) and
+   uses `strpos(...) === 0` instead of `str_starts_with`, so it
+   also works on PHP 7. The request path is taken as sent
+   (origin-form, no authority parsing), and a path containing a
+   NUL byte falls through to `index.php` instead of failing.
+   The router is written only after the conflict checks, under
+   the same locks unserve takes, so a rejected serve never
+   touches the running project's router.
 - Pin resolution is now one shared function for `runtimes.which`
   and `projects.serve` (G4a): the walk stops at the nearest
   known project (a directory listed by `known_projects_in`) and
