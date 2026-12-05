@@ -23,6 +23,38 @@ const PYTHON: &str = "python3";
 #[cfg(windows)]
 const PYTHON: &str = "python.exe";
 
+/// Minimal `python3 -m http.server` replacement for daemon tests.
+///
+/// CPython's `HTTPServer.server_bind` calls `socket.getfqdn()` on the
+/// bind address just to fill `server_name`, which nothing here reads.
+/// That reverse-DNS lookup stalls 30-60+ s on macOS CI runners
+/// (CPython issue 35164; ~35 s measured for 127.0.0.1 on macos-15),
+/// so the server sits bound-but-not-listening past the health wait:
+/// the round-5 `ps`+`lsof` snapshot proved it (pid alive, socket
+/// `TCP *:PORT (CLOSED)`, never LISTEN). This server skips the lookup
+/// and binds 127.0.0.1 explicitly, so neither the DNS nor the
+/// getaddrinfo family order (IPv6 first on macOS) can stall it.
+/// Verified in the sandbox with a sitecustomize that makes getfqdn
+/// sleep 10 s: `-m http.server` took 10.15 s to listen (and
+/// `--bind 127.0.0.1` took 10.15 s too, the lookup itself is slow),
+/// this server 0.1 s.
+const MINI_HTTP_PY: &str = r#"#!/usr/bin/env python3
+import http.server
+import socketserver
+import sys
+
+
+class TestHTTPServer(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
+
+TestHTTPServer(("127.0.0.1", int(sys.argv[1])), http.server.SimpleHTTPRequestHandler).serve_forever()
+"#;
+
 /// A service that prints one line then sleeps: `sh -c` on Unix,
 /// PowerShell in-process sleep on Windows (no grandchild left
 /// behind, unlike `cmd /c ping`).
@@ -214,11 +246,13 @@ async fn g1_park_link_list_and_g4_service_lifecycle() {
     assert_eq!(redis["command"], "redis-server");
     assert_eq!(redis["port"], 6379);
 
+    let mini_http = base.join("mini_http.py");
+    fs::write(&mini_http, MINI_HTTP_PY).unwrap();
     let port = free_port();
     let web = client
         .ok(
             "services.create",
-            json!({"name": "websvc", "command": PYTHON, "args": ["-m", "http.server", port.to_string()], "port": port}),
+            json!({"name": "websvc", "command": PYTHON, "args": [mini_http.to_str().unwrap(), port.to_string()], "port": port}),
         )
         .await;
     assert_eq!(web["port"], port);
@@ -228,10 +262,13 @@ async fn g1_park_link_list_and_g4_service_lifecycle() {
     assert_eq!(client.err_code("services.start", json!({"name": "websvc"})).await, -32602);
     // Health: the http server answers on its port, so healthy becomes
     // true. Binding takes a moment after spawn, so poll briefly.
-    // Round 2 PR #35: 100 polls (~10 s), not 30 (~3 s). A cold
-    // `python3` start on a busy macOS CI runner took longer than
-    // 3 s once (run 47313700716), with the process alive the whole
-    // time, so the wait was the failure, not the server.
+    // Round 2 PR #35: 100 polls (~10 s), not 30 (~3 s).
+    // Round 6 PR #35, CORRECTION of the round-2 story: the wait
+    // was not a cold `python3` start. The server never reached
+    // listen() because `HTTPServer.server_bind` calls
+    // `socket.getfqdn()`, a reverse-DNS lookup that stalls 30-60+ s
+    // on macOS CI runners (CPython issue 35164). The test now spawns
+    // MINI_HTTP_PY, which skips that lookup (see its comment).
     // Round 4 PR #35: time each poll so the next failure says
     // WHERE the ~60 s went. Two stories fit "100 polls, ~60 s"
     // and they point at different causes: if each `services.list`
@@ -474,6 +511,8 @@ async fn start_remove_race_leaves_no_orphan() {
         serve(listener, serve_state, "test-token".to_string()).await.unwrap();
     });
 
+    let mini_http = base.join("mini_http.py");
+    fs::write(&mini_http, MINI_HTTP_PY).unwrap();
     for round in 0..20 {
         let name = format!("racer-{round}");
         let svc_port = free_port();
@@ -481,7 +520,7 @@ async fn start_remove_race_leaves_no_orphan() {
         client
             .ok(
                 "services.create",
-                json!({"name": name, "command": PYTHON, "args": ["-m", "http.server", svc_port.to_string()], "port": svc_port}),
+                json!({"name": name, "command": PYTHON, "args": [mini_http.to_str().unwrap(), svc_port.to_string()], "port": svc_port}),
             )
             .await;
         // Two connections racing: one starts, one removes.

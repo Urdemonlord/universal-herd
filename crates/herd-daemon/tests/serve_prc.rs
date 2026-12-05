@@ -151,6 +151,7 @@ async fn http_get(port: u16, host: &str, path: &str) -> (u16, String) {
 /// the requested loopback address and answering every GET with 200.
 const FAKE_PHP_SCRIPT: &str = r#"#!/usr/bin/env python3
 import http.server
+import socketserver
 import sys
 
 if "--version" in sys.argv:
@@ -174,7 +175,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-http.server.HTTPServer((host, int(port)), Handler).serve_forever()
+
+class NoLookupHTTPServer(http.server.HTTPServer):
+    # HTTPServer.server_bind calls socket.getfqdn(), a reverse-DNS
+    # lookup that stalls 30-60+ s on macOS CI runners (CPython issue
+    # 35164); nothing here reads server_name, so skip it (PR #35
+    # round 6: the g1_g4 failure was this stall, proved by the
+    # round-5 ps+lsof snapshot).
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
+
+NoLookupHTTPServer((host, int(port)), Handler).serve_forever()
 "#;
 
 /// Holds TEST_PATH_LOCK and the fake-PHP path prepend for the

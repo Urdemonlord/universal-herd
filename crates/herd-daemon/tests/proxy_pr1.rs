@@ -331,6 +331,20 @@ async fn http_get_keepalive(port: u16, host: &str, path: &str) -> (u16, String, 
 const UPSTREAM_PY: &str = r#"
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import socketserver
+
+
+class NoLookupHTTPServer(HTTPServer):
+    # HTTPServer.server_bind calls socket.getfqdn(), a reverse-DNS
+    # lookup that stalls 30-60+ s on macOS CI runners (CPython issue
+    # 35164); nothing here reads server_name, so skip it (PR #35
+    # round 6: the g1_g4 failure was this stall, proved by the
+    # round-5 ps+lsof snapshot).
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
 
 class H(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -344,7 +358,7 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+NoLookupHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 "#;
 
 /// Same tiny server, but it echoes every `X-Forwarded-Proto`
@@ -356,6 +370,20 @@ HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 const ECHO_PROTO_PY: &str = r#"
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import socketserver
+
+
+class NoLookupHTTPServer(HTTPServer):
+    # HTTPServer.server_bind calls socket.getfqdn(), a reverse-DNS
+    # lookup that stalls 30-60+ s on macOS CI runners (CPython issue
+    # 35164); nothing here reads server_name, so skip it (PR #35
+    # round 6: the g1_g4 failure was this stall, proved by the
+    # round-5 ps+lsof snapshot).
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
 
 class H(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -369,7 +397,7 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+NoLookupHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 "#;
 
 /// Same idea for `X-Forwarded-For` (M-33): echoes every value, so
@@ -378,6 +406,20 @@ HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 const ECHO_XFF_PY: &str = r#"
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import socketserver
+
+
+class NoLookupHTTPServer(HTTPServer):
+    # HTTPServer.server_bind calls socket.getfqdn(), a reverse-DNS
+    # lookup that stalls 30-60+ s on macOS CI runners (CPython issue
+    # 35164); nothing here reads server_name, so skip it (PR #35
+    # round 6: the g1_g4 failure was this stall, proved by the
+    # round-5 ps+lsof snapshot).
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
 
 class H(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -391,7 +433,7 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+NoLookupHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 "#;
 
 /// Echo server for the `Connection` hop-by-hop test (M-34). The
@@ -403,6 +445,20 @@ HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 const ECHO_HOP_PY: &str = r#"
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import socketserver
+
+
+class NoLookupHTTPServer(HTTPServer):
+    # HTTPServer.server_bind calls socket.getfqdn(), a reverse-DNS
+    # lookup that stalls 30-60+ s on macOS CI runners (CPython issue
+    # 35164); nothing here reads server_name, so skip it (PR #35
+    # round 6: the g1_g4 failure was this stall, proved by the
+    # round-5 ps+lsof snapshot).
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
 
 class H(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -419,7 +475,7 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+NoLookupHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 "#;
 
 /// Upstream that accepts a request and never answers (R3N-7): it
@@ -430,6 +486,20 @@ HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 const HANG_PY: &str = r#"
 import sys, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import socketserver
+
+
+class NoLookupHTTPServer(HTTPServer):
+    # HTTPServer.server_bind calls socket.getfqdn(), a reverse-DNS
+    # lookup that stalls 30-60+ s on macOS CI runners (CPython issue
+    # 35164); nothing here reads server_name, so skip it (PR #35
+    # round 6: the g1_g4 failure was this stall, proved by the
+    # round-5 ps+lsof snapshot).
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
 
 class H(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -438,7 +508,7 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+NoLookupHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 "#;
 
 #[tokio::test]
