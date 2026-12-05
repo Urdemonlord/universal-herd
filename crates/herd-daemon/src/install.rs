@@ -1358,11 +1358,11 @@ fn resolve_extraction_path(dest: &Path, rel: &Path) -> Result<PathBuf, String> {
 /// entries that carry them. Symlink entries are created as
 /// symlinks (Unix only) when their target resolves inside `dest`,
 /// like the tar extractor; anything else is refused.
-fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
+pub(crate) fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
     extract_zip_with_limits(archive, dest, MAX_EXTRACTED_BYTES, MAX_EXTRACT_ENTRIES)
 }
 
-fn extract_zip_with_limits(
+pub(crate) fn extract_zip_with_limits(
     archive: &Path,
     dest: &Path,
     max_bytes: u64,
@@ -1485,11 +1485,11 @@ fn extract_zip_with_limits(
 /// The target check resolves symlinks created by earlier entries,
 /// so a link in the path cannot smuggle a `..` past the check
 /// (`d/m -> ..`, then `d/m/y -> ../../evil` is refused).
-fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<(), String> {
+pub(crate) fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<(), String> {
     extract_tar_gz_with_limits(archive, dest, MAX_EXTRACTED_BYTES, MAX_EXTRACT_ENTRIES)
 }
 
-fn extract_tar_gz_with_limits(
+pub(crate) fn extract_tar_gz_with_limits(
     archive: &Path,
     dest: &Path,
     max_bytes: u64,
@@ -1620,7 +1620,7 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// A unique suffix for temp files and dirs (pid + nanoseconds +
 /// a counter), so two concurrent installs of the same version
 /// never share a temp path.
-fn unique_suffix() -> String {
+pub(crate) fn unique_suffix() -> String {
     let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

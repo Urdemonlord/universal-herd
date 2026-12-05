@@ -76,8 +76,10 @@ laptop. The project stays open source (MIT) and follows Pakem
   and framework routing not live-tested). Still open: runtime
   pin UI.
 - Managed database services: download + manage MySQL, PostgreSQL, Redis
-  as named services (Herd Pro parity). **Usulan**, today services only
-  run binaries that already exist on the machine.
+  as named services (Herd Pro parity). **Usulan**, implemented in
+  part (v1: PostgreSQL 17 + MySQL 8.0, one instance each, protocol
+  1.10, schema 3): `db.*` methods and `herd db ...`; Redis, `.env`
+  wiring per site, and multi-instance stay open for v2.
 
 ## v0.4.0 (usulan: the remaining G-features)
 

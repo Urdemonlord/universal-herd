@@ -5,6 +5,11 @@ use certs::{
 };
 #[cfg(test)]
 use certs::{leaf_crt_path, leaf_key_path};
+use db::{
+    DB_READY_TIMEOUT, DbInstallAction, DbInstalled, autostart_services, connection_info,
+    default_port, install_plan as db_install_plan, install_postgres_archive,
+    install_postgres_system, pinned_version, postgres_ready, postgres_service_def, wait_ready,
+};
 use directories::ProjectDirs;
 use dns::DnsHandle;
 use herd_core::{ProjectCandidate, detect_project, scan_projects};
@@ -26,8 +31,8 @@ use serde_json::{Value, json};
 #[cfg(test)]
 use state::Link;
 use state::{
-    DomainCert, MAX_SERVICE_NAME_LEN, RuntimeDefault, RuntimeInstall, RuntimePin, ServiceDef,
-    State, StateError, StateStore, auto_domain, catalog_default, normalize_domain,
+    DbService, DomainCert, MAX_SERVICE_NAME_LEN, RuntimeDefault, RuntimeInstall, RuntimePin,
+    ServiceDef, State, StateError, StateStore, auto_domain, catalog_default, normalize_domain,
     validate_service_name,
 };
 use std::{
@@ -45,6 +50,7 @@ use tokio::{
 use tracing::{info, warn};
 
 pub mod certs;
+pub mod db;
 pub mod dns;
 pub mod install;
 pub mod proxy;
@@ -202,6 +208,13 @@ pub async fn run() -> Result<()> {
     let dir = config_dir()?;
     let state = DaemonState::load(&dir)
         .map_err(|error| anyhow::anyhow!("cannot load daemon state: {error}"))?;
+    // Managed databases v1: start the services the operator opted
+    // into autostart. Best-effort and in the background: a failed
+    // autostart is logged, never a failed boot.
+    {
+        let state = Arc::clone(&state);
+        tokio::spawn(async move { start_autostart_db_services(&state).await });
+    }
     let listener = TcpListener::bind(("127.0.0.1", DEFAULT_PORT)).await.with_context(|| {
         format!("cannot bind localhost:{DEFAULT_PORT}; is another Herd daemon running?")
     })?;
@@ -1005,6 +1018,106 @@ fn php_service_def(
 async fn free_loopback_port() -> io::Result<u16> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     Ok(listener.local_addr()?.port())
+}
+
+/// The preferred loopback port when it is free, else a fresh free
+/// port: a database install wants its catalog port (5432/3306)
+/// when nothing else holds it, and any free port when it is
+/// taken. The bind is released immediately; the caller binds it
+/// again at start, and the install handler retries on a
+/// collision in between.
+async fn preferred_loopback_port(preferred: u16) -> u16 {
+    match tokio::net::TcpListener::bind(("127.0.0.1", preferred)).await {
+        Ok(listener) => {
+            drop(listener);
+            preferred
+        }
+        Err(_) => free_loopback_port().await.unwrap_or(preferred),
+    }
+}
+
+/// Start the database services flagged `autostart` when the
+/// daemon boots. Best-effort: each failure is logged and boot
+/// continues, so a broken autostart can never take the daemon
+/// down with it. A service whose definition is missing is
+/// skipped the same way (the row outlived its definition).
+async fn start_autostart_db_services(state: &DaemonState) {
+    let services: Vec<(String, ServiceDef)> = {
+        let store = state.store.read().await;
+        autostart_services(&store.state.db_services)
+            .into_iter()
+            .filter_map(|name| store.service(&name).map(|def| (name, def.clone())))
+            .collect()
+    };
+    for (name, def) in services {
+        let mut supervisor = state.supervisor.lock().await;
+        if supervisor.is_running(&name) {
+            continue;
+        }
+        match supervisor.start(&def).await {
+            Ok(pid) => info!(service = %name, pid, "autostarted database service"),
+            Err(message) => warn!(
+                service = %name,
+                %message,
+                "failed to autostart database service; start it with services.start"
+            ),
+        }
+    }
+}
+
+/// Load a database service row and require it to be running, for
+/// the client-command handlers (`db.create`, `db.drop`,
+/// `db.connection`, `db.backup`, `db.restore`). Both failures are
+/// caller errors (-32602), so the message is returned and the
+/// caller maps it with `invalid_params`.
+async fn db_service_running(state: &DaemonState, name: &str) -> Result<DbService, String> {
+    let service = {
+        let store = state.store.read().await;
+        store.db_service(name).cloned()
+    };
+    let Some(service) = service else {
+        return Err(format!("database service {name:?} is not installed by Herd"));
+    };
+    let running = {
+        let mut supervisor = state.supervisor.lock().await;
+        supervisor.is_running(name)
+    };
+    if !running {
+        return Err(format!(
+            "database service {name:?} is not running; start it with services.start"
+        ));
+    }
+    Ok(service)
+}
+
+/// Remove a database service's registry row and service
+/// definition after a failed install/start, ignoring missing
+/// rows: rollback must not fail because one of the two was
+/// never written.
+async fn rollback_db_registration(state: &DaemonState, name: &str) {
+    let mut store = state.store.write().await;
+    let _ = store.apply(|s| {
+        let _ = s.remove_service(name);
+        let _ = s.remove_db_service(name);
+        Ok(())
+    });
+}
+
+/// Remove the directories a failed install created: the data
+/// dir always, the binary dir only for archive installs (a
+/// system install's binaries belong to the OS package manager).
+/// Runs on a blocking thread: the trees are large.
+async fn remove_db_install_dirs(source: &str, binary_dir: &Path, data_dir: &Path) {
+    let binary_dir = binary_dir.to_path_buf();
+    let data_dir = data_dir.to_path_buf();
+    let source = source.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        if source != SOURCE_SYSTEM_MANAGER {
+            let _ = fs::remove_dir_all(&binary_dir);
+        }
+        let _ = fs::remove_dir_all(&data_dir);
+    })
+    .await;
 }
 
 /// Stage the previous leaf pair on a blocking thread: staging
@@ -2984,6 +3097,519 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
         "system.doctor" => {
             let report = dns::doctor_report(&state).await;
             Response::success(request.id, report)
+        }
+        "db.list" => {
+            let services = {
+                let store = state.store.read().await;
+                (store.state.db_services.clone(), store.state.services.clone())
+            };
+            let mut supervisor = state.supervisor.lock().await;
+            let mut out = Vec::new();
+            for service in &services.0 {
+                let def = services.1.iter().find(|d| d.name == service.name);
+                let healthy = match def {
+                    Some(def) => supervisor.healthy(def).await,
+                    None => None,
+                };
+                out.push(json!({
+                    "name": service.name,
+                    "type": service.db_type,
+                    "version": service.version,
+                    "binary_dir": service.binary_dir,
+                    "data_dir": service.data_dir,
+                    "port": service.port,
+                    "source": service.source,
+                    "autostart": service.autostart,
+                    "installed_at": service.installed_at,
+                    "status": supervisor.status(&service.name),
+                    "pid": supervisor.pid(&service.name),
+                    "healthy": healthy,
+                }));
+            }
+            Response::success(request.id, json!({"databases": out}))
+        }
+        "db.install" => {
+            let db_type = match required_str(&request, "type") {
+                Ok(db_type) => db_type.to_string(),
+                Err(response) => return response,
+            };
+            if !db::known_db_types().contains(&db_type.as_str()) {
+                return invalid_params(
+                    request.id,
+                    format!(
+                        "unknown database type {db_type:?}; known types: {}",
+                        db::known_db_types().join(", ")
+                    ),
+                );
+            }
+            let version = match optional_version_param(&request) {
+                Ok(version) => version,
+                Err(response) => return response,
+            };
+            let version = match version {
+                Some(requested) => {
+                    if Some(requested.as_str()) != pinned_version(&db_type) {
+                        return invalid_params(
+                            request.id,
+                            format!(
+                                "only version {} is supported for {db_type} in v1; refusing {requested:?}",
+                                pinned_version(&db_type).expect("known type has a pinned version")
+                            ),
+                        );
+                    }
+                    requested
+                }
+                None => {
+                    pinned_version(&db_type).expect("known type has a pinned version").to_string()
+                }
+            };
+            let autostart = match request.params.get("autostart") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => {
+                    return invalid_params(request.id, "params.autostart must be a boolean");
+                }
+            };
+            let name = db_type.clone();
+            {
+                let store = state.store.read().await;
+                if store.db_service(&name).is_some() {
+                    return invalid_params(
+                        request.id,
+                        format!("database service {name:?} is already installed"),
+                    );
+                }
+            }
+            let action = match db_install_plan(&db_type) {
+                Ok(action) => action,
+                Err(message) => return internal_error(request.id, message),
+            };
+            // One runtime-operation lock for the whole handler
+            // (see the `runtimes` field): the install + register
+            // + start cannot interleave with an uninstall
+            // removing the same service.
+            let _runtime_lock = state.runtimes.lock().await;
+            let config_dir = state.config_dir().to_path_buf();
+            let version_for_install = version.clone();
+            let db_type_for_install = db_type.clone();
+            let installed: DbInstalled = match tokio::task::spawn_blocking(move || {
+                match action {
+                    DbInstallAction::ViaArchive => match db_type_for_install.as_str() {
+                        "postgres" => install_postgres_archive(
+                            &config_dir,
+                            &version_for_install,
+                            &db::DbInstallUrls::default(),
+                            &RustlsHttpClient::new(),
+                        ),
+                        // Commit 2 adds the MySQL arm; the
+                        // `known_db_types` gate above keeps any
+                        // other type from reaching here.
+                        other => Err(format!(
+                            "database type {other:?} has no archive install in this build"
+                        )),
+                    },
+                    DbInstallAction::ViaSystemManager => install_postgres_system(&config_dir),
+                }
+            })
+            .await
+            {
+                Ok(Ok(installed)) => installed,
+                Ok(Err(message)) => return internal_error(request.id, message),
+                Err(error) => {
+                    return internal_error(request.id, format!("install task failed: {error}"));
+                }
+            };
+            let installed_at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0);
+            // The log path for the failure messages below: after a
+            // rollback the service definition is gone, so
+            // `services.logs` cannot read it anymore; the path
+            // itself is the only pointer to the server's output.
+            let log_path = {
+                let supervisor = state.supervisor.lock().await;
+                supervisor.log_path(&name)
+            };
+            // First attempt takes the catalog port when it is
+            // free; a collision retries with a fresh free port,
+            // same shape as `projects.serve`.
+            let mut port = preferred_loopback_port(
+                default_port(&db_type).expect("known type has a default port"),
+            )
+            .await;
+            let mut last_error = String::new();
+            let mut started: Option<u32> = None;
+            for _attempt in 0..db::DB_INSTALL_START_ATTEMPTS {
+                let def = postgres_service_def(&installed.binary_dir, &installed.data_dir, port);
+                let row = DbService {
+                    name: name.clone(),
+                    db_type: db_type.clone(),
+                    version: installed.version.clone(),
+                    binary_dir: installed.binary_dir.to_string_lossy().into_owned(),
+                    data_dir: installed.data_dir.to_string_lossy().into_owned(),
+                    port,
+                    source: installed.source.clone(),
+                    autostart,
+                    installed_at,
+                };
+                let result = {
+                    let mut store = state.store.write().await;
+                    let mut supervisor = state.supervisor.lock().await;
+                    if supervisor.is_running(&name) {
+                        return invalid_params(
+                            request.id,
+                            format!("database service {name:?} is already running"),
+                        );
+                    }
+                    if let Err(error) = store.apply(|s| {
+                        s.add_service(def.clone())?;
+                        s.set_db_service(row.clone())
+                    }) {
+                        // The binaries and data dir are on disk
+                        // but the registry refused them: remove
+                        // what this attempt created so a retry
+                        // does not report "already installed".
+                        drop(supervisor);
+                        drop(store);
+                        remove_db_install_dirs(
+                            &installed.source,
+                            &installed.binary_dir,
+                            &installed.data_dir,
+                        )
+                        .await;
+                        return state_error(request.id, error);
+                    }
+                    supervisor.start(&def).await
+                };
+                match result {
+                    Ok(pid) => {
+                        started = Some(pid);
+                        break;
+                    }
+                    Err(message) => {
+                        rollback_db_registration(&state, &name).await;
+                        last_error = message;
+                        port = free_loopback_port().await.unwrap_or(port);
+                    }
+                }
+            }
+            let Some(pid) = started else {
+                remove_db_install_dirs(
+                    &installed.source,
+                    &installed.binary_dir,
+                    &installed.data_dir,
+                )
+                .await;
+                return internal_error(
+                    request.id,
+                    format!(
+                        "could not start database service {name:?}: {last_error}; check {}",
+                        log_path.display()
+                    ),
+                );
+            };
+            // The process spawned, but a TCP connect is not
+            // readiness: wait for pg_isready / mysqladmin ping
+            // before reporting success. A timeout rolls the
+            // whole install back (stop, unregister, remove
+            // dirs) so a half-installed service never lingers.
+            let ready_bin = installed.binary_dir.clone();
+            let ready_port = port;
+            let ready_name = name.clone();
+            let ready = tokio::task::spawn_blocking(move || {
+                wait_ready(&ready_name, DB_READY_TIMEOUT, move || {
+                    postgres_ready(&ready_bin, ready_port)
+                })
+            })
+            .await;
+            let ready_message = match ready {
+                Ok(Ok(())) => None,
+                Ok(Err(message)) => Some(message),
+                Err(error) => Some(format!("readiness check task failed: {error}")),
+            };
+            if let Some(message) = ready_message {
+                {
+                    let mut supervisor = state.supervisor.lock().await;
+                    let _ = supervisor.stop(&name).await;
+                }
+                rollback_db_registration(&state, &name).await;
+                remove_db_install_dirs(
+                    &installed.source,
+                    &installed.binary_dir,
+                    &installed.data_dir,
+                )
+                .await;
+                return internal_error(
+                    request.id,
+                    format!(
+                        "database service {name:?} started but did not become ready: {message}; the install was rolled back; check {}",
+                        log_path.display()
+                    ),
+                );
+            }
+            Response::success(
+                request.id,
+                json!({
+                    "name": name, "type": db_type, "version": installed.version,
+                    "port": port, "pid": pid, "status": "running", "autostart": autostart,
+                }),
+            )
+        }
+        "db.uninstall" => {
+            let name = match required_str(&request, "name") {
+                Ok(name) => name.to_string(),
+                Err(response) => return response,
+            };
+            let delete_data = match request.params.get("delete_data") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => {
+                    return invalid_params(request.id, "params.delete_data must be a boolean");
+                }
+            };
+            let _runtime_lock = state.runtimes.lock().await;
+            let service = {
+                let store = state.store.read().await;
+                match store.db_service(&name) {
+                    Some(service) => service.clone(),
+                    None => {
+                        return invalid_params(
+                            request.id,
+                            format!("database service {name:?} is not installed by Herd"),
+                        );
+                    }
+                }
+            };
+            {
+                let mut supervisor = state.supervisor.lock().await;
+                if supervisor.is_running(&name)
+                    && let Err(message) = supervisor.stop(&name).await
+                {
+                    return internal_error(request.id, message);
+                }
+            }
+            let log_path = {
+                let mut store = state.store.write().await;
+                let supervisor = state.supervisor.lock().await;
+                if let Err(error) = store.apply(|s| {
+                    let _ = s.remove_service(&name);
+                    s.remove_db_service(&name)
+                }) {
+                    return state_error(request.id, error);
+                }
+                supervisor.log_path(&name)
+            };
+            let _ = fs::remove_file(log_path);
+            let binary_dir = PathBuf::from(&service.binary_dir);
+            let data_dir = PathBuf::from(&service.data_dir);
+            let source = service.source.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if source != SOURCE_SYSTEM_MANAGER {
+                    let _ = fs::remove_dir_all(&binary_dir);
+                }
+                if delete_data {
+                    let _ = fs::remove_dir_all(&data_dir);
+                }
+            })
+            .await;
+            Response::success(
+                request.id,
+                json!({"name": name, "uninstalled": true, "data_removed": delete_data}),
+            )
+        }
+        "db.create" => {
+            let name = match required_str(&request, "name") {
+                Ok(name) => name.to_string(),
+                Err(response) => return response,
+            };
+            let database = match required_str(&request, "database") {
+                Ok(database) => database.to_string(),
+                Err(response) => return response,
+            };
+            if let Err(message) = db::validate_database_name(&database) {
+                return invalid_params(request.id, message);
+            }
+            let service = match db_service_running(&state, &name).await {
+                Ok(service) => service,
+                Err(message) => return invalid_params(request.id, message),
+            };
+            let bin_dir = PathBuf::from(&service.binary_dir);
+            let port = service.port;
+            let database_for_task = database.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                db::postgres_create(&bin_dir, port, &database_for_task)
+            })
+            .await;
+            match result {
+                Ok(Ok(())) => Response::success(
+                    request.id,
+                    json!({"name": name, "database": database, "created": true}),
+                ),
+                Ok(Err(message)) => internal_error(request.id, message),
+                Err(error) => internal_error(request.id, format!("create task failed: {error}")),
+            }
+        }
+        "db.drop" => {
+            let name = match required_str(&request, "name") {
+                Ok(name) => name.to_string(),
+                Err(response) => return response,
+            };
+            let database = match required_str(&request, "database") {
+                Ok(database) => database.to_string(),
+                Err(response) => return response,
+            };
+            if let Err(message) = db::validate_database_name(&database) {
+                return invalid_params(request.id, message);
+            }
+            let service = match db_service_running(&state, &name).await {
+                Ok(service) => service,
+                Err(message) => return invalid_params(request.id, message),
+            };
+            let bin_dir = PathBuf::from(&service.binary_dir);
+            let port = service.port;
+            let database_for_task = database.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                db::postgres_drop(&bin_dir, port, &database_for_task)
+            })
+            .await;
+            match result {
+                Ok(Ok(())) => Response::success(
+                    request.id,
+                    json!({"name": name, "database": database, "dropped": true}),
+                ),
+                Ok(Err(message)) => internal_error(request.id, message),
+                Err(error) => internal_error(request.id, format!("drop task failed: {error}")),
+            }
+        }
+        "db.connection" => {
+            let name = match required_str(&request, "name") {
+                Ok(name) => name.to_string(),
+                Err(response) => return response,
+            };
+            let database = match request.params.get("database") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(database)) => Some(database.clone()),
+                Some(_) => {
+                    return invalid_params(request.id, "params.database must be a string");
+                }
+            };
+            let service = match db_service_running(&state, &name).await {
+                Ok(service) => service,
+                Err(message) => return invalid_params(request.id, message),
+            };
+            let bin_dir = PathBuf::from(&service.binary_dir);
+            let port = service.port;
+            let ready = tokio::task::spawn_blocking(move || postgres_ready(&bin_dir, port))
+                .await
+                .unwrap_or(false);
+            if !ready {
+                return internal_error(
+                    request.id,
+                    format!(
+                        "database service {name:?} is running but did not answer its readiness probe; check its log with services.logs"
+                    ),
+                );
+            }
+            let info = match connection_info(&service.db_type, port, database.as_deref()) {
+                Ok(info) => info,
+                Err(message) => return invalid_params(request.id, message),
+            };
+            let env: serde_json::Map<String, Value> = info
+                .env
+                .iter()
+                .map(|(key, value)| (key.clone(), Value::String(value.clone())))
+                .collect();
+            Response::success(
+                request.id,
+                json!({"name": name, "url": info.url, "env": env, "note": info.note}),
+            )
+        }
+        "db.backup" => {
+            let name = match required_str(&request, "name") {
+                Ok(name) => name.to_string(),
+                Err(response) => return response,
+            };
+            let database = match required_str(&request, "database") {
+                Ok(database) => database.to_string(),
+                Err(response) => return response,
+            };
+            let file = match required_str(&request, "file") {
+                Ok(file) => file.to_string(),
+                Err(response) => return response,
+            };
+            if let Err(message) = db::validate_database_name(&database) {
+                return invalid_params(request.id, message);
+            }
+            let file_path = PathBuf::from(&file);
+            if !file_path.is_absolute() {
+                return invalid_params(
+                    request.id,
+                    "params.file must be an absolute path (the daemon resolves nothing relative to the caller)",
+                );
+            }
+            let service = match db_service_running(&state, &name).await {
+                Ok(service) => service,
+                Err(message) => return invalid_params(request.id, message),
+            };
+            let bin_dir = PathBuf::from(&service.binary_dir);
+            let port = service.port;
+            let database_for_task = database.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                db::postgres_backup(&bin_dir, port, &database_for_task, &file_path)
+            })
+            .await;
+            match result {
+                Ok(Ok(())) => Response::success(
+                    request.id,
+                    json!({"name": name, "database": database, "file": file, "backed_up": true}),
+                ),
+                Ok(Err(message)) => internal_error(request.id, message),
+                Err(error) => internal_error(request.id, format!("backup task failed: {error}")),
+            }
+        }
+        "db.restore" => {
+            let name = match required_str(&request, "name") {
+                Ok(name) => name.to_string(),
+                Err(response) => return response,
+            };
+            let database = match required_str(&request, "database") {
+                Ok(database) => database.to_string(),
+                Err(response) => return response,
+            };
+            let file = match required_str(&request, "file") {
+                Ok(file) => file.to_string(),
+                Err(response) => return response,
+            };
+            if let Err(message) = db::validate_database_name(&database) {
+                return invalid_params(request.id, message);
+            }
+            let file_path = PathBuf::from(&file);
+            if !file_path.is_absolute() {
+                return invalid_params(
+                    request.id,
+                    "params.file must be an absolute path (the daemon resolves nothing relative to the caller)",
+                );
+            }
+            let service = match db_service_running(&state, &name).await {
+                Ok(service) => service,
+                Err(message) => return invalid_params(request.id, message),
+            };
+            let bin_dir = PathBuf::from(&service.binary_dir);
+            let port = service.port;
+            let database_for_task = database.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                db::postgres_restore(&bin_dir, port, &database_for_task, &file_path)
+            })
+            .await;
+            match result {
+                Ok(Ok(())) => Response::success(
+                    request.id,
+                    json!({"name": name, "database": database, "file": file, "restored": true}),
+                ),
+                Ok(Err(message)) => internal_error(request.id, message),
+                Err(error) => internal_error(request.id, format!("restore task failed: {error}")),
+            }
         }
         _ => Response::error(request.id, -32601, "method not found"),
     }

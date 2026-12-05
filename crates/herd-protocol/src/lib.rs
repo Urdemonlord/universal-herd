@@ -14,7 +14,7 @@ use serde_json::Value;
 /// and the `projects.list` `serving` field; see BSD:
 /// method or field changes must raise the protocol version, not
 /// just the app version.
-pub const PROTOCOL_VERSION: &str = "1.9";
+pub const PROTOCOL_VERSION: &str = "1.10";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {

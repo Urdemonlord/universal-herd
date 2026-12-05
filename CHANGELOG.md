@@ -5,6 +5,39 @@ in spirit: one section per release, grouped by area.
 
 ## [Unreleased]
 
+### Managed database services (v1)
+
+- New `db.list/install/uninstall/create/drop/connection/backup/restore`
+  (protocol 1.9 to 1.10, schema 2 to 3 with one new table
+  `db_services`) and `herd db ...` CLI: one instance per type,
+  PostgreSQL 17.12 and MySQL 8.0.46, under
+  `<config>/databases/bin/<type>/<version>/` with data under
+  `<config>/databases/data/<name>/`. Start/stop/logs go through
+  the existing `services.*`; the service name is the type
+  (`postgres`, `mysql`).
+- PostgreSQL Windows installs the EDB zip verified against its
+  published `.sha256`; macOS/Linux use a detected system install
+  (Homebrew `postgresql@17`, `apt postgresql-17`, or the
+  distribution layout), refusing clearly when none is found.
+  The EDB macOS zip is NOT used: its `.sha256` answers 403 on
+  the CDN (verified 5 Dec 2026), and an archive without a
+  publisher checksum is never installed.
+- MySQL archives are verified with GPG (a strict OpenPGP
+  verifier in the daemon, key `B7B3B788A8D3785C` pinned):
+  Oracle publishes no SHA-256 for them, only MD5 and a detached
+  signature. MySQL 8.0 reached end of support in April 2026 and
+  8.0.46 is the final 8.0 release; v1 ships it on Arya's
+  decision (5 Dec 2026).
+- Credentials are fixed by design: user `root`, empty password,
+  loopback only (development only); `db.connection` says so in
+  its `note`. Readiness is `pg_isready` / `mysqladmin ping`,
+  polled up to 60 s after first start; a failed readiness rolls
+  the whole install back. Uninstall keeps the data dir unless
+  `--delete-data`. Autostart is opt-in, default off.
+- Not in v1: `.env` wiring per site, Redis, multi-instance or
+  custom names, direct port change, PostgreSQL extensions,
+  desktop DB UI, Docker, `db.versions`, Windows ARM.
+
 ### Runtime provisioning (PR #36: serve follow-ups)
 
 - Service names are now escaped injectively (F2b): `-` -> `--`,

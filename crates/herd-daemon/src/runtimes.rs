@@ -460,15 +460,6 @@ pub(crate) fn kill_child_tree(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 
-/// Run a version command with a hard deadline. The child is spawned
-/// in its own process group with both pipes drained on worker threads
-/// while the parent waits: `wait_with_output` waits for EOF, which
-/// never comes while a helper that inherited stdout is still alive,
-/// even after the version binary itself exited. On timeout the whole
-/// group is killed and reaped before returning, so a hanging binary
-/// cannot leak a thread and a process per probe. A helper that
-/// outlives a normal exit is killed with the group too, so the
-/// drains finish and the version is returned instead of timing out.
 /// Build the command that runs a version probe. On Windows a
 /// `.cmd` shim (npm, see `find_program`) cannot be spawned
 /// directly: `CreateProcess` does not run batch files, so it goes
@@ -502,9 +493,46 @@ pub(crate) fn set_pipe_nonblocking(pipe: &impl std::os::unix::io::AsRawFd) {
 }
 
 fn run_version_child(binary: &Path, args: &[String]) -> io::Result<std::process::Output> {
+    let args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    run_child_with_timeout(binary, &args, Duration::from_secs(5), &[])
+}
+
+/// Run a child command with a hard deadline. The child is spawned
+/// in its own process group with both pipes drained on worker
+/// threads while the parent waits: `wait_with_output` waits for
+/// EOF, which never comes while a helper that inherited stdout is
+/// still alive, even after the binary itself exited. On timeout
+/// the whole group is killed and reaped before returning, so a
+/// hanging binary cannot leak a thread and a process per call. A
+/// helper that outlives a normal exit is killed with the group
+/// too, so the drains finish and the output is returned instead
+/// of timing out.
+///
+/// `envs` sets (`Some`) or removes (`None`) environment variables
+/// on the child; pass `&[]` to inherit the environment unchanged.
+/// Generalized from `run_version_child`, which keeps the 5 s
+/// version-probe deadline; database init and client commands
+/// need longer ones.
+pub(crate) fn run_child_with_timeout(
+    binary: &Path,
+    args: &[&str],
+    timeout: Duration,
+    envs: &[(&str, Option<&str>)],
+) -> io::Result<std::process::Output> {
     use std::process::Stdio;
-    let mut command = probe_command(binary, args);
+    let mut command =
+        probe_command(binary, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
     command.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
+    for (key, value) in envs {
+        match value {
+            Some(value) => {
+                command.env(key, value);
+            }
+            None => {
+                command.env_remove(key);
+            }
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -527,7 +555,7 @@ fn run_version_child(binary: &Path, args: &[String]) -> io::Result<std::process:
         let cancel = Arc::clone(&stderr_cancel);
         std::thread::spawn(move || drain_pipe(stderr, stderr_tx, cancel));
     }
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         match child.try_wait()? {
             Some(status) => break Some(status),
@@ -550,7 +578,7 @@ fn run_version_child(binary: &Path, args: &[String]) -> io::Result<std::process:
     let stderr = collect_drain(stderr_rx, Duration::from_secs(1), &stderr_cancel);
     match status {
         Some(status) => Ok(std::process::Output { status, stdout, stderr }),
-        None => Err(io::Error::new(io::ErrorKind::TimedOut, "version probe timed out")),
+        None => Err(io::Error::new(io::ErrorKind::TimedOut, "command timed out")),
     }
 }
 
