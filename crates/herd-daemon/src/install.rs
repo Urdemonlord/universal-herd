@@ -60,6 +60,15 @@ pub const PHP_RELEASES_API_BASE: &str = "https://www.php.net/releases/index.php?
 /// Canonical host for versioned PHP Windows zips (windows.php.net
 /// itself 302s here for the archive files).
 pub const PHP_DOWNLOADS_BASE: &str = "https://downloads.php.net/~windows/releases/archives";
+/// Official Composer download: the latest stable phar, and its
+/// publisher SHA-256 (design section 4.2). Both verified live
+/// 4 Dec 2026: the phar answers HTTP 200 (Last-Modified 3 Dec
+/// 2026) and the checksum file holds one 64-hex digest.
+pub const COMPOSER_PHAR_URL: &str = "https://getcomposer.org/composer.phar";
+pub const COMPOSER_PHAR_SHA256_URL: &str = "https://getcomposer.org/composer.phar.sha256";
+/// Largest composer.phar accepted: the real file is ~3 MB, so
+/// 16 MB leaves ample headroom while bounding a bad mirror.
+pub const COMPOSER_PHAR_MAX_BYTES: u64 = 16 * 1024 * 1024;
 /// Largest archive accepted: the biggest Node/PHP archive is
 /// ~35 MB, so 256 MB leaves ample headroom while bounding a
 /// compromised or misconfigured mirror.
@@ -86,6 +95,8 @@ pub struct InstallUrls {
     pub node_dist: String,
     pub php_releases_api: String,
     pub php_downloads: String,
+    pub composer_phar: String,
+    pub composer_phar_sha256: String,
 }
 
 impl Default for InstallUrls {
@@ -94,8 +105,69 @@ impl Default for InstallUrls {
             node_dist: NODE_DIST_BASE.to_string(),
             php_releases_api: PHP_RELEASES_API_BASE.to_string(),
             php_downloads: PHP_DOWNLOADS_BASE.to_string(),
+            composer_phar: COMPOSER_PHAR_URL.to_string(),
+            composer_phar_sha256: COMPOSER_PHAR_SHA256_URL.to_string(),
         }
     }
+}
+
+/// The shared composer.phar (design section 4.2):
+/// `<config_dir>/runtimes/composer/composer.phar`.
+pub fn composer_phar_path(config_dir: &Path) -> PathBuf {
+    runtimes_root(config_dir).join("composer").join("composer.phar")
+}
+
+/// Download the latest composer.phar from getcomposer.org and
+/// verify it against the publisher's SHA-256, then atomically
+/// place it at `composer_phar_path(config_dir)`. Idempotent: a
+/// phar already there whose digest matches is kept without
+/// re-downloading; a stale or corrupt one is replaced. The
+/// checksum file is fetched first and must parse as one 64-hex
+/// digest: without a trustworthy expectation, there is nothing
+/// to verify against, so the whole install fails (design
+/// section 4.3 rule 2).
+pub fn ensure_composer_phar(
+    config_dir: &Path,
+    urls: &InstallUrls,
+    http: &dyn HttpClient,
+) -> Result<PathBuf, String> {
+    let expected_bytes =
+        http.fetch_bytes(&urls.composer_phar_sha256, MAX_METADATA_BYTES, METADATA_TIMEOUT)?;
+    let expected_text = String::from_utf8(expected_bytes).map_err(|error| {
+        format!("composer checksum file from {} is not UTF-8: {error}", urls.composer_phar_sha256)
+    })?;
+    let expected = expected_text.split_whitespace().next().ok_or_else(|| {
+        format!("composer checksum file from {} is empty", urls.composer_phar_sha256)
+    })?;
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "composer checksum file from {} is malformed: expected one 64-hex SHA-256 digest, got {expected:?}",
+            urls.composer_phar_sha256
+        ));
+    }
+    let dest = composer_phar_path(config_dir);
+    if dest.is_file() && verify_file_sha256(&dest, expected).is_ok() {
+        return Ok(dest);
+    }
+    let parent = dest.parent().expect("composer.phar always has a parent directory");
+    fs::create_dir_all(parent)
+        .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+    let temp = parent.join(format!(".composer-{}.download", unique_suffix()));
+    let downloaded =
+        http.fetch_file(&urls.composer_phar, &temp, COMPOSER_PHAR_MAX_BYTES, DOWNLOAD_TIMEOUT);
+    if let Err(error) = downloaded {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    if let Err(error) = verify_file_sha256(&temp, expected) {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&temp, &dest) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("cannot place {}: {error}", dest.display()));
+    }
+    Ok(dest)
 }
 
 /// A finished install, ready to be recorded in the registry by the
@@ -1645,6 +1717,18 @@ pub fn read_pending_install(
     serde_json::from_str(&body).ok()
 }
 
+/// Whether a pending marker file exists for this install,
+/// regardless of whether it parses. Existence is the provenance
+/// signal: herd is the only writer of this file and it writes
+/// atomically (temp file + rename), so a file at this path proves
+/// herd's own flow owns the directory even if the content was
+/// damaged afterwards. Parseability is only needed where the
+/// marker's content is read (`read_pending_install`,
+/// `read_pending_installs`).
+pub fn pending_marker_exists(config_dir: &Path, runtime: &str, version: &str) -> bool {
+    pending_marker_path(config_dir, runtime, version).is_file()
+}
+
 /// All pending markers, skipping ones that do not parse. Only
 /// canonical `.json` files are read: a crash after writing the
 /// temp file leaves a `.tmp` with valid JSON, and treating it as
@@ -1757,6 +1841,19 @@ pub fn reconcile_pending_installs(config_dir: &Path, store: &mut StateStore) {
     for pending in read_pending_installs(config_dir) {
         match try_adopt_pending(config_dir, &pending) {
             Ok(Some(installed)) => {
+                // Round 1 PR #35: a PHP row must never be recorded
+                // without composer.phar. The phar is provisioned
+                // by the install handler, after the PHP install
+                // itself; if that step failed, the marker stays
+                // and the retry adopts the directory and provisions
+                // the phar. Recording the row here would report
+                // PHP as installed while `herd composer` has
+                // nothing to run. (The check is existence only:
+                // a placed phar always matched the publisher
+                // digest when it was placed.)
+                if installed.runtime == "php" && !composer_phar_path(config_dir).is_file() {
+                    continue;
+                }
                 let row = RuntimeInstall {
                     runtime: installed.runtime.clone(),
                     version: installed.version.clone(),
@@ -1926,6 +2023,25 @@ pub fn install_php_windows(
         // `install_node`).
         if let Some(installed) = adopt_orphan_install(config_dir, "php", &full)? {
             return Ok(installed);
+        }
+        // Round 1 PR #35: a directory that probes to the
+        // requested version is adopted even without a marker
+        // (a PHP install from before markers existed, or a
+        // registered install being re-run). The caller then
+        // provisions composer.phar and upserts the registry
+        // row, so reinstalling an existing PHP is the recovery
+        // for a missing phar instead of an error. A directory
+        // that probes to another version, or not at all, is
+        // still refused as before.
+        if let Ok(probed) = probe_installed("php", SOURCE_PHP_ZIP, &dir)
+            && probed == full
+        {
+            return Ok(Installed {
+                runtime: "php".to_string(),
+                version: full,
+                path: dir,
+                source: SOURCE_PHP_ZIP,
+            });
         }
         return Err(format!(
             "PHP {full} is already installed at {}; run `runtimes.uninstall` first",
@@ -2784,6 +2900,53 @@ mod tests {
         );
     }
 
+    /// Round 1 PR #35: a PHP directory from before PR-C (no
+    /// pending marker) that probes to the requested version is
+    /// adopted, so re-running the install provisions
+    /// composer.phar instead of refusing "already installed".
+    #[test]
+    #[cfg(unix)]
+    fn install_php_windows_adopts_an_existing_directory_that_probes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDirGuard::new("php-adopt-no-marker");
+        let install = install_dir(&dir, "php", "8.3.37");
+        fs::create_dir_all(&install).unwrap();
+        let php = install.join("php");
+        fs::write(&php, "#!/bin/sh\necho \"PHP 8.3.37 (cli) (built: Dec  3 2026)\"\n").unwrap();
+        fs::set_permissions(&php, fs::Permissions::from_mode(0o755)).unwrap();
+        let urls = InstallUrls {
+            php_releases_api: "https://fixtures.invalid/php-api".to_string(),
+            php_downloads: "https://fixtures.invalid/php-dl".to_string(),
+            ..InstallUrls::default()
+        };
+        // No fixture bytes registered: adoption must not download.
+        let http = FixtureHttpClient::default();
+        let adopted = install_php_windows(&dir, "8.3.37", &urls, &http).unwrap();
+        assert_eq!(adopted.version, "8.3.37");
+        assert_eq!(adopted.path, install);
+        assert_eq!(adopted.source, SOURCE_PHP_ZIP);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn install_php_windows_still_refuses_a_mismatched_existing_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDirGuard::new("php-adopt-mismatch");
+        let install = install_dir(&dir, "php", "8.3.37");
+        fs::create_dir_all(&install).unwrap();
+        let php = install.join("php");
+        fs::write(&php, "#!/bin/sh\necho \"PHP 8.3.36 (cli) (built: Dec  3 2026)\"\n").unwrap();
+        fs::set_permissions(&php, fs::Permissions::from_mode(0o755)).unwrap();
+        let urls = InstallUrls {
+            php_releases_api: "https://fixtures.invalid/php-api".to_string(),
+            php_downloads: "https://fixtures.invalid/php-dl".to_string(),
+            ..InstallUrls::default()
+        };
+        let http = FixtureHttpClient::default();
+        let error = install_php_windows(&dir, "8.3.37", &urls, &http).unwrap_err();
+        assert!(error.contains("already installed"), "unexpected error: {error}");
+    }
+
     #[test]
     fn install_php_windows_rejects_a_wrong_sbom_hash() {
         let dir = TempDirGuard::new("php-bad-sbom");
@@ -3389,5 +3552,110 @@ chmod +x "$DIR/bin/php"
         extract_zip(&archive, &dest).unwrap();
         assert!(dest.join("node.exe").exists());
         assert!(dest.join("README.md").exists());
+    }
+
+    /// composer.phar provisioning (PR-C, design section 4.2):
+    /// download + verify against the publisher SHA-256 + atomic
+    /// placement, idempotent when the file already matches.
+    fn composer_fixture_urls() -> InstallUrls {
+        InstallUrls {
+            composer_phar: "https://getcomposer.org/composer.phar".to_string(),
+            composer_phar_sha256: "https://getcomposer.org/composer.phar.sha256".to_string(),
+            ..InstallUrls::default()
+        }
+    }
+
+    #[test]
+    fn ensure_composer_phar_downloads_and_verifies() {
+        let dir = TempDirGuard::new("composer-phar");
+        let phar = b"fake-composer-phar";
+        let digest = sha256_hex(phar);
+        let urls = composer_fixture_urls();
+        let http = FixtureHttpClient::default()
+            .with(&urls.composer_phar_sha256, format!("{digest}  composer.phar\n"))
+            .with(&urls.composer_phar, phar.to_vec());
+        let placed = ensure_composer_phar(&dir, &urls, &http).unwrap();
+        assert_eq!(placed, composer_phar_path(&dir));
+        assert_eq!(fs::read(&placed).unwrap(), phar);
+    }
+
+    #[test]
+    fn ensure_composer_phar_skips_a_matching_existing_file() {
+        let dir = TempDirGuard::new("composer-phar-skip");
+        let phar = b"fake-composer-phar";
+        let digest = sha256_hex(phar);
+        let dest = composer_phar_path(&dir);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&dest, phar).unwrap();
+        let urls = composer_fixture_urls();
+        // The phar URL is deliberately unregistered: a matching
+        // file must never be re-downloaded.
+        let http =
+            FixtureHttpClient::default().with(&urls.composer_phar_sha256, format!("{digest}\n"));
+        let placed = ensure_composer_phar(&dir, &urls, &http).unwrap();
+        assert_eq!(placed, dest);
+        assert_eq!(fs::read(&dest).unwrap(), phar);
+    }
+
+    #[test]
+    fn ensure_composer_phar_replaces_a_corrupt_existing_file() {
+        let dir = TempDirGuard::new("composer-phar-replace");
+        let phar = b"fake-composer-phar";
+        let digest = sha256_hex(phar);
+        let dest = composer_phar_path(&dir);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&dest, b"stale bytes").unwrap();
+        let urls = composer_fixture_urls();
+        let http = FixtureHttpClient::default()
+            .with(&urls.composer_phar_sha256, format!("{digest}\n"))
+            .with(&urls.composer_phar, phar.to_vec());
+        let placed = ensure_composer_phar(&dir, &urls, &http).unwrap();
+        assert_eq!(fs::read(&placed).unwrap(), phar);
+    }
+
+    #[test]
+    fn ensure_composer_phar_refuses_a_bad_digest() {
+        let dir = TempDirGuard::new("composer-phar-bad");
+        let phar = b"fake-composer-phar";
+        let digest = sha256_hex(phar);
+        let urls = composer_fixture_urls();
+        let http = FixtureHttpClient::default()
+            .with(&urls.composer_phar_sha256, format!("{digest}\n"))
+            .with(&urls.composer_phar, b"tampered".to_vec());
+        let error = ensure_composer_phar(&dir, &urls, &http).unwrap_err();
+        assert!(error.contains("SHA-256 mismatch"), "unexpected error: {error}");
+        assert!(!composer_phar_path(&dir).exists());
+    }
+
+    #[test]
+    fn ensure_composer_phar_removes_temp_when_placement_fails() {
+        let dir = TempDirGuard::new("composer-phar-placement");
+        let phar = b"fake-composer-phar";
+        let digest = sha256_hex(phar);
+        let dest = composer_phar_path(&dir);
+        // A directory at the destination makes the final rename
+        // fail; the verified temp download must not be left behind.
+        fs::create_dir_all(&dest).unwrap();
+        let urls = composer_fixture_urls();
+        let http = FixtureHttpClient::default()
+            .with(&urls.composer_phar_sha256, format!("{digest}\n"))
+            .with(&urls.composer_phar, phar.to_vec());
+        let error = ensure_composer_phar(&dir, &urls, &http).unwrap_err();
+        assert!(error.contains("cannot place"), "unexpected error: {error}");
+        let leftovers: Vec<_> = fs::read_dir(dest.parent().unwrap())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".composer-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp download left behind: {leftovers:?}");
+    }
+
+    #[test]
+    fn ensure_composer_phar_refuses_a_malformed_checksum_file() {
+        let dir = TempDirGuard::new("composer-phar-malformed");
+        let urls = composer_fixture_urls();
+        let http = FixtureHttpClient::default().with(&urls.composer_phar_sha256, "not-a-digest\n");
+        let error = ensure_composer_phar(&dir, &urls, &http).unwrap_err();
+        assert!(error.contains("malformed"), "unexpected error: {error}");
     }
 }

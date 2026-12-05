@@ -348,7 +348,7 @@ async fn schema_v1_database_loads_through_the_daemon() {
     }
     let (mut client, _port) = start_daemon(&config_dir).await;
     let status = client.ok("system.status", json!({})).await;
-    assert_eq!(status["protocol"], "1.8");
+    assert_eq!(status["protocol"], "1.9");
     let listed = client.ok("runtimes.list", json!({})).await;
     assert!(listed["runtimes"].is_array());
     // The database on disk is version 2 now.
@@ -628,6 +628,31 @@ async fn runtimes_use_and_which_end_to_end() {
     }
 }
 
+/// Round 1 PR #35: `runtimes.which` from a subdirectory of a
+/// pinned project resolves the containing project's pin, not the
+/// default or the system version.
+#[tokio::test]
+#[cfg(unix)]
+async fn runtimes_which_from_a_subdirectory_uses_the_project_pin() {
+    let dir_guard = TempDirGuard::new("herd-runtime-which-subdir-test");
+    let base = dir_guard.path().clone();
+    let config_dir = base.join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    let web = base.join("web");
+    fs::create_dir_all(web.join("public")).unwrap();
+    fs::write(web.join("package.json"), "{}").unwrap();
+    seed_fake_install(&config_dir, "node", "22.23.5", "node-archive");
+    let (mut client, _port) = start_daemon(&config_dir).await;
+    client.ok("projects.link", json!({"path": web, "domain": "myapp"})).await;
+    client
+        .ok("projects.set_runtime", json!({"path": web, "runtime": "node", "version": "22.23.5"}))
+        .await;
+    let which =
+        client.ok("runtimes.which", json!({"path": web.join("public"), "runtime": "node"})).await;
+    assert_eq!(which["via"], "pin");
+    assert_eq!(which["version"], "22.23.5");
+}
+
 #[tokio::test]
 #[cfg(unix)]
 async fn runtimes_use_rejects_uninstalled_and_ambiguous() {
@@ -775,4 +800,119 @@ async fn startup_reconciles_pending_installs() {
     assert!(read_pending_install(&config_dir, "node", "22.23.5").is_none());
     assert!(read_pending_install(&config_dir, "php", "8.3.37").is_none());
     assert!(read_pending_install(&config_dir, "node", "22.22.0").is_some());
+}
+
+/// A fake PHP zip install: `php` at the install root (the zip
+/// layout), printing the given version. `fake_install_dir` puts
+/// the binary under `bin/`, which is the Node archive layout,
+/// not the PHP zip one.
+#[cfg(unix)]
+fn fake_php_zip_dir(config_dir: &std::path::Path, version: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = config_dir.join("runtimes").join("php").join(version);
+    fs::create_dir_all(&dir).unwrap();
+    let php = dir.join("php");
+    fs::write(&php, format!("#!/bin/sh\necho \"PHP {version} (cli) (built: Dec  3 2026)\"\n"))
+        .unwrap();
+    fs::set_permissions(&php, fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}
+
+/// Round 1 PR #35: a PHP orphan whose marker says the install
+/// never finished must not get a registry row while
+/// composer.phar is missing; the marker stays so the reinstall
+/// path can adopt the directory and provision the phar.
+#[tokio::test]
+#[cfg(unix)]
+async fn startup_reconcile_skips_php_without_composer_phar() {
+    use herd_daemon::install::{composer_phar_path, read_pending_install, write_pending_install};
+    let dir_guard = TempDirGuard::new("herd-runtime-php-phar-test");
+    let base = dir_guard.path().clone();
+    let config_dir = base.join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    fake_php_zip_dir(&config_dir, "8.3.37");
+    write_pending_install(&config_dir, "php", "8.3.37", "php-zip").unwrap();
+    assert!(!composer_phar_path(&config_dir).exists());
+    let (mut client, _port) = start_daemon(&config_dir).await;
+    let listed = client.ok("runtimes.list", json!({})).await;
+    let runtimes = listed["runtimes"].as_array().unwrap();
+    assert!(
+        !runtimes.iter().any(|r| r["name"] == "php" && r["version"] == "8.3.37"),
+        "a PHP row without composer.phar must not be recorded: {runtimes:?}"
+    );
+    assert!(read_pending_install(&config_dir, "php", "8.3.37").is_some());
+}
+
+/// Same orphan with the phar present: adopted like any other
+/// pending install (preservation test for the gate above).
+#[tokio::test]
+#[cfg(unix)]
+async fn startup_reconcile_adopts_php_with_composer_phar() {
+    use herd_daemon::install::{composer_phar_path, read_pending_install, write_pending_install};
+    let dir_guard = TempDirGuard::new("herd-runtime-php-phar-ok-test");
+    let base = dir_guard.path().clone();
+    let config_dir = base.join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    fake_php_zip_dir(&config_dir, "8.3.37");
+    write_pending_install(&config_dir, "php", "8.3.37", "php-zip").unwrap();
+    let phar = composer_phar_path(&config_dir);
+    fs::create_dir_all(phar.parent().unwrap()).unwrap();
+    fs::write(&phar, b"fake-phar").unwrap();
+    let (mut client, _port) = start_daemon(&config_dir).await;
+    let listed = client.ok("runtimes.list", json!({})).await;
+    let runtimes = listed["runtimes"].as_array().unwrap();
+    assert!(
+        runtimes.iter().any(|r| r["name"] == "php" && r["version"] == "8.3.37"),
+        "a PHP orphan with composer.phar must be adopted: {runtimes:?}"
+    );
+    assert!(read_pending_install(&config_dir, "php", "8.3.37").is_none());
+}
+
+/// A real composer.phar download from getcomposer.org, through
+/// the same `ensure_composer_phar` the PHP install arms call:
+/// fetch the publisher checksum, download the phar, verify, and
+/// place it. Only runs when `HERD_LIVE_DOWNLOAD=1` is set, so CI
+/// never touches the network for it; run it in the sandbox with
+/// the variable set before opening the PR. A second call proves
+/// idempotence (the matching file is kept, not re-downloaded).
+#[test]
+fn live_composer_phar_download_and_verify() {
+    if std::env::var("HERD_LIVE_DOWNLOAD").as_deref() != Ok("1") {
+        eprintln!("skipping live composer.phar test (set HERD_LIVE_DOWNLOAD=1 to run it)");
+        return;
+    }
+    use herd_daemon::install::{
+        HttpClient, InstallUrls, RustlsHttpClient, composer_phar_path, ensure_composer_phar,
+        sha256_hex,
+    };
+    let dir_guard = TempDirGuard::new("herd-composer-live-test");
+    let base = dir_guard.path().clone();
+    let config_dir = base.join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    let urls = InstallUrls::default();
+    let http = RustlsHttpClient::new();
+    let placed = ensure_composer_phar(&config_dir, &urls, &http)
+        .expect("live composer.phar download must succeed");
+    assert_eq!(placed, composer_phar_path(&config_dir));
+    let bytes = fs::read(&placed).unwrap();
+    assert!(bytes.len() > 1_000_000, "composer.phar is ~3 MB, got {}", bytes.len());
+    assert!(bytes.starts_with(b"#!/usr/bin/env php\n<?php"), "composer.phar must be a PHP archive");
+    // The placed file verifies against the publisher checksum
+    // fetched live, not just against itself.
+    let expected = String::from_utf8(
+        http.fetch_bytes(
+            &urls.composer_phar_sha256,
+            8 * 1024 * 1024,
+            std::time::Duration::from_secs(30),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let expected = expected.split_whitespace().next().unwrap();
+    assert_eq!(sha256_hex(&bytes), expected);
+    // Idempotent: the second call keeps the file (same mtime).
+    let before = fs::metadata(&placed).unwrap().modified().unwrap();
+    let placed_again = ensure_composer_phar(&config_dir, &urls, &http).unwrap();
+    assert_eq!(placed_again, placed);
+    assert_eq!(fs::metadata(&placed).unwrap().modified().unwrap(), before);
 }

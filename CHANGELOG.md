@@ -5,6 +5,57 @@ in spirit: one section per release, grouped by area.
 
 ## [Unreleased]
 
+### Runtime provisioning (PR-C)
+
+- New `projects.serve` / `projects.unserve`: serve one site with
+  `php -S`, using the PHP binary the project resolves to (pin,
+  then global default, then system, design section 4.4). The
+  daemon synthesizes a service named `php-<domain>` (dots
+  sanitized, since service names allow only `a-z`, `0-9`, `-`)
+  with kind `php`, starts it through the supervisor, and returns
+  the domain, `http://<domain>` URL, port, runtime, and version.
+  The proxy already routes a running service by project workdir,
+  so no proxy change was needed. `projects.list` now reports
+  `"serving": {"port": N} | null` per project, derived from
+  running services. `herd projects serve <path>` /
+  `herd projects unserve <path>` are the CLI for them.
+  Protocol 1.8 to 1.9.
+- New `herd php` / `herd composer`: run the PHP binary (or
+  Composer) the current project resolves to, passing arguments
+  through verbatim and exiting with the child's exit code.
+  `runtimes.install php` now also provisions `composer.phar`
+  (latest stable from getcomposer.org, verified against the
+  publisher's SHA-256) at
+  `<config_dir>/runtimes/composer/composer.phar`; the download
+  is idempotent and a failure fails the install with a message
+  naming where PHP itself was installed.
+- `php -S` is single-threaded and development-only: the serve
+  response says so in a `note` field, and concurrent requests
+  queue. Docroot is the first of `public`, then the project
+  root, holding `index.php`; that file doubles as the router
+  script when present (a Laravel `public/index.php` front
+  controller is passed as the router script). Serve refuses a project pinned to another
+  runtime instead of silently serving it with PHP, refuses a
+  project with no domain, and refuses a second serve while one
+  is running; a failed serve removes the definition it created,
+  so the next attempt is not trapped.
+- Not live-tested in the sandbox: the Laravel router behaviour.
+  Real PHP execution was live-tested in the sandbox after this
+  PR opened (PHP 8.3.6 installed via apt; that install may not
+  persist across sessions). The serve flow is tested end to end
+  with a fake `php` that binds like `php -S`; real PHP + Laravel
+  still need a live test on Windows or macOS (design section
+  6.3). Not in this PR:
+  desktop pin UI, auto-start, per-version php.ini, disk size
+  in `runtimes.list`, managed databases.
+- Known limitation: static assets under the docroot are routed
+  through the front controller (`php -S` runs the router script
+  for every request, and a Laravel `public/index.php` never
+  returns `false` to let the file be served as-is), so a request
+  for a static file is handled by `index.php` instead of being
+  served directly. A synthesized router is a design decision
+  still open.
+
 ### Runtime provisioning (PR-B)
 
 - New `runtimes.use` (set the global default version of a
@@ -69,8 +120,7 @@ in spirit: one section per release, grouped by area.
   default can name an older archive's npm; `runtimes.uninstall`
   refuses to remove an install a pin or default for another
   runtime resolves into through a companion binary.
-- Not in this PR: per-site serve and `herd php`/`composer`
-  (PR-C), desktop UI, auto-start, per-version php.ini, disk
+- Not in this PR: desktop UI, auto-start, per-version php.ini, disk
   size in `runtimes.list`.
 
 ### Runtime provisioning (PR-A)
@@ -105,8 +155,7 @@ in spirit: one section per release, grouped by area.
   inside a CONNECT tunnel. A real Node install is tested live
   in the sandbox; a real PHP install can only be tested live
   on Windows or macOS.
-- Not in this PR: `runtimes.use`/`which` (PR-B), per-site serve
-  and `herd php`/`composer` (PR-C), desktop UI, auto-start,
+- Not in this PR: `runtimes.use`/`which` (PR-B), desktop UI, auto-start,
   per-version php.ini, disk size in `runtimes.list`.
 
 ### Desktop (Tauri 2 + Svelte 5)

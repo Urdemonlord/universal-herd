@@ -130,7 +130,7 @@ async fn system_shutdown_stops_real_daemon() {
     // not rebuild the `herd` binary, so an old one would fail the
     // shutdown call with -32601 instead of this clear message.
     assert_eq!(
-        status["protocol"], "1.8",
+        status["protocol"], "1.9",
         "stale herd binary: rebuild it with `cargo build -p herd` first"
     );
     let result = client.ok("system.shutdown", json!({})).await;
