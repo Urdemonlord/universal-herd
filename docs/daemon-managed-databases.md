@@ -26,8 +26,7 @@ service sama dengan nama database service (`postgres`,
 
 ## `db.install`
 
-1. Tipe harus dikenal (`postgres` di commit 1, `mysql` di
-   commit 2); versi harus sama dengan versi yang dipin
+1. Tipe harus dikenal (`postgres`, `mysql`); versi harus sama dengan versi yang dipin
    (PostgreSQL 17.12, MySQL 8.0.46) atau tidak disebut sama
    sekali. Versi lain ditolak, bukan diinstal.
 2. Install berjalan di blocking thread di bawah satu
@@ -46,7 +45,7 @@ service sama dengan nama database service (`postgres`,
    dipakai: `.sha256`-nya menjawab 403 di CDN (terverifikasi
    5 Des 2026), dan arsip tanpa checksum penerbit tidak pernah
    diinstal, walau unduhannya sendiri berhasil.
-4. MySQL (commit 2): unduh arsip Oracle + `.asc`-nya,
+4. MySQL: unduh arsip Oracle + `.asc`-nya,
    verifikasi tanda tangan GPG dengan verifier OpenPGP di
    daemon (`gpg.rs`, kunci `B7B3B788A8D3785C` yang dipin),
    ekstrak, `mysqld --initialize-insecure` ke temp data dir

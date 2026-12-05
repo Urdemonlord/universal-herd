@@ -38,6 +38,7 @@ use crate::runtimes::{
 use crate::state::{RuntimeInstall, StateStore};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use flate2::read::GzDecoder;
+use lzma_rust2::XzReader;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -1495,12 +1496,46 @@ pub(crate) fn extract_tar_gz_with_limits(
     max_bytes: u64,
     max_entries: usize,
 ) -> Result<(), String> {
+    extract_tar_with_limits(archive, dest, max_bytes, max_entries, "tar.gz", |file| {
+        GzDecoder::new(file)
+    })
+}
+
+/// Extract a `.tar.xz` archive into `dest`, with the same
+/// limits and guards as `extract_tar_gz_with_limits`. The
+/// Linux MySQL archive is xz-compressed; the decoder is pure
+/// Rust (`lzma-rust2`, no system liblzma), so the extraction
+/// works the same on every platform.
+pub(crate) fn extract_tar_xz_with_limits(
+    archive: &Path,
+    dest: &Path,
+    max_bytes: u64,
+    max_entries: usize,
+) -> Result<(), String> {
+    extract_tar_with_limits(archive, dest, max_bytes, max_entries, "tar.xz", |file| {
+        XzReader::new(file, false)
+    })
+}
+
+/// Shared tar extraction: two passes over the archive (first
+/// pass collects entries and enforces the budgets, second
+/// pass writes), one root dir stripped, zip-slip and
+/// symlink-escape guards. The decoder is supplied by the
+/// caller so `.tar.gz` and `.tar.xz` share the logic.
+fn extract_tar_with_limits<D: Read>(
+    archive: &Path,
+    dest: &Path,
+    max_bytes: u64,
+    max_entries: usize,
+    label: &str,
+    decoder: impl Fn(fs::File) -> D,
+) -> Result<(), String> {
     let file = fs::File::open(archive)
         .map_err(|error| format!("cannot open {}: {error}", archive.display()))?;
-    let mut tar = tar::Archive::new(GzDecoder::new(file));
-    let entries = tar
-        .entries()
-        .map_err(|error| format!("{} is not a valid tar.gz archive: {error}", archive.display()))?;
+    let mut tar = tar::Archive::new(decoder(file));
+    let entries = tar.entries().map_err(|error| {
+        format!("{} is not a valid {label} archive: {error}", archive.display())
+    })?;
     let mut names = Vec::new();
     let mut raw_entries: Vec<(PathBuf, tar::EntryType, Option<PathBuf>)> = Vec::new();
     let mut declared: u64 = 0;
@@ -1513,7 +1548,7 @@ pub(crate) fn extract_tar_gz_with_limits(
         check_zip_slip(&path.to_string_lossy())?;
         if raw_entries.len() >= max_entries {
             return Err(format!(
-                "tar.gz archive has more than {max_entries} entries; refusing to extract"
+                "{label} archive has more than {max_entries} entries; refusing to extract"
             ));
         }
         if entry.header().entry_type().is_file() {
@@ -1523,7 +1558,7 @@ pub(crate) fn extract_tar_gz_with_limits(
                 .map_err(|error| format!("tar entry has an unreadable size: {error}"))?;
             if declared > max_bytes {
                 return Err(format!(
-                    "tar.gz archive extracts to more than {max_bytes} bytes; refusing to extract"
+                    "{label} archive extracts to more than {max_bytes} bytes; refusing to extract"
                 ));
             }
         }
@@ -1548,10 +1583,10 @@ pub(crate) fn extract_tar_gz_with_limits(
     // needs a second pass over the same stream.
     let file = fs::File::open(archive)
         .map_err(|error| format!("cannot open {}: {error}", archive.display()))?;
-    let mut tar = tar::Archive::new(GzDecoder::new(file));
-    let entries = tar
-        .entries()
-        .map_err(|error| format!("{} is not a valid tar.gz archive: {error}", archive.display()))?;
+    let mut tar = tar::Archive::new(decoder(file));
+    let entries = tar.entries().map_err(|error| {
+        format!("{} is not a valid {label} archive: {error}", archive.display())
+    })?;
     let mut written: u64 = 0;
     for (entry, (path, entry_type, link)) in entries.zip(raw_entries) {
         let mut entry =
@@ -1568,7 +1603,7 @@ pub(crate) fn extract_tar_gz_with_limits(
                 .map_err(|error| format!("tar entry has an unreadable size: {error}"))?;
             if written > max_bytes {
                 return Err(format!(
-                    "tar.gz archive extracts to more than {max_bytes} bytes; refusing to extract"
+                    "{label} archive extracts to more than {max_bytes} bytes; refusing to extract"
                 ));
             }
             let parent_rel = rel.parent().map(|p| p.to_path_buf()).unwrap_or_default();

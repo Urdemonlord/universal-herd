@@ -313,7 +313,7 @@ async fn db_v1_full_flow_with_fake_postgres() {
     let listed = client.ok("db.list", json!({})).await;
     assert_eq!(listed["databases"].as_array().unwrap().len(), 0);
     assert_eq!(client.err_code("db.install", json!({"type": "redis"})).await, -32602);
-    assert_eq!(client.err_code("db.install", json!({"type": "mysql"})).await, -32602);
+    assert_eq!(client.err_code("db.install", json!({"type": "mariadb"})).await, -32602);
     assert_eq!(
         client.err_code("db.install", json!({"type": "postgres", "version": "16.0"})).await,
         -32602
@@ -492,6 +492,55 @@ async fn live_mysql_install_and_uninstall() {
     assert_eq!(created["created"], true);
     let connection = client.ok("db.connection", json!({"name": "mysql"})).await;
     assert!(connection["url"].as_str().unwrap().starts_with("mysql://root@127.0.0.1:"));
+    // Backup/restore round-trip with real data. The backup path
+    // has a space in it on purpose: `mysqldump --result-file`
+    // and `mysql -e "source ..."` must both handle it.
+    let port = installed["port"].as_u64().unwrap();
+    let bin_dir = config.path().join("databases/bin/mysql/8.0.46/bin");
+    let mysql = |args: &[&str]| {
+        let output = std::process::Command::new(bin_dir.join("mysql"))
+            .args(["-h", "127.0.0.1", "-P", &port.to_string(), "-u", "root", "--protocol=TCP"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "mysql {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    mysql(&[
+        "-D",
+        "appdb",
+        "-e",
+        "CREATE TABLE t (v VARCHAR(32)); INSERT INTO t VALUES ('herd-live');",
+    ]);
+    let backup_dir = config.path().join("my backup");
+    fs::create_dir_all(&backup_dir).unwrap();
+    let backup_file = backup_dir.join("appdb.sql");
+    let backed_up = client
+        .ok(
+            "db.backup",
+            json!({"name": "mysql", "database": "appdb", "file": backup_file.to_string_lossy()}),
+        )
+        .await;
+    assert_eq!(backed_up["backed_up"], true);
+    assert!(backup_file.exists(), "backup file was not written");
+    let dropped = client.ok("db.drop", json!({"name": "mysql", "database": "appdb"})).await;
+    assert_eq!(dropped["dropped"], true);
+    let recreated = client.ok("db.create", json!({"name": "mysql", "database": "appdb"})).await;
+    assert_eq!(recreated["created"], true);
+    let restored = client
+        .ok(
+            "db.restore",
+            json!({"name": "mysql", "database": "appdb", "file": backup_file.to_string_lossy()}),
+        )
+        .await;
+    assert_eq!(restored["restored"], true);
+    let rows = mysql(&["-D", "appdb", "-N", "-e", "SELECT v FROM t;"]);
+    assert_eq!(rows.trim(), "herd-live", "restored data must round-trip");
     let uninstalled =
         client.ok("db.uninstall", json!({"name": "mysql", "delete_data": true})).await;
     assert_eq!(uninstalled["uninstalled"], true);

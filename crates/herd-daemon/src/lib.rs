@@ -6,9 +6,10 @@ use certs::{
 #[cfg(test)]
 use certs::{leaf_crt_path, leaf_key_path};
 use db::{
-    DB_READY_TIMEOUT, DbInstallAction, DbInstalled, autostart_services, connection_info,
-    default_port, install_plan as db_install_plan, install_postgres_archive,
-    install_postgres_system, pinned_version, postgres_ready, postgres_service_def, wait_ready,
+    DB_READY_TIMEOUT, DbInstallAction, DbInstalled, autostart_services, connection_info, db_backup,
+    db_create, db_drop, db_ready, db_restore, db_service_def, default_port, install_mysql_archive,
+    install_plan as db_install_plan, install_postgres_archive, install_postgres_system,
+    pinned_version, wait_ready,
 };
 use directories::ProjectDirs;
 use dns::DnsHandle;
@@ -52,6 +53,7 @@ use tracing::{info, warn};
 pub mod certs;
 pub mod db;
 pub mod dns;
+pub mod gpg;
 pub mod install;
 pub mod proxy;
 pub mod runtimes;
@@ -3201,9 +3203,14 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                             &db::DbInstallUrls::default(),
                             &RustlsHttpClient::new(),
                         ),
-                        // Commit 2 adds the MySQL arm; the
-                        // `known_db_types` gate above keeps any
-                        // other type from reaching here.
+                        "mysql" => install_mysql_archive(
+                            &config_dir,
+                            &version_for_install,
+                            &db::DbInstallUrls::default(),
+                            &RustlsHttpClient::new(),
+                        ),
+                        // The `known_db_types` gate above keeps
+                        // any other type from reaching here.
                         other => Err(format!(
                             "database type {other:?} has no archive install in this build"
                         )),
@@ -3241,7 +3248,23 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             let mut last_error = String::new();
             let mut started: Option<u32> = None;
             for _attempt in 0..db::DB_INSTALL_START_ATTEMPTS {
-                let def = postgres_service_def(&installed.binary_dir, &installed.data_dir, port);
+                let def = match db_service_def(
+                    &db_type,
+                    &installed.binary_dir,
+                    &installed.data_dir,
+                    port,
+                ) {
+                    Ok(def) => def,
+                    Err(message) => {
+                        remove_db_install_dirs(
+                            &installed.source,
+                            &installed.binary_dir,
+                            &installed.data_dir,
+                        )
+                        .await;
+                        return internal_error(request.id, message);
+                    }
+                };
                 let row = DbService {
                     name: name.clone(),
                     db_type: db_type.clone(),
@@ -3317,9 +3340,10 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             let ready_bin = installed.binary_dir.clone();
             let ready_port = port;
             let ready_name = name.clone();
+            let ready_type = db_type.clone();
             let ready = tokio::task::spawn_blocking(move || {
                 wait_ready(&ready_name, DB_READY_TIMEOUT, move || {
-                    postgres_ready(&ready_bin, ready_port)
+                    db_ready(&ready_type, &ready_bin, ready_port)
                 })
             })
             .await;
@@ -3436,9 +3460,10 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             };
             let bin_dir = PathBuf::from(&service.binary_dir);
             let port = service.port;
+            let db_type_for_task = service.db_type.clone();
             let database_for_task = database.clone();
             let result = tokio::task::spawn_blocking(move || {
-                db::postgres_create(&bin_dir, port, &database_for_task)
+                db_create(&db_type_for_task, &bin_dir, port, &database_for_task)
             })
             .await;
             match result {
@@ -3468,9 +3493,10 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             };
             let bin_dir = PathBuf::from(&service.binary_dir);
             let port = service.port;
+            let db_type_for_task = service.db_type.clone();
             let database_for_task = database.clone();
             let result = tokio::task::spawn_blocking(move || {
-                db::postgres_drop(&bin_dir, port, &database_for_task)
+                db_drop(&db_type_for_task, &bin_dir, port, &database_for_task)
             })
             .await;
             match result {
@@ -3500,9 +3526,11 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             };
             let bin_dir = PathBuf::from(&service.binary_dir);
             let port = service.port;
-            let ready = tokio::task::spawn_blocking(move || postgres_ready(&bin_dir, port))
-                .await
-                .unwrap_or(false);
+            let db_type_for_task = service.db_type.clone();
+            let ready =
+                tokio::task::spawn_blocking(move || db_ready(&db_type_for_task, &bin_dir, port))
+                    .await
+                    .unwrap_or(false);
             if !ready {
                 return internal_error(
                     request.id,
@@ -3554,9 +3582,10 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             };
             let bin_dir = PathBuf::from(&service.binary_dir);
             let port = service.port;
+            let db_type_for_task = service.db_type.clone();
             let database_for_task = database.clone();
             let result = tokio::task::spawn_blocking(move || {
-                db::postgres_backup(&bin_dir, port, &database_for_task, &file_path)
+                db_backup(&db_type_for_task, &bin_dir, port, &database_for_task, &file_path)
             })
             .await;
             match result {
@@ -3597,9 +3626,10 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             };
             let bin_dir = PathBuf::from(&service.binary_dir);
             let port = service.port;
+            let db_type_for_task = service.db_type.clone();
             let database_for_task = database.clone();
             let result = tokio::task::spawn_blocking(move || {
-                db::postgres_restore(&bin_dir, port, &database_for_task, &file_path)
+                db_restore(&db_type_for_task, &bin_dir, port, &database_for_task, &file_path)
             })
             .await;
             match result {

@@ -31,9 +31,10 @@
 //! (the design doc's Q5); the daemons bind 127.0.0.1 and the
 //! connection info says so.
 
+use crate::gpg;
 use crate::install::{
-    DOWNLOAD_TIMEOUT, HttpClient, METADATA_TIMEOUT, extract_zip_with_limits, unique_suffix,
-    verify_file_sha256,
+    DOWNLOAD_TIMEOUT, HttpClient, METADATA_TIMEOUT, extract_tar_gz_with_limits,
+    extract_tar_xz_with_limits, extract_zip_with_limits, unique_suffix, verify_file_sha256,
 };
 use crate::runtimes::{
     SOURCE_SYSTEM_MANAGER, extract_version, find_program, path_dirs, run_child_with_timeout,
@@ -98,11 +99,9 @@ pub const DB_READY_TIMEOUT: Duration = Duration::from_secs(60);
 /// `SERVE_PORT_ATTEMPTS` in the serve handler).
 pub const DB_INSTALL_START_ATTEMPTS: usize = 3;
 
-/// The database types v1 knows. `mysql` is accepted by the
-/// catalog from commit 2 on; commit 1 (PostgreSQL only) lists
-/// only `postgres`.
+/// The database types v1 knows: PostgreSQL 17 and MySQL 8.0.
 pub fn known_db_types() -> &'static [&'static str] {
-    &["postgres"]
+    &["postgres", "mysql"]
 }
 
 /// Default port for a database type, or `None` for an unknown type.
@@ -538,6 +537,211 @@ pub fn init_postgres(config_dir: &Path, bin_dir: &Path, data_dir: &Path) -> Resu
 }
 
 // ---------------------------------------------------------------------
+// MySQL archive (all platforms)
+// ---------------------------------------------------------------------
+
+/// Install MySQL: download the Oracle archive plus its `.asc`,
+/// verify the archive with GPG (see `gpg.rs`; Oracle publishes
+/// no SHA-256 for these archives, only MD5 and a detached
+/// signature, and the design decision is GPG, not MD5), extract
+/// into a temp dir, probe the version, then init the data dir
+/// (into a temp dir, renamed into place). The caller passes the
+/// resolved port only for the returned record; the binaries do
+/// not need it until start.
+pub fn install_mysql_archive(
+    config_dir: &Path,
+    version: &str,
+    urls: &DbInstallUrls,
+    http: &dyn HttpClient,
+) -> Result<DbInstalled, String> {
+    let filename = mysql_archive_filename(version);
+    let archive_url = format!("{}/{filename}", urls.mysql_base);
+    let sig_url = format!("{archive_url}.asc");
+    let bin_dir = db_bin_dir(config_dir, "mysql", version);
+    if bin_dir.exists() {
+        return Err(format!(
+            "MySQL {version} binaries already exist at {}; refusing to re-install over them",
+            bin_dir.display()
+        ));
+    }
+    let data_dir = db_data_dir(config_dir, "mysql");
+    if data_dir.exists() {
+        return Err(format!(
+            "MySQL data directory {} already exists; refusing to re-init over it",
+            data_dir.display()
+        ));
+    }
+    let tmp_root = databases_root(config_dir).join(format!(".tmp-{}", unique_suffix()));
+    fs::create_dir_all(&tmp_root)
+        .map_err(|e| format!("failed to create temp dir {}: {e}", tmp_root.display()))?;
+    let result = install_mysql_archive_inner(
+        config_dir,
+        version,
+        http,
+        &archive_url,
+        &sig_url,
+        &filename,
+        &bin_dir,
+        &data_dir,
+        &tmp_root,
+    );
+    let _ = fs::remove_dir_all(&tmp_root);
+    if result.is_err() {
+        // The bin dir did not exist when this call started (checked
+        // above), so anything there now is this attempt's partial
+        // work: a failed init after a successful rename must not
+        // leave binaries behind for the next retry to trip over.
+        // The data dir can only appear via a successful init, which
+        // is the last step, so there is nothing to clean there.
+        let _ = fs::remove_dir_all(&bin_dir);
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_mysql_archive_inner(
+    config_dir: &Path,
+    version: &str,
+    http: &dyn HttpClient,
+    archive_url: &str,
+    sig_url: &str,
+    filename: &str,
+    bin_dir: &Path,
+    data_dir: &Path,
+    tmp_root: &Path,
+) -> Result<DbInstalled, String> {
+    let archive_path = tmp_root.join(filename);
+    http.fetch_file(archive_url, &archive_path, MAX_DB_ARCHIVE_BYTES, DOWNLOAD_TIMEOUT)
+        .map_err(|e| format!("failed to download {archive_url}: {e}"))?;
+    let sig_bytes = http
+        .fetch_bytes(sig_url, 8192, METADATA_TIMEOUT)
+        .map_err(|e| format!("failed to download {sig_url}: {e}"))?;
+    let signature =
+        String::from_utf8(sig_bytes).map_err(|e| format!("{sig_url} is not valid UTF-8: {e}"))?;
+    // GPG verification streams the archive (the Linux archive is
+    // ~851 MB) instead of holding it in memory. Any failure
+    // refuses the install: there is no unverified path.
+    let mut archive_file = fs::File::open(&archive_path)
+        .map_err(|e| format!("failed to read {}: {e}", archive_path.display()))?;
+    gpg::verify_mysql_archive(&mut archive_file, &signature)
+        .map_err(|e| format!("GPG verification of {filename} failed: {e}"))?;
+    drop(archive_file);
+    let extract_tmp = tmp_root.join("extract");
+    fs::create_dir_all(&extract_tmp)
+        .map_err(|e| format!("failed to create {}: {e}", extract_tmp.display()))?;
+    let extracted = if cfg!(target_os = "windows") {
+        extract_zip_with_limits(
+            &archive_path,
+            &extract_tmp,
+            MAX_DB_EXTRACTED_BYTES,
+            MAX_DB_EXTRACT_ENTRIES,
+        )
+    } else if filename.ends_with(".tar.xz") {
+        extract_tar_xz_with_limits(
+            &archive_path,
+            &extract_tmp,
+            MAX_DB_EXTRACTED_BYTES,
+            MAX_DB_EXTRACT_ENTRIES,
+        )
+    } else {
+        extract_tar_gz_with_limits(
+            &archive_path,
+            &extract_tmp,
+            MAX_DB_EXTRACTED_BYTES,
+            MAX_DB_EXTRACT_ENTRIES,
+        )
+    };
+    extracted.map_err(|e| format!("failed to extract {filename}: {e}"))?;
+    // The Oracle archives have one root dir
+    // (`mysql-8.0.46-linux-glibc2.28-x86_64/`, `mysql-8.0.46-winx64/`,
+    // `mysql-8.0.46-macos15-arm64/`) holding `bin/`, `lib/`,
+    // `share/`. The extractor strips that root, so the binaries
+    // land directly in `extract_tmp/bin`.
+    let extracted_bin = extract_tmp.join("bin");
+    let server = extracted_bin.join("mysqld");
+    if !server.exists() && !extracted_bin.join("mysqld.exe").exists() {
+        return Err(format!(
+            "archive {filename} did not contain bin/mysqld; refusing to install an incomplete tree"
+        ));
+    }
+    let probed = probe_binary_version(&server)?;
+    if probed != version {
+        return Err(format!(
+            "archive {filename} contains MySQL {probed}, expected {version}; refusing to install"
+        ));
+    }
+    fs::create_dir_all(bin_dir.parent().expect("bin dir has a parent")).map_err(|e| {
+        format!(
+            "failed to create {}: {e}",
+            bin_dir.parent().expect("bin dir has a parent").display()
+        )
+    })?;
+    fs::rename(&extract_tmp, bin_dir)
+        .map_err(|e| format!("failed to move binaries into {}: {e}", bin_dir.display()))?;
+    init_mysql(config_dir, bin_dir, data_dir)?;
+    Ok(DbInstalled {
+        name: "mysql".to_string(),
+        db_type: "mysql".to_string(),
+        version: version.to_string(),
+        binary_dir: bin_dir.to_path_buf(),
+        data_dir: data_dir.to_path_buf(),
+        source: SOURCE_MYSQL_ARCHIVE.to_string(),
+    })
+}
+
+/// `--user=root` when the daemon runs as root on Unix: `mysqld`
+/// refuses to run as root otherwise, at init and at start alike.
+/// Non-root and non-Unix need nothing.
+fn mysql_user_arg() -> Option<String> {
+    #[cfg(unix)]
+    {
+        if unsafe { libc::getuid() } == 0 {
+            return Some("--user=root".to_string());
+        }
+    }
+    None
+}
+
+/// Initialize a MySQL data directory: `mysqld
+/// --initialize-insecure --datadir=<tmp>`, then atomically rename
+/// the temp dir into place (the PR-A pattern: a failed init leaves
+/// no half-made data dir behind). `--initialize-insecure` creates
+/// the root account with an empty password, matching the design's
+/// fixed credentials; no `my.cnf` is written, the server is
+/// started with its arguments on the command line.
+pub fn init_mysql(config_dir: &Path, bin_dir: &Path, data_dir: &Path) -> Result<(), String> {
+    let mysqld = bin_dir.join("mysqld");
+    if !mysqld.exists() && !bin_dir.join("mysqld.exe").exists() {
+        return Err(format!("{} has no mysqld; refusing to init", bin_dir.display()));
+    }
+    let tmp_data =
+        databases_root(config_dir).join("data").join(format!(".tmp-mysql-{}", unique_suffix()));
+    let data_parent = tmp_data.parent().expect("data dir has a parent");
+    fs::create_dir_all(data_parent)
+        .map_err(|e| format!("failed to create {}: {e}", data_parent.display()))?;
+    let tmp_str = tmp_data.to_string_lossy().into_owned();
+    let mut args = vec!["--initialize-insecure".to_string(), "--datadir".to_string(), tmp_str];
+    if let Some(user) = mysql_user_arg() {
+        args.push(user);
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let result = run_command_timeout(&mysqld, &arg_refs, DB_INIT_TIMEOUT);
+    match result {
+        Ok(_) => {
+            fs::rename(&tmp_data, data_dir).map_err(|e| {
+                let _ = fs::remove_dir_all(&tmp_data);
+                format!("failed to move data dir into {}: {e}", data_dir.display())
+            })?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = fs::remove_dir_all(&tmp_data);
+            Err(format!("mysqld --initialize-insecure failed: {e}"))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
 // PostgreSQL system install (macOS / Linux)
 // ---------------------------------------------------------------------
 
@@ -833,6 +1037,245 @@ pub fn postgres_restore(
 }
 
 // ---------------------------------------------------------------------
+// MySQL service definition, readiness, client commands
+// ---------------------------------------------------------------------
+
+/// Build the supervisor service definition for MySQL:
+/// `--no-defaults` first, so the server never picks up an
+/// `/etc/my.cnf` or `~/.my.cnf` that would override the datadir
+/// or the port; everything it needs is on this command line.
+/// The data dir is the workdir, the bind is loopback only.
+pub fn mysql_service_def(bin_dir: &Path, data_dir: &Path, port: u16) -> ServiceDef {
+    let mut args = vec![
+        "--no-defaults".to_string(),
+        format!("--datadir={}", data_dir.to_string_lossy()),
+        "--bind-address=127.0.0.1".to_string(),
+        format!("--port={port}"),
+    ];
+    if let Some(user) = mysql_user_arg() {
+        args.push(user);
+    }
+    ServiceDef {
+        name: "mysql".to_string(),
+        kind: Some("mysql".to_string()),
+        command: bin_dir.join("mysqld").to_string_lossy().into_owned(),
+        args,
+        workdir: Some(data_dir.to_string_lossy().into_owned()),
+        port: Some(port),
+    }
+}
+
+/// Readiness check for a running MySQL: `mysqladmin ping -h
+/// 127.0.0.1 -P <port> -u root`. A TCP connect is not enough
+/// (the server accepts connections before it is ready to answer
+/// queries). An inherited `MYSQL_PWD` is removed: the login is
+/// root with an empty password, and a stray password env would
+/// only confuse the failure mode.
+pub fn mysql_ready(bin_dir: &Path, port: u16) -> bool {
+    let port = port.to_string();
+    run_child_with_timeout(
+        &bin_dir.join("mysqladmin"),
+        &["ping", "-h", "127.0.0.1", "-P", &port, "-u", "root", "--protocol=TCP"],
+        Duration::from_secs(5),
+        &[("MYSQL_PWD", None)],
+    )
+    .map(|output| output.status.success())
+    .unwrap_or(false)
+}
+
+/// Run a MySQL client command (`mysql` / `mysqldump`) with the
+/// loopback connection and the root login. `--protocol=TCP`
+/// forces TCP even for 127.0.0.1 (the socket path would depend
+/// on the data dir otherwise). The password env is deliberately
+/// unset, same as the PostgreSQL side unsets `PGPASSWORD`.
+pub fn run_mysql_client(
+    bin_dir: &Path,
+    tool: &str,
+    port: u16,
+    extra_args: &[&str],
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    let binary = bin_dir.join(tool);
+    let port = port.to_string();
+    let mut args: Vec<&str> = vec!["-h", "127.0.0.1", "-P", &port, "-u", "root", "--protocol=TCP"];
+    args.extend(extra_args);
+    let output =
+        run_child_with_timeout(&binary, &args, timeout, &[("MYSQL_PWD", None)]).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                format!("{tool} timed out after {timeout:?}")
+            } else {
+                format!("failed to run {}: {e}", binary.display())
+            }
+        })?;
+    if output.status.success() {
+        Ok(output)
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr.trim();
+        if stderr.is_empty() {
+            Err(format!("{tool} exited with status {}", output.status))
+        } else {
+            Err(format!("{tool} failed: {stderr}"))
+        }
+    }
+}
+
+/// Create a MySQL database. The name was validated by
+/// `validate_database_name`, so the backtick-quoted identifier
+/// is safe.
+pub fn mysql_create(bin_dir: &Path, port: u16, database: &str) -> Result<(), String> {
+    validate_database_name(database)?;
+    run_mysql_client(
+        bin_dir,
+        "mysql",
+        port,
+        &["-e", &format!("CREATE DATABASE `{database}`")],
+        DB_CLIENT_TIMEOUT,
+    )?;
+    Ok(())
+}
+
+/// Drop a MySQL database. System databases are refused.
+pub fn mysql_drop(bin_dir: &Path, port: u16, database: &str) -> Result<(), String> {
+    validate_database_name(database)?;
+    if system_databases("mysql").contains(&database) {
+        return Err(format!(
+            "refusing to drop system database {database:?}; it belongs to MySQL itself"
+        ));
+    }
+    run_mysql_client(
+        bin_dir,
+        "mysql",
+        port,
+        &["-e", &format!("DROP DATABASE `{database}`")],
+        DB_CLIENT_TIMEOUT,
+    )?;
+    Ok(())
+}
+
+/// Dump one MySQL database to `file` with `mysqldump`. The
+/// target must not already exist (overwriting a user's file
+/// silently is not a backup); the parent dir must exist.
+pub fn mysql_backup(bin_dir: &Path, port: u16, database: &str, file: &Path) -> Result<(), String> {
+    validate_database_name(database)?;
+    if file.exists() {
+        return Err(format!("backup target {} already exists; remove it first", file.display()));
+    }
+    if let Some(parent) = file.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        return Err(format!("backup directory {} does not exist", parent.display()));
+    }
+    run_mysql_client(
+        bin_dir,
+        "mysqldump",
+        port,
+        &[database, &format!("--result-file={}", file.to_string_lossy())],
+        DB_CLIENT_TIMEOUT,
+    )?;
+    Ok(())
+}
+
+/// Restore a MySQL database from a `mysqldump` file. The
+/// database must already exist (`db.create` first). `mysql`
+/// takes no script file argument and the process helper closes
+/// stdin, so the file is replayed with the client's `source`
+/// command, which takes the rest of the line as the file name
+/// (spaces in the path are safe).
+pub fn mysql_restore(bin_dir: &Path, port: u16, database: &str, file: &Path) -> Result<(), String> {
+    validate_database_name(database)?;
+    if !file.exists() {
+        return Err(format!("restore file {} does not exist", file.display()));
+    }
+    run_mysql_client(
+        bin_dir,
+        "mysql",
+        port,
+        &["-D", database, "-e", &format!("source {}", file.to_string_lossy())],
+        DB_CLIENT_TIMEOUT,
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
+// Per-type dispatch (lib.rs calls these; the switch lives here)
+// ---------------------------------------------------------------------
+
+/// Service definition for a database type. Unknown types are an
+/// error; the caller only reaches here for known types.
+pub fn db_service_def(
+    db_type: &str,
+    bin_dir: &Path,
+    data_dir: &Path,
+    port: u16,
+) -> Result<ServiceDef, String> {
+    match db_type {
+        "postgres" => Ok(postgres_service_def(bin_dir, data_dir, port)),
+        "mysql" => Ok(mysql_service_def(bin_dir, data_dir, port)),
+        other => Err(format!("unknown database type {other:?}")),
+    }
+}
+
+/// Readiness check for a database type. An unknown type is
+/// never ready (fail closed).
+pub fn db_ready(db_type: &str, bin_dir: &Path, port: u16) -> bool {
+    match db_type {
+        "postgres" => postgres_ready(bin_dir, port),
+        "mysql" => mysql_ready(bin_dir, port),
+        _ => false,
+    }
+}
+
+/// Create a database of the service's type.
+pub fn db_create(db_type: &str, bin_dir: &Path, port: u16, database: &str) -> Result<(), String> {
+    match db_type {
+        "postgres" => postgres_create(bin_dir, port, database),
+        "mysql" => mysql_create(bin_dir, port, database),
+        other => Err(format!("unknown database type {other:?}")),
+    }
+}
+
+/// Drop a database of the service's type.
+pub fn db_drop(db_type: &str, bin_dir: &Path, port: u16, database: &str) -> Result<(), String> {
+    match db_type {
+        "postgres" => postgres_drop(bin_dir, port, database),
+        "mysql" => mysql_drop(bin_dir, port, database),
+        other => Err(format!("unknown database type {other:?}")),
+    }
+}
+
+/// Back up one database of the service's type.
+pub fn db_backup(
+    db_type: &str,
+    bin_dir: &Path,
+    port: u16,
+    database: &str,
+    file: &Path,
+) -> Result<(), String> {
+    match db_type {
+        "postgres" => postgres_backup(bin_dir, port, database, file),
+        "mysql" => mysql_backup(bin_dir, port, database, file),
+        other => Err(format!("unknown database type {other:?}")),
+    }
+}
+
+/// Restore one database of the service's type.
+pub fn db_restore(
+    db_type: &str,
+    bin_dir: &Path,
+    port: u16,
+    database: &str,
+    file: &Path,
+) -> Result<(), String> {
+    match db_type {
+        "postgres" => postgres_restore(bin_dir, port, database, file),
+        "mysql" => mysql_restore(bin_dir, port, database, file),
+        other => Err(format!("unknown database type {other:?}")),
+    }
+}
+
+// ---------------------------------------------------------------------
 // Connection info
 // ---------------------------------------------------------------------
 
@@ -973,8 +1416,8 @@ mod tests {
     }
 
     #[test]
-    fn catalog_postgres_only_in_commit_1() {
-        assert_eq!(known_db_types(), &["postgres"]);
+    fn catalog_knows_postgres_and_mysql() {
+        assert_eq!(known_db_types(), &["postgres", "mysql"]);
         assert_eq!(pinned_version("postgres"), Some("17.12"));
         assert_eq!(pinned_version("mysql"), Some("8.0.46"));
         assert_eq!(default_port("postgres"), Some(5432));
@@ -982,6 +1425,11 @@ mod tests {
         assert_eq!(default_port("redis"), None);
         assert_eq!(default_database("postgres"), Some("postgres"));
         assert_eq!(default_database("mysql"), None);
+    }
+
+    #[test]
+    fn install_plan_mysql_is_archive_everywhere() {
+        assert_eq!(install_plan("mysql").unwrap(), DbInstallAction::ViaArchive);
     }
 
     #[test]
@@ -1022,6 +1470,58 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
         for system in system_databases("postgres") {
             assert!(postgres_drop(&dir, 5432, system).is_err());
+        }
+    }
+
+    #[test]
+    fn mysql_drop_refuses_system_databases_without_running_anything() {
+        let dir = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        for system in system_databases("mysql") {
+            assert!(mysql_drop(&dir, 3306, system).is_err());
+        }
+    }
+
+    #[test]
+    fn mysql_backup_refuses_existing_target() {
+        let dir = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("dump.sql");
+        fs::write(&target, "existing").unwrap();
+        assert!(mysql_backup(&dir, 3306, "appdb", &target).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mysql_restore_refuses_missing_file() {
+        let dir = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        assert!(mysql_restore(&dir, 3306, "appdb", &dir.join("nope.sql")).is_err());
+    }
+
+    #[test]
+    fn mysql_service_def_binds_loopback_and_names_mysql() {
+        let def = mysql_service_def(Path::new("/bin"), Path::new("/data"), 3306);
+        assert_eq!(def.name, "mysql");
+        assert_eq!(def.command, "/bin/mysqld");
+        assert!(def.args.contains(&"--no-defaults".to_string()));
+        assert!(def.args.contains(&"--datadir=/data".to_string()));
+        assert!(def.args.contains(&"--bind-address=127.0.0.1".to_string()));
+        assert!(def.args.contains(&"--port=3306".to_string()));
+        assert_eq!(def.workdir.as_deref(), Some("/data"));
+        assert_eq!(def.port, Some(3306));
+    }
+
+    #[test]
+    fn mysql_archive_filename_matches_the_platform() {
+        if cfg!(target_os = "windows") {
+            assert_eq!(mysql_archive_filename("8.0.46"), "mysql-8.0.46-winx64.zip");
+        } else if cfg!(target_os = "macos") {
+            assert!(mysql_archive_filename("8.0.46").starts_with("mysql-8.0.46-macos15-"));
+            assert!(mysql_archive_filename("8.0.46").ends_with(".tar.gz"));
+        } else {
+            assert_eq!(
+                mysql_archive_filename("8.0.46"),
+                "mysql-8.0.46-linux-glibc2.28-x86_64.tar.xz"
+            );
         }
     }
 

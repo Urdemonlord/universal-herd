@@ -20,12 +20,15 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 libc.workspace = true
+lzma-rust2.workspace = true
 herd-protocol = { path = "../herd-protocol" }
+rsa.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha1.workspace = true
 sha2.workspace = true
 tar.workspace = true
 tokio.workspace = true
