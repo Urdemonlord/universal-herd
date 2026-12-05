@@ -222,7 +222,65 @@ pub fn extract_version(output: &str) -> Option<String> {
     None
 }
 
-fn run_version(spec: &RuntimeSpec, binary: &Path) -> Option<String> {
+/// Why a version probe failed. `run_version` used to collapse
+/// every failure into `None`, so a caller could not tell a binary
+/// that exits non-zero from one that starved under load (F13):
+/// `install_php_windows` then reported a failed probe as
+/// "already installed". The reason is surfaced so install flows
+/// can retry transient failures and report the rest clearly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VersionProbeError {
+    /// The binary could not be started (not executable, or the OS
+    /// refused a fork under load).
+    Spawn(String),
+    /// The version command did not finish within the 5 s worker deadline.
+    TimedOut,
+    /// The probe worker thread did not answer within the 10 s
+    /// guard: the worker itself was starved, not the child.
+    RecvTimeout,
+    /// The command ran but exited non-zero.
+    NonZeroExit,
+    /// The command ran and exited zero but printed no parseable version.
+    NoVersion,
+}
+
+impl VersionProbeError {
+    /// A retry can succeed: the binary itself may be fine and the
+    /// failure came from load (spawn refused, deadline starved).
+    /// A non-zero exit or unparseable output is deterministic.
+    fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            VersionProbeError::Spawn(_)
+                | VersionProbeError::TimedOut
+                | VersionProbeError::RecvTimeout
+        )
+    }
+}
+
+impl std::fmt::Display for VersionProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VersionProbeError::Spawn(error) => {
+                write!(f, "could not start the version probe: {error}")
+            }
+            VersionProbeError::TimedOut => {
+                write!(f, "version probe timed out after 5 seconds")
+            }
+            VersionProbeError::RecvTimeout => {
+                write!(f, "version probe worker did not answer within 10 seconds")
+            }
+            VersionProbeError::NonZeroExit => {
+                write!(f, "version command exited with a non-zero status")
+            }
+            VersionProbeError::NoVersion => {
+                write!(f, "version command printed no parseable version")
+            }
+        }
+    }
+}
+
+fn run_version(spec: &RuntimeSpec, binary: &Path) -> Result<String, VersionProbeError> {
     let (tx, rx) = mpsc::channel();
     let binary = binary.to_path_buf();
     let args: Vec<String> = spec.version_args.iter().map(|a| a.to_string()).collect();
@@ -230,27 +288,39 @@ fn run_version(spec: &RuntimeSpec, binary: &Path) -> Option<String> {
         let output = run_version_child(&binary, &args);
         let _ = tx.send(output);
     });
-    let output = rx
-        // Longer than the worker's own 5 s deadline, so a timeout
-        // always arrives as the worker's kill-and-reap error instead
-        // of detaching the worker a moment before it kills the child.
-        // 10 s, not 6: on a loaded box the worker thread itself can
-        // be starved past a tight bound, and the 5 s probe contract
-        // is enforced by the worker, not by this guard.
-        .recv_timeout(Duration::from_secs(10))
-        .ok()?
-        .ok()?;
+    // Longer than the worker's own 5 s deadline, so a timeout
+    // always arrives as the worker's kill-and-reap error instead
+    // of detaching the worker a moment before it kills the child.
+    // 10 s, not 6: on a loaded box the worker thread itself can
+    // be starved past a tight bound, and the 5 s probe contract
+    // is enforced by the worker, not by this guard.
+    let output = match rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(output) => output,
+        Err(mpsc::RecvTimeoutError::Timeout) => return Err(VersionProbeError::RecvTimeout),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            return Err(VersionProbeError::Spawn(
+                "probe worker ended without a result".to_string(),
+            ));
+        }
+    };
+    let output = output.map_err(|error| {
+        if error.kind() == io::ErrorKind::TimedOut {
+            VersionProbeError::TimedOut
+        } else {
+            VersionProbeError::Spawn(error.to_string())
+        }
+    })?;
     // A probe that prints a version and then exits non-zero is not
     // installed: its output is a failure message that happens to
     // look like a version, not a version.
     if !output.status.success() {
-        return None;
+        return Err(VersionProbeError::NonZeroExit);
     }
     let mut text = String::from_utf8_lossy(&output.stdout).to_string();
     if text.trim().is_empty() {
         text = String::from_utf8_lossy(&output.stderr).to_string();
     }
-    extract_version(&text)
+    extract_version(&text).ok_or(VersionProbeError::NoVersion)
 }
 
 /// Maximum version-probe output retained per pipe. A version
@@ -491,7 +561,7 @@ pub fn detect_runtimes_in(search_dirs: &[PathBuf]) -> Vec<RuntimeInfo> {
     let mut found = Vec::new();
     for spec in KNOWN_RUNTIMES {
         let Some(binary) = find_program(spec.binary, search_dirs) else { continue };
-        let Some(version) = run_version(spec, &binary) else { continue };
+        let Ok(version) = run_version(spec, &binary) else { continue };
         found.push(RuntimeInfo {
             name: spec.name.to_string(),
             display: spec.display.to_string(),
@@ -948,11 +1018,30 @@ pub fn resolve_installed_version(
 /// every known binary in the dir, which is wasteful (and slow
 /// when an unrelated binary hangs) for a resolve that only needs
 /// one runtime.
-fn probe_runtime_version(runtime: &str, bin_dir: &Path) -> Option<String> {
-    let spec = known_runtime(runtime)?;
+///
+/// Returns `Ok(None)` when the binary is not there at all, and
+/// `Err` with the reason when the binary is there but the probe
+/// failed.
+pub(crate) fn probe_runtime_version(
+    runtime: &str,
+    bin_dir: &Path,
+) -> Result<Option<String>, VersionProbeError> {
+    let Some(spec) = known_runtime(runtime) else {
+        return Ok(None);
+    };
     let bin_dir = bin_dir.to_path_buf();
-    let binary = find_program(spec.binary, std::slice::from_ref(&bin_dir))?;
-    run_version(spec, &binary)
+    let Some(binary) = find_program(spec.binary, std::slice::from_ref(&bin_dir)) else {
+        return Ok(None);
+    };
+    match run_version(spec, &binary) {
+        Ok(version) => Ok(Some(version)),
+        // One retry on a transient failure: under load the first
+        // attempt can starve while the binary itself is fine
+        // (F13), and the probe writes nothing, so the retry is
+        // safe. A second failure is reported, not hidden.
+        Err(error) if error.is_transient() => run_version(spec, &binary).map(Some),
+        Err(error) => Err(error),
+    }
 }
 
 /// Probe the live version of a system-manager row. The binary
@@ -969,8 +1058,8 @@ fn live_system_manager_version(
     let dir = Path::new(&row.path);
     let bin_dir = bin_dir_for_install(&row.source, runtime, dir);
     match probe_runtime_version(runtime, &bin_dir) {
-        Some(version) => Ok(version),
-        None => Err(ResolveError::Internal(format!(
+        Ok(Some(version)) => Ok(version),
+        Ok(None) | Err(_) => Err(ResolveError::Internal(format!(
             "version {:?} of {runtime} is recorded as installed but its binary at {} did not report a version; retry the request, the probe may have timed out, and run `runtimes.uninstall` and then `runtimes.install` to reinstall it only if the problem persists (if the version is pinned by a project or is the global default, clear the pin with `projects.clear_runtime` or the default with `runtimes.use` first)",
             row.version,
             binary_path_for_install(&row.source, runtime, dir).display()
@@ -1432,7 +1521,7 @@ mod tests {
                 &script,
             )
             .as_deref(),
-            Some("1.2.3")
+            Ok("1.2.3")
         );
     }
 
@@ -1489,7 +1578,7 @@ mod tests {
             version_args: &["--version"],
         };
         let start = std::time::Instant::now();
-        assert!(run_version(&spec, &script).is_none());
+        assert_eq!(run_version(&spec, &script), Err(VersionProbeError::TimedOut));
         let elapsed = start.elapsed();
         assert!(elapsed < Duration::from_secs(15), "probe took {elapsed:?}");
         assert!(elapsed >= Duration::from_secs(4), "probe returned too fast: {elapsed:?}");
@@ -1529,7 +1618,7 @@ mod tests {
             version_args: &["--version"],
         };
         let start = std::time::Instant::now();
-        assert_eq!(run_version(&spec, &script).as_deref(), Some("1.2.3"));
+        assert_eq!(run_version(&spec, &script).as_deref(), Ok("1.2.3"));
         let elapsed = start.elapsed();
         assert!(elapsed < Duration::from_secs(10), "probe took {elapsed:?}");
         // The grandchild must be gone: the probe killed its group.
@@ -1808,11 +1897,93 @@ mod tests {
             binary: "failbin",
             version_args: &["--version"],
         };
-        assert!(run_version(&spec, &script).is_none());
+        assert_eq!(run_version(&spec, &script), Err(VersionProbeError::NonZeroExit));
         assert!(detect_runtimes_in(std::slice::from_ref(dir)).iter().all(|r| r.name != "fail"));
         // Same script, exit 0: the version is reported.
         fs::write(&script, "#!/bin/sh\necho v2.0.0\n").unwrap();
-        assert_eq!(run_version(&spec, &script).as_deref(), Some("2.0.0"));
+        assert_eq!(run_version(&spec, &script).as_deref(), Ok("2.0.0"));
+    }
+
+    /// Round 10 (F13): the probe used to collapse every failure
+    /// into `None`, so a caller could not tell a binary that
+    /// exits non-zero from one that starved under load. The
+    /// reason is now returned.
+    #[test]
+    #[cfg(unix)]
+    fn version_probe_reports_why_it_failed() {
+        use std::os::unix::fs::PermissionsExt;
+        let guard = TempDirGuard::new("herd-runtime-test-probe-reasons");
+        let dir = guard.path();
+        let spec = RuntimeSpec {
+            name: "reason",
+            display: "Reason",
+            binary: "reasonbin",
+            version_args: &["--version"],
+        };
+        let script = dir.join("reasonbin");
+        // Exit non-zero: the output may look like a version, but
+        // it is a failure message, not a version.
+        fs::write(&script, "#!/bin/sh\necho v2.0.0\nexit 1\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(run_version(&spec, &script), Err(VersionProbeError::NonZeroExit));
+        // Exit zero with no parseable version.
+        fs::write(&script, "#!/bin/sh\necho \"not a version\"\n").unwrap();
+        assert_eq!(run_version(&spec, &script), Err(VersionProbeError::NoVersion));
+        // Present but not executable: the spawn itself fails.
+        fs::write(&script, "#!/bin/sh\necho v2.0.0\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(run_version(&spec, &script), Err(VersionProbeError::Spawn(_))));
+    }
+
+    /// Round 10 (F13): a probe that outlives the 5 s worker
+    /// deadline reports a timeout, not a silent absence.
+    #[test]
+    #[cfg(unix)]
+    fn version_probe_reports_a_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        let guard = TempDirGuard::new("herd-runtime-test-probe-timeout");
+        let dir = guard.path();
+        let script = dir.join("slowbin");
+        // `exec` makes the script process itself the sleeper, so
+        // killing its pid kills the sleep instead of orphaning it.
+        fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let spec = RuntimeSpec {
+            name: "slow",
+            display: "Slow",
+            binary: "slowbin",
+            version_args: &["--version"],
+        };
+        let start = std::time::Instant::now();
+        assert_eq!(run_version(&spec, &script), Err(VersionProbeError::TimedOut));
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_secs(4), "probe returned too fast: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(15), "probe took {elapsed:?}");
+    }
+
+    /// Round 10 (F13): a probe that fails for a transient reason
+    /// (here: a first call slower than the 5 s deadline) is
+    /// retried once, so a starved first attempt does not fail
+    /// the install.
+    #[test]
+    #[cfg(unix)]
+    fn version_probe_retries_once_after_a_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        let guard = TempDirGuard::new("herd-runtime-test-probe-retry");
+        let dir = guard.path();
+        let marker = dir.join("slow-once");
+        let script = dir.join("php");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nif [ -f {} ]; then echo \"PHP 8.3.37 (cli)\"; else touch {}; exec sleep 30; fi\n",
+                marker.display(),
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(probe_runtime_version("php", dir), Ok(Some("8.3.37".to_string())));
     }
 
     /// A reader that never runs dry: every `read` returns a full

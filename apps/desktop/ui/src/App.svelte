@@ -701,7 +701,7 @@
   // (state.rs), for instant feedback. The daemon stays the source
   // of truth: its -32602 error shows in the banner.
   function validServiceName(name: string): string {
-    if (name.length === 0 || name.length > 64) return 'Service name must be 1-64 characters.';
+    if (name.length === 0 || name.length > 128) return 'Service name must be 1-128 characters.';
     if (!/^[a-z0-9-]+$/.test(name)) return "Service name may only use a-z, 0-9 and '-'.";
     if (name.startsWith('-') || name.endsWith('-'))
       return "Service name must not start or end with '-'.";
@@ -1381,7 +1381,7 @@
         {#if showServiceForm}
           <div class="forms-panel">
             <h4>Add a service</h4>
-            <p>Names are 1-64 characters, a-z, 0-9 and '-'. Leave the command empty and postgres, mysql, redis, or mailpit fill in their command and port. Arguments with spaces need the CLI.</p>
+            <p>Names are 1-128 characters, a-z, 0-9 and '-'. Leave the command empty and postgres, mysql, redis, or mailpit fill in their command and port. Arguments with spaces need the CLI.</p>
             <div class="form-row">
               <span class="row-label">NAME</span>
               <input type="text" placeholder="Service name, for example redis" bind:value={serviceName} aria-label="Service name" />
