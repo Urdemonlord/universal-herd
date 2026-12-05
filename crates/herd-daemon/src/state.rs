@@ -237,11 +237,17 @@ pub fn normalize_domain(input: &str) -> StateResult<String> {
     Ok(domain)
 }
 
-/// Validate a service name: 1-64 chars, lowercase letters, digits, `-`,
+/// Maximum service name length, in characters. 128, not 64:
+/// the PR #36 injective escaping (`-` -> `--`, `.` -> `-0`)
+/// lengthens names, and a 64 limit would reject domains that
+/// served fine under the old escaping (round 8 R6).
+pub const MAX_SERVICE_NAME_LEN: usize = 128;
+
+/// Validate a service name: 1-128 chars, lowercase letters, digits, `-`,
 /// not starting or ending with `-`.
 pub fn validate_service_name(name: &str) -> StateResult<()> {
-    if name.is_empty() || name.len() > 64 {
-        return Err(invalid("service name must be 1-64 characters"));
+    if name.is_empty() || name.len() > MAX_SERVICE_NAME_LEN {
+        return Err(invalid(format!("service name must be 1-{MAX_SERVICE_NAME_LEN} characters")));
     }
     if !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
         return Err(invalid(format!(
@@ -1222,7 +1228,14 @@ mod tests {
         assert!(validate_service_name("bad_name").is_err());
         assert!(validate_service_name("-bad").is_err());
         assert!(validate_service_name("bad-").is_err());
-        assert!(validate_service_name("x".repeat(65).as_str()).is_err());
+        assert!(validate_service_name("x".repeat(129).as_str()).is_err());
+    }
+    #[test]
+    fn service_name_validation_allows_128_but_not_129() {
+        // R6: the limit is 128 (was 64). A 128-character name
+        // is accepted, 129 is not.
+        assert!(validate_service_name("x".repeat(128).as_str()).is_ok());
+        assert!(validate_service_name("x".repeat(129).as_str()).is_err());
     }
 
     #[test]

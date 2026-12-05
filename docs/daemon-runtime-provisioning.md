@@ -34,14 +34,13 @@ yang berjalan, bukan field state baru.
    sistem php), pola yang sama dengan `runtimes.which`:
    deteksi PATH-only + companion, resolve di blocking thread.
    Pin diputuskan oleh proyek terdekat yang dikenal
-   (`pin_for_nearest_project`, PR #36 G4a): walk berhenti di
+   (`pin_for_nearest_project`): walk berhenti di
    proyek dikenal pertama di atas path dan memakai pin
    exact-nya, jadi serve dan `which` tidak pernah divergen
    lagi. Bila tidak ada PHP, error resolver sendiri yang
    menyebut `runtimes.install`.
 4. Daemon mensintesis `ServiceDef` kind `"php"` bernama
-   `php-<domain>` dengan domain di-escape (PR #36 F2b: `-` ->
-   `--`, `.` -> `-0`, supaya injektif; nama service hanya
+   `php-<domain>` dengan domain di-escape (`-` -> `--`, `.` -> `-0`, supaya injektif; nama service hanya
    mengizinkan `a-z, 0-9, '-'`), lalu `add_service` +
    `Supervisor::start`. Bila start gagal, definisi dihapus
    lagi supaya serve yang gagal tidak meninggalkan definisi
@@ -62,8 +61,7 @@ supervisor, seperti `services.start`).
 
 Docroot = kandidat pertama yang berisi `index.php` di antara
 `public` lalu root proyek. Router = router sintesis per
-proyek di `<config_dir>/routers/<service-name>.php` (PR #36
-F4a), ditulis saat serve dan dihapus saat unserve (dan saat
+proyek di `<config_dir>/routers/<service-name>.php`, ditulis saat serve dan dihapus saat unserve (dan saat
 serve gagal): file yang ada di docroot dikembalikan langsung
 (`return false`), sisanya ke `<docroot>/index.php`, dengan
 guard traversal (`realpath` + cek prefix docroot). Bila
@@ -106,8 +104,7 @@ bukan domain: domain tidak bisa diturunkan untuk proyek
 parked yang direktorinya sudah dihapus, dan satu proyek
 yang di-link dua kali bisa punya dua definisi serve.
 Setiap definisi yang cocok dihentikan (bila berjalan) dan
-dihapus, beserta file router sintesisnya (best-effort: serve
-pra-F4a tidak pernah menulis file router). Bila tidak ada
+dihapus, beserta file router sintesisnya (best-effort: serve dari versi sebelum router sintesis tidak pernah menulis file router). Bila tidak ada
 yang cocok, tetap berhasil dengan `{"serving": false}`
 (idempotent).
 

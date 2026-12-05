@@ -26,8 +26,9 @@ use serde_json::{Value, json};
 #[cfg(test)]
 use state::Link;
 use state::{
-    DomainCert, RuntimeDefault, RuntimeInstall, RuntimePin, ServiceDef, State, StateError,
-    StateStore, auto_domain, catalog_default, normalize_domain, validate_service_name,
+    DomainCert, MAX_SERVICE_NAME_LEN, RuntimeDefault, RuntimeInstall, RuntimePin, ServiceDef,
+    State, StateError, StateStore, auto_domain, catalog_default, normalize_domain,
+    validate_service_name,
 };
 use std::{
     fs, io,
@@ -853,7 +854,10 @@ fn php_escape_single_quoted(path: &str) -> String {
 /// it. Written under `<config_dir>/routers/`, never in the user's
 /// repo, and only when `<docroot>/index.php` exists: without a
 /// front controller `php -S` already serves statics directly, so
-/// no router is needed.
+/// no router is needed. The request path is decoded with
+/// `rawurldecode` (a `+` in a path is a literal plus, not a space)
+/// and the prefix check uses `strpos(...) === 0`, which works on
+/// PHP 7 as well as PHP 8 (`str_starts_with` needs PHP 8.0+).
 fn synthesized_router_php(docroot: &Path, domain: &str) -> String {
     let docroot = php_escape_single_quoted(&docroot.to_string_lossy());
     format!(
@@ -863,10 +867,10 @@ fn synthesized_router_php(docroot: &Path, domain: &str) -> String {
 // else falls through to the front controller. Do not edit: this
 // file is regenerated on every serve and removed on unserve.
 $docroot = '{docroot}';
-$request_path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
+$request_path = rawurldecode(parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH));
 $real_docroot = realpath($docroot);
 $candidate = $real_docroot === false ? false : realpath($real_docroot . $request_path);
-if ($candidate !== false && is_file($candidate) && str_starts_with($candidate, $real_docroot . DIRECTORY_SEPARATOR)) {{
+if ($candidate !== false && is_file($candidate) && strpos($candidate, $real_docroot . DIRECTORY_SEPARATOR) === 0) {{
     return false;
 }}
 require $docroot . '/index.php';
@@ -882,8 +886,11 @@ fn synthesized_router_path(config_dir: &Path, service_name: &str) -> PathBuf {
 }
 
 /// Write (or overwrite, idempotently) a project's synthesized
-/// router and return its path. The content does not depend on
-/// the port, so one write per serve attempt is enough.
+/// router and return its absolute path. The content does not
+/// depend on the port, so one write per serve attempt is enough.
+/// The path must be absolute because the supervisor starts PHP
+/// in the project directory, so a relative router argument
+/// would resolve against the wrong directory.
 fn write_synthesized_router(
     config_dir: &Path,
     service_name: &str,
@@ -895,7 +902,7 @@ fn write_synthesized_router(
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(&path, synthesized_router_php(docroot, domain))?;
-    Ok(path)
+    std::path::absolute(&path)
 }
 
 /// Remove a project's synthesized router. Best-effort by
@@ -2066,11 +2073,11 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 }
             };
             let name = php_service_name(&domain);
-            if name.len() > 64 {
+            if name.len() > MAX_SERVICE_NAME_LEN {
                 return invalid_params(
                     request.id,
                     format!(
-                        "domain {domain:?} is too long to serve: the service name {name:?} exceeds 64 characters"
+                        "domain {domain:?} is too long to serve: the service name {name:?} exceeds {MAX_SERVICE_NAME_LEN} characters"
                     ),
                 );
             }
@@ -2086,34 +2093,16 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                         );
                     }
                 };
-                // The synthesized router (PR #36 F4a): only
-                // when a front controller exists; without one
-                // `php -S` serves statics directly and no router
-                // is needed. Written once per attempt, so a retry
-                // rewrites the same deterministic content.
-                let docroot = php_docroot(&path);
-                let router = match php_router(&docroot) {
-                    Some(_) => {
-                        match write_synthesized_router(state.config_dir(), &name, &docroot, &domain)
-                        {
-                            Ok(path) => Some(path),
-                            Err(error) => {
-                                return internal_error(
-                                    request.id,
-                                    format!("cannot write the synthesized router: {error}"),
-                                );
-                            }
-                        }
-                    }
-                    None => None,
-                };
-                let def =
-                    php_service_def(&path, &domain, &resolved.binary, port, router.as_deref());
                 // Add + start under the store write lock (lock
                 // order: store, then supervisor, as in
                 // `services.start`), so a concurrent serve sees
                 // the definition and fails cleanly instead of
-                // racing the start.
+                // racing the start. The router is written here
+                // too, after the conflict checks: a rejected
+                // serve must not touch the running project's
+                // router, and unserve (which takes the same
+                // locks) cannot delete a router serve just
+                // wrote.
                 let started = {
                     let mut store = state.store.write().await;
                     let mut supervisor = state.supervisor.lock().await;
@@ -2156,6 +2145,39 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                             );
                         }
                     }
+                    // The synthesized router (PR #36 F4a): only
+                    // when a front controller exists; without one
+                    // `php -S` serves statics directly and no router
+                    // is needed. Written here, after the conflict
+                    // checks and under the same locks unserve
+                    // takes: a rejected serve must not touch the
+                    // running project's router (round 8 R1), and
+                    // unserve cannot delete a router serve just
+                    // wrote (round 8 R2). Written once per
+                    // attempt, so a retry rewrites the same
+                    // deterministic content.
+                    let docroot = php_docroot(&path);
+                    let router = match php_router(&docroot) {
+                        Some(_) => {
+                            match write_synthesized_router(
+                                state.config_dir(),
+                                &name,
+                                &docroot,
+                                &domain,
+                            ) {
+                                Ok(path) => Some(path),
+                                Err(error) => {
+                                    return internal_error(
+                                        request.id,
+                                        format!("cannot write the synthesized router: {error}"),
+                                    );
+                                }
+                            }
+                        }
+                        None => None,
+                    };
+                    let def =
+                        php_service_def(&path, &domain, &resolved.binary, port, router.as_deref());
                     match store.apply(|s| s.add_service(def.clone())) {
                         Ok(()) => match supervisor.start(&def).await {
                             Ok(_) => Ok(()),
@@ -2183,7 +2205,12 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                                 Err((message, rollback_error))
                             }
                         },
-                        Err(error) => return state_error(request.id, error),
+                        Err(error) => {
+                            // A failed state save must not leave
+                            // the router behind (round 8 C2).
+                            let _ = remove_synthesized_router(state.config_dir(), &name);
+                            return state_error(request.id, error);
+                        }
                     }
                 };
                 match started {
@@ -4029,6 +4056,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn php_service_name_allows_previously_accepted_long_domain() {
+        // R6: 55 'a's + ".test" produced a 64-character name
+        // under the old encoding (accepted) and 65 under the
+        // new one (rejected by the old 64 limit). The limit is
+        // 128 now, so this domain serves again.
+        let domain = format!("{}.test", "a".repeat(55));
+        let name = php_service_name(&domain);
+        assert_eq!(name.len(), 65);
+        assert!(validate_service_name(&name).is_ok(), "{name}");
+    }
+
     fn test_pin(path: &str, version: &str) -> RuntimePin {
         RuntimePin {
             path: path.to_string(),
@@ -4092,10 +4131,44 @@ mod tests {
         assert!(content.contains("return false;"), "{content}");
         assert!(content.contains("require $docroot . '/index.php';"), "{content}");
         assert!(
-            content.contains("str_starts_with($candidate, $real_docroot . DIRECTORY_SEPARATOR)"),
+            content.contains("strpos($candidate, $real_docroot . DIRECTORY_SEPARATOR) === 0"),
             "{content}"
         );
         assert!(content.contains("myapp.test"), "{content}");
+    }
+
+    #[test]
+    fn synthesized_router_decodes_percent_encoded_paths() {
+        // C1/R5: REQUEST_URI stays percent-encoded (parse_url
+        // does not decode), so the path must be decoded with
+        // rawurldecode before the filesystem lookup, or files
+        // with spaces or non-ASCII names fall through to the
+        // front controller. rawurldecode, not urldecode: a `+`
+        // in a path is a literal plus, not a space.
+        let docroot = Path::new("/srv/myapp/public");
+        let content = synthesized_router_php(docroot, "myapp.test");
+        assert!(
+            content.contains(
+                "$request_path = rawurldecode(parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH));"
+            ),
+            "{content}"
+        );
+        assert!(!content.contains("$request_path = parse_url("), "{content}");
+    }
+
+    #[test]
+    fn synthesized_router_uses_php7_compatible_prefix_check() {
+        // R3: str_starts_with is PHP 8.0+, but the daemon can
+        // resolve any PHP from PATH, so the router must work on
+        // PHP 7 too. strpos(...) === 0 is the equivalent that
+        // works on every version.
+        let docroot = Path::new("/srv/myapp/public");
+        let content = synthesized_router_php(docroot, "myapp.test");
+        assert!(!content.contains("str_starts_with"), "{content}");
+        assert!(
+            content.contains("strpos($candidate, $real_docroot . DIRECTORY_SEPARATOR) === 0"),
+            "{content}"
+        );
     }
 
     #[test]
@@ -4136,6 +4209,33 @@ mod tests {
         // Removing again is fine (idempotent): a pre-F4a serve
         // never wrote a router file.
         remove_synthesized_router(config, "php-myapp-0test").unwrap();
+    }
+
+    #[test]
+    fn write_synthesized_router_returns_absolute_path() {
+        // R4: with a relative config dir the returned path must
+        // still be absolute. The supervisor starts PHP in the
+        // project directory, so a relative router argument would
+        // resolve against the wrong directory and the start
+        // would fail.
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let rel = PathBuf::from(format!("herd-router-abs-{}", std::process::id()));
+        let _guard = RemoveOnDrop(rel.clone());
+        let path = write_synthesized_router(
+            &rel,
+            "php-myapp-0test",
+            Path::new("/srv/myapp/public"),
+            "myapp.test",
+        )
+        .unwrap();
+        assert!(path.is_absolute(), "{path:?}");
+        assert!(path.is_file());
+        assert!(path.ends_with("routers/php-myapp-0test.php"), "{path:?}");
     }
 
     #[test]
@@ -4383,6 +4483,80 @@ http.server.HTTPServer((host, int(port)), Handler).serve_forever()
         assert_eq!(unserved["serving"], false);
         let served = dispatch_result(&state, "projects.serve", json!({"path": web})).await.unwrap();
         assert!(served["port"].as_u64().is_some());
+        dispatch_result(&state, "projects.unserve", json!({"path": web})).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg(unix)]
+    async fn rejected_serve_leaves_running_project_router_untouched() {
+        // R1: two parked roots each hold a project named `shop`,
+        // so both resolve to shop.test. Serving the second one
+        // must fail AND must not touch the first one's router:
+        // before the fix the router was written before the
+        // already-serving check, so the running PHP process
+        // would execute the second project's index.php.
+        let guard = TempDirGuard::new("herd-serve-collide");
+        let base = guard.path();
+        let fakebin = fake_php_bin(base);
+        let _path = ServePathLock::prepend(&fakebin);
+        let config_dir = base.join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let mk_shop = |root: &str| -> PathBuf {
+            let shop = base.join(root).join("shop");
+            fs::create_dir_all(shop.join("public")).unwrap();
+            fs::write(shop.join("composer.json"), "{}").unwrap();
+            fs::write(shop.join("public").join("index.php"), "<?php echo 'hi';").unwrap();
+            fs::canonicalize(&shop).unwrap()
+        };
+        let shop_a = mk_shop("root-a");
+        let shop_b = mk_shop("root-b");
+        let state = DaemonState::load(&config_dir).unwrap();
+        dispatch_result(&state, "projects.park", json!({"path": base.join("root-a")}))
+            .await
+            .unwrap();
+        dispatch_result(&state, "projects.park", json!({"path": base.join("root-b")}))
+            .await
+            .unwrap();
+        let served =
+            dispatch_result(&state, "projects.serve", json!({"path": shop_a})).await.unwrap();
+        assert_eq!(served["domain"], "shop.test");
+        let router = synthesized_router_path(&config_dir, "php-shop-0test");
+        let before = fs::read_to_string(&router).unwrap();
+        assert!(before.contains(shop_a.join("public").to_str().unwrap()), "{before}");
+        let (_, message) =
+            dispatch_result(&state, "projects.serve", json!({"path": shop_b})).await.unwrap_err();
+        assert!(message.contains("already serving"), "{message}");
+        let after = fs::read_to_string(&router).unwrap();
+        assert_eq!(before, after, "a rejected serve must not touch the running router");
+        assert!(after.contains(shop_a.join("public").to_str().unwrap()), "{after}");
+        assert!(!after.contains(shop_b.join("public").to_str().unwrap()), "{after}");
+        dispatch_result(&state, "projects.unserve", json!({"path": shop_a})).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg(unix)]
+    async fn serve_accepts_previously_accepted_long_domain() {
+        // R6 end-to-end: 55 'a's + ".test" served under the old
+        // encoding (64-character name) and must serve again
+        // under the new one (65 characters, over the old limit).
+        let guard = TempDirGuard::new("herd-serve-longdomain");
+        let base = guard.path();
+        let fakebin = fake_php_bin(base);
+        let _path = ServePathLock::prepend(&fakebin);
+        let config_dir = base.join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let web = base.join("web");
+        fs::create_dir_all(web.join("public")).unwrap();
+        fs::write(web.join("composer.json"), "{}").unwrap();
+        fs::write(web.join("public").join("index.php"), "<?php echo 'hi';").unwrap();
+        let web = fs::canonicalize(&web).unwrap();
+        let state = DaemonState::load(&config_dir).unwrap();
+        let domain = "a".repeat(55);
+        dispatch_result(&state, "projects.link", json!({"path": web, "domain": domain}))
+            .await
+            .unwrap();
+        let served = dispatch_result(&state, "projects.serve", json!({"path": web})).await.unwrap();
+        assert_eq!(served["domain"], format!("{}.test", "a".repeat(55)));
         dispatch_result(&state, "projects.unserve", json!({"path": web})).await.unwrap();
     }
 

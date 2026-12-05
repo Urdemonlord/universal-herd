@@ -99,7 +99,7 @@ Contoh:
 | `services.remove` | `name` | `{"name", "removed": true}` |
 | `services.logs` | `name`, `lines?` (default 100, maks 1000) | `{"name", "lines": [...]}` |
 
-Aturan nama service: 1-64 karakter, hanya `[a-z0-9-]`, tidak boleh
+Aturan nama service: 1-128 karakter, hanya `[a-z0-9-]`, tidak boleh
 diawali/diakhiri `-`, harus unik. `workdir` bila diberikan harus
 direktori yang ada. `port` 1-65535.
 
