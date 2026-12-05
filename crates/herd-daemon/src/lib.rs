@@ -210,16 +210,18 @@ pub async fn run() -> Result<()> {
     let dir = config_dir()?;
     let state = DaemonState::load(&dir)
         .map_err(|error| anyhow::anyhow!("cannot load daemon state: {error}"))?;
+    let listener = TcpListener::bind(("127.0.0.1", DEFAULT_PORT)).await.with_context(|| {
+        format!("cannot bind localhost:{DEFAULT_PORT}; is another Herd daemon running?")
+    })?;
     // Managed databases v1: start the services the operator opted
     // into autostart. Best-effort and in the background: a failed
-    // autostart is logged, never a failed boot.
+    // autostart is logged, never a failed boot. Spawned only after
+    // the bind succeeds, so a bind failure cannot leave autostarted
+    // databases running without a supervisor.
     {
         let state = Arc::clone(&state);
         tokio::spawn(async move { start_autostart_db_services(&state).await });
     }
-    let listener = TcpListener::bind(("127.0.0.1", DEFAULT_PORT)).await.with_context(|| {
-        format!("cannot bind localhost:{DEFAULT_PORT}; is another Herd daemon running?")
-    })?;
     info!(port = DEFAULT_PORT, "Universal Herd daemon started");
     serve(listener, state, token).await
 }
@@ -1044,14 +1046,18 @@ async fn preferred_loopback_port(preferred: u16) -> u16 {
 /// down with it. A service whose definition is missing is
 /// skipped the same way (the row outlived its definition).
 async fn start_autostart_db_services(state: &DaemonState) {
-    let services: Vec<(String, ServiceDef)> = {
+    let names: Vec<String> = {
         let store = state.store.read().await;
         autostart_services(&store.state.db_services)
-            .into_iter()
-            .filter_map(|name| store.service(&name).map(|def| (name, def.clone())))
-            .collect()
     };
-    for (name, def) in services {
+    for name in names {
+        // Re-fetch under the guard and hold it across the start:
+        // an uninstall that removes the row in between must block
+        // on the store lock instead of racing the spawn.
+        let store = state.store.read().await;
+        let Some(def) = store.service(&name).cloned() else {
+            continue;
+        };
         let mut supervisor = state.supervisor.lock().await;
         if supervisor.is_running(&name) {
             continue;
@@ -1073,17 +1079,12 @@ async fn start_autostart_db_services(state: &DaemonState) {
 /// caller errors (-32602), so the message is returned and the
 /// caller maps it with `invalid_params`.
 async fn db_service_running(state: &DaemonState, name: &str) -> Result<DbService, String> {
-    let service = {
-        let store = state.store.read().await;
-        store.db_service(name).cloned()
-    };
-    let Some(service) = service else {
+    let store = state.store.read().await;
+    let Some(service) = store.db_service(name).cloned() else {
         return Err(format!("database service {name:?} is not installed by Herd"));
     };
-    let running = {
-        let mut supervisor = state.supervisor.lock().await;
-        supervisor.is_running(name)
-    };
+    let mut supervisor = state.supervisor.lock().await;
+    let running = supervisor.is_running(name);
     if !running {
         return Err(format!(
             "database service {name:?} is not running; start it with services.start"
@@ -1095,31 +1096,66 @@ async fn db_service_running(state: &DaemonState, name: &str) -> Result<DbService
 /// Remove a database service's registry row and service
 /// definition after a failed install/start, ignoring missing
 /// rows: rollback must not fail because one of the two was
-/// never written.
-async fn rollback_db_registration(state: &DaemonState, name: &str) {
+/// never written. The error is returned: a caller that ignores
+/// a failed rollback would report "rolled back" while the rows
+/// are still registered.
+async fn rollback_db_registration(state: &DaemonState, name: &str) -> Result<(), String> {
     let mut store = state.store.write().await;
-    let _ = store.apply(|s| {
-        let _ = s.remove_service(name);
-        let _ = s.remove_db_service(name);
-        Ok(())
-    });
+    store
+        .apply(|s| {
+            let _ = s.remove_service(name);
+            let _ = s.remove_db_service(name);
+            Ok(())
+        })
+        .map_err(|error| error.to_string())
 }
 
-/// Remove the directories a failed install created: the data
-/// dir always, the binary dir only for archive installs (a
-/// system install's binaries belong to the OS package manager).
-/// Runs on a blocking thread: the trees are large.
-async fn remove_db_install_dirs(source: &str, binary_dir: &Path, data_dir: &Path) {
+/// Remove a directory, treating a missing directory as success:
+/// a retried uninstall after a partial cleanup must not fail on
+/// what is already gone. Any other error fails the caller.
+fn remove_dir_if_exists(path: &Path) -> Result<(), String> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("failed to remove {}: {error}", path.display())),
+    }
+}
+
+/// Same NotFound-tolerant rule for a single file (the service log).
+fn remove_file_if_exists(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("failed to remove {}: {error}", path.display())),
+    }
+}
+
+/// Remove the directories a failed install created: the data dir
+/// always (unless it was reused from a previous install: deleting
+/// it would destroy data the operator deliberately kept), the
+/// binary dir only for archive installs (a system install's
+/// binaries belong to the OS package manager). Runs on a blocking
+/// thread: the trees are large.
+async fn remove_db_install_dirs(
+    source: &str,
+    binary_dir: &Path,
+    data_dir: &Path,
+    keep_data_dir: bool,
+) -> Result<(), String> {
     let binary_dir = binary_dir.to_path_buf();
     let data_dir = data_dir.to_path_buf();
     let source = source.to_string();
-    let _ = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         if source != SOURCE_SYSTEM_MANAGER {
-            let _ = fs::remove_dir_all(&binary_dir);
+            remove_dir_if_exists(&binary_dir)?;
         }
-        let _ = fs::remove_dir_all(&data_dir);
+        if !keep_data_dir {
+            remove_dir_if_exists(&data_dir)?;
+        }
+        Ok(())
     })
-    .await;
+    .await
+    .map_err(|error| format!("install cleanup task failed: {error}"))?
 }
 
 /// Stage the previous leaf pair on a blocking thread: staging
@@ -2772,6 +2808,14 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             let log_path = {
                 let mut store = state.store.write().await;
                 let mut supervisor = state.supervisor.lock().await;
+                if store.db_service(&name).is_some() {
+                    return invalid_params(
+                        request.id,
+                        format!(
+                            "service {name:?} is a managed database; remove it with db.uninstall"
+                        ),
+                    );
+                }
                 if supervisor.is_running(&name) {
                     return invalid_params(
                         request.id,
@@ -3182,6 +3226,15 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     );
                 }
             }
+            {
+                let mut supervisor = state.supervisor.lock().await;
+                if supervisor.is_running(&name) {
+                    return invalid_params(
+                        request.id,
+                        format!("database service {name:?} is already running"),
+                    );
+                }
+            }
             let action = match db_install_plan(&db_type) {
                 Ok(action) => action,
                 Err(message) => return internal_error(request.id, message),
@@ -3256,12 +3309,19 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 ) {
                     Ok(def) => def,
                     Err(message) => {
-                        remove_db_install_dirs(
+                        if let Err(cleanup) = remove_db_install_dirs(
                             &installed.source,
                             &installed.binary_dir,
                             &installed.data_dir,
+                            installed.reused_data_dir,
                         )
-                        .await;
+                        .await
+                        {
+                            return internal_error(
+                                request.id,
+                                format!("{message}; install cleanup also failed: {cleanup}"),
+                            );
+                        }
                         return internal_error(request.id, message);
                     }
                 };
@@ -3280,6 +3340,27 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     let mut store = state.store.write().await;
                     let mut supervisor = state.supervisor.lock().await;
                     if supervisor.is_running(&name) {
+                        // The binaries and data dir are already on
+                        // disk: remove what this attempt created so
+                        // a retry does not trip over the leftovers.
+                        // A reused data dir is kept.
+                        drop(supervisor);
+                        drop(store);
+                        if let Err(cleanup) = remove_db_install_dirs(
+                            &installed.source,
+                            &installed.binary_dir,
+                            &installed.data_dir,
+                            installed.reused_data_dir,
+                        )
+                        .await
+                        {
+                            return internal_error(
+                                request.id,
+                                format!(
+                                    "database service {name:?} is already running; install cleanup also failed: {cleanup}"
+                                ),
+                            );
+                        }
                         return invalid_params(
                             request.id,
                             format!("database service {name:?} is already running"),
@@ -3295,12 +3376,19 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                         // does not report "already installed".
                         drop(supervisor);
                         drop(store);
-                        remove_db_install_dirs(
+                        if let Err(cleanup) = remove_db_install_dirs(
                             &installed.source,
                             &installed.binary_dir,
                             &installed.data_dir,
+                            installed.reused_data_dir,
                         )
-                        .await;
+                        .await
+                        {
+                            return internal_error(
+                                request.id,
+                                format!("{error}; install cleanup also failed: {cleanup}"),
+                            );
+                        }
                         return state_error(request.id, error);
                     }
                     supervisor.start(&def).await
@@ -3311,25 +3399,40 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                         break;
                     }
                     Err(message) => {
-                        rollback_db_registration(&state, &name).await;
+                        if let Err(rollback_error) = rollback_db_registration(&state, &name).await {
+                            return internal_error(
+                                request.id,
+                                format!(
+                                    "could not start database service {name:?}: {message}; rollback also failed: {rollback_error}"
+                                ),
+                            );
+                        }
                         last_error = message;
                         port = free_loopback_port().await.unwrap_or(port);
                     }
                 }
             }
             let Some(pid) = started else {
-                remove_db_install_dirs(
+                let cleanup_error = remove_db_install_dirs(
                     &installed.source,
                     &installed.binary_dir,
                     &installed.data_dir,
+                    installed.reused_data_dir,
                 )
-                .await;
+                .await
+                .err();
                 return internal_error(
                     request.id,
-                    format!(
-                        "could not start database service {name:?}: {last_error}; check {}",
-                        log_path.display()
-                    ),
+                    match cleanup_error {
+                        Some(cleanup) => format!(
+                            "could not start database service {name:?}: {last_error}; install cleanup also failed: {cleanup}; check {}",
+                            log_path.display()
+                        ),
+                        None => format!(
+                            "could not start database service {name:?}: {last_error}; check {}",
+                            log_path.display()
+                        ),
+                    },
                 );
             };
             // The process spawned, but a TCP connect is not
@@ -3352,18 +3455,49 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(Err(message)) => Some(message),
                 Err(error) => Some(format!("readiness check task failed: {error}")),
             };
+            let ready_message = if ready_message.is_none() {
+                let alive = {
+                    let mut supervisor = state.supervisor.lock().await;
+                    supervisor.is_running(&name)
+                };
+                if alive {
+                    None
+                } else {
+                    Some("database service exited during readiness; check its log".to_string())
+                }
+            } else {
+                ready_message
+            };
             if let Some(message) = ready_message {
                 {
                     let mut supervisor = state.supervisor.lock().await;
                     let _ = supervisor.stop(&name).await;
                 }
-                rollback_db_registration(&state, &name).await;
-                remove_db_install_dirs(
+                if let Err(rollback_error) = rollback_db_registration(&state, &name).await {
+                    return internal_error(
+                        request.id,
+                        format!(
+                            "database service {name:?} started but did not become ready: {message}; rollback failed: {rollback_error}; the install was NOT rolled back, check {}",
+                            log_path.display()
+                        ),
+                    );
+                }
+                if let Err(cleanup) = remove_db_install_dirs(
                     &installed.source,
                     &installed.binary_dir,
                     &installed.data_dir,
+                    installed.reused_data_dir,
                 )
-                .await;
+                .await
+                {
+                    return internal_error(
+                        request.id,
+                        format!(
+                            "database service {name:?} started but did not become ready: {message}; the install was rolled back but cleanup failed: {cleanup}; check {}",
+                            log_path.display()
+                        ),
+                    );
+                }
                 return internal_error(
                     request.id,
                     format!(
@@ -3405,38 +3539,53 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     }
                 }
             };
+            // Stop, delete, and unregister under the store-write
+            // + supervisor locks: a `services.start` cannot restart
+            // the service between the stop and the removal, and the
+            // locks are held across the blocking deletion so the
+            // atomicity holds. An uninstall is rare and
+            // operator-initiated; a few seconds of contention is
+            // worth not deleting dirs under a live process.
             {
+                let mut store = state.store.write().await;
                 let mut supervisor = state.supervisor.lock().await;
                 if supervisor.is_running(&name)
                     && let Err(message) = supervisor.stop(&name).await
                 {
                     return internal_error(request.id, message);
                 }
-            }
-            let log_path = {
-                let mut store = state.store.write().await;
-                let supervisor = state.supervisor.lock().await;
+                let log_path = supervisor.log_path(&name);
+                let binary_dir = PathBuf::from(&service.binary_dir);
+                let data_dir = PathBuf::from(&service.data_dir);
+                let source = service.source.clone();
+                let delete_result = tokio::task::spawn_blocking(move || {
+                    if source != SOURCE_SYSTEM_MANAGER {
+                        remove_dir_if_exists(&binary_dir)?;
+                    }
+                    if delete_data {
+                        remove_dir_if_exists(&data_dir)?;
+                    }
+                    remove_file_if_exists(&log_path)?;
+                    Ok::<(), String>(())
+                })
+                .await;
+                match delete_result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(message)) => return internal_error(request.id, message),
+                    Err(error) => {
+                        return internal_error(
+                            request.id,
+                            format!("uninstall cleanup task failed: {error}"),
+                        );
+                    }
+                }
                 if let Err(error) = store.apply(|s| {
                     let _ = s.remove_service(&name);
                     s.remove_db_service(&name)
                 }) {
                     return state_error(request.id, error);
                 }
-                supervisor.log_path(&name)
-            };
-            let _ = fs::remove_file(log_path);
-            let binary_dir = PathBuf::from(&service.binary_dir);
-            let data_dir = PathBuf::from(&service.data_dir);
-            let source = service.source.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                if source != SOURCE_SYSTEM_MANAGER {
-                    let _ = fs::remove_dir_all(&binary_dir);
-                }
-                if delete_data {
-                    let _ = fs::remove_dir_all(&data_dir);
-                }
-            })
-            .await;
+            }
             Response::success(
                 request.id,
                 json!({"name": name, "uninstalled": true, "data_removed": delete_data}),
@@ -3454,6 +3603,10 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             if let Err(message) = db::validate_database_name(&database) {
                 return invalid_params(request.id, message);
             }
+            // One runtime-operation lock for the whole handler
+            // (see the `runtimes` field): the operation cannot
+            // interleave with an uninstall removing this service.
+            let _runtime_lock = state.runtimes.lock().await;
             let service = match db_service_running(&state, &name).await {
                 Ok(service) => service,
                 Err(message) => return invalid_params(request.id, message),
@@ -3487,6 +3640,10 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             if let Err(message) = db::validate_database_name(&database) {
                 return invalid_params(request.id, message);
             }
+            // One runtime-operation lock for the whole handler
+            // (see the `runtimes` field): the operation cannot
+            // interleave with an uninstall removing this service.
+            let _runtime_lock = state.runtimes.lock().await;
             let service = match db_service_running(&state, &name).await {
                 Ok(service) => service,
                 Err(message) => return invalid_params(request.id, message),
@@ -3520,6 +3677,10 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     return invalid_params(request.id, "params.database must be a string");
                 }
             };
+            // One runtime-operation lock for the whole handler
+            // (see the `runtimes` field): the operation cannot
+            // interleave with an uninstall removing this service.
+            let _runtime_lock = state.runtimes.lock().await;
             let service = match db_service_running(&state, &name).await {
                 Ok(service) => service,
                 Err(message) => return invalid_params(request.id, message),
@@ -3576,6 +3737,10 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     "params.file must be an absolute path (the daemon resolves nothing relative to the caller)",
                 );
             }
+            // One runtime-operation lock for the whole handler
+            // (see the `runtimes` field): the operation cannot
+            // interleave with an uninstall removing this service.
+            let _runtime_lock = state.runtimes.lock().await;
             let service = match db_service_running(&state, &name).await {
                 Ok(service) => service,
                 Err(message) => return invalid_params(request.id, message),
@@ -3620,6 +3785,10 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     "params.file must be an absolute path (the daemon resolves nothing relative to the caller)",
                 );
             }
+            // One runtime-operation lock for the whole handler
+            // (see the `runtimes` field): the operation cannot
+            // interleave with an uninstall removing this service.
+            let _runtime_lock = state.runtimes.lock().await;
             let service = match db_service_running(&state, &name).await {
                 Ok(service) => service,
                 Err(message) => return invalid_params(request.id, message),

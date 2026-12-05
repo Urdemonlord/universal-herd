@@ -330,6 +330,14 @@ fn run_version(spec: &RuntimeSpec, binary: &Path) -> Result<String, VersionProbe
 /// but the daemon only ever holds the first 64 KiB per pipe.
 pub const DRAIN_CAP_BYTES: usize = 64 * 1024;
 
+/// Bound for the drain channel in `run_child_with_timeout`: the drain
+/// sends at most 8 data chunks of 8 KiB (DRAIN_CAP_BYTES) before it
+/// switches to zero-length probes, so 32 always fits the data even
+/// when the collector never reads, and the probes use `try_send`
+/// (a full channel is skipped, a dropped receiver ends the drain)
+/// instead of blocking forever on a flooding writer.
+pub(crate) const DRAIN_CHANNEL_BOUND: usize = 32;
+
 /// Drain one pipe on a worker thread, sending each chunk as it
 /// arrives, so the parent can use output even when a helper that
 /// inherited the pipe is still alive past the child's exit (no EOF
@@ -340,12 +348,17 @@ pub const DRAIN_CAP_BYTES: usize = 64 * 1024;
 /// flooding helper forever. Past the cap the loop also sends a
 /// zero-length probe on every discard, so a dropped receiver is
 /// observed even when the writer keeps the pipe full: without a
-/// send the drain would never notice collection ended. A read that
-/// would block (Unix non-blocking pipes, see `run_version_child`)
-/// sleeps briefly and re-checks the flag instead of spinning.
+/// send the drain would never notice collection ended. The probe
+/// uses `try_send` on a bounded channel: a full channel is skipped
+/// (the probe carries no data) and a dropped receiver ends the
+/// drain, so the drain never blocks on a flooding writer and the
+/// queue cannot grow without bound during a long timeout. A read
+/// that would block (Unix non-blocking pipes, see
+/// `run_version_child`) sleeps briefly and re-checks the flag
+/// instead of spinning.
 pub(crate) fn drain_pipe<R: io::Read + Send + 'static>(
     mut pipe: R,
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::SyncSender<Vec<u8>>,
     cancel: Arc<AtomicBool>,
 ) {
     let mut buf = [0u8; 8192];
@@ -368,9 +381,14 @@ pub(crate) fn drain_pipe<R: io::Read + Send + 'static>(
                     // Zero-length probe: observes a dropped
                     // receiver (collection ended) even while the
                     // writer floods; an empty chunk adds nothing
-                    // to the collected output.
-                    if tx.send(Vec::new()).is_err() {
-                        break;
+                    // to the collected output. `try_send`, never a
+                    // blocking send: a full bounded channel means
+                    // the collector is behind, not gone, so the
+                    // probe is skipped and the drain keeps going.
+                    match tx.try_send(Vec::new()) {
+                        Ok(()) => {}
+                        Err(mpsc::TrySendError::Full(_)) => {}
+                        Err(mpsc::TrySendError::Disconnected(_)) => break,
                     }
                     continue;
                 }
@@ -539,8 +557,8 @@ pub(crate) fn run_child_with_timeout(
         command.process_group(0);
     }
     let mut child = command.spawn()?;
-    let (stdout_tx, stdout_rx) = mpsc::channel();
-    let (stderr_tx, stderr_rx) = mpsc::channel();
+    let (stdout_tx, stdout_rx) = mpsc::sync_channel(DRAIN_CHANNEL_BOUND);
+    let (stderr_tx, stderr_rx) = mpsc::sync_channel(DRAIN_CHANNEL_BOUND);
     let stdout_cancel = Arc::new(AtomicBool::new(false));
     let stderr_cancel = Arc::new(AtomicBool::new(false));
     if let Some(stdout) = child.stdout.take() {
@@ -2045,7 +2063,7 @@ mod tests {
         // called `send`, so dropping the receiver (collection
         // ended) was never observed and the thread drained a
         // flooding helper forever.
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(DRAIN_CHANNEL_BOUND);
         let cancel = Arc::new(AtomicBool::new(false));
         let drain_cancel = Arc::clone(&cancel);
         let handle = std::thread::spawn(move || drain_pipe(FloodReader, tx, drain_cancel));
@@ -2065,7 +2083,7 @@ mod tests {
         // R3N-9, flag form: `collect_drain` sets the flag when it
         // returns, and the drain must stop even while the writer
         // keeps the pipe full.
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(DRAIN_CHANNEL_BOUND);
         let cancel = Arc::new(AtomicBool::new(false));
         let drain_cancel = Arc::clone(&cancel);
         let handle = std::thread::spawn(move || drain_pipe(FloodReader, tx, drain_cancel));
@@ -2076,6 +2094,33 @@ mod tests {
             "drain thread ignored the cancel flag past the output cap"
         );
         drop(rx);
+    }
+
+    #[test]
+    fn drain_pipe_never_blocks_or_grows_past_the_cap_on_a_bounded_channel() {
+        // C1: past the 64 KiB cap the old drain sent one
+        // zero-length probe per read into an unbounded channel, so
+        // a flooding writer grew the queue without bound for the
+        // whole timeout (600 s for a database init). With a bounded
+        // channel the probes must use `try_send`: a blocking send
+        // would stall the drain on the full channel and never see
+        // the cancel flag, and an unbounded channel would queue
+        // thousands of probes in 200 ms.
+        let (tx, rx) = mpsc::sync_channel(DRAIN_CHANNEL_BOUND);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let drain_cancel = Arc::clone(&cancel);
+        let handle = std::thread::spawn(move || drain_pipe(FloodReader, tx, drain_cancel));
+        std::thread::sleep(Duration::from_millis(200));
+        cancel.store(true, Ordering::Relaxed);
+        assert!(
+            thread_finishes(handle, Duration::from_secs(2)),
+            "drain thread blocked on a full bounded channel past the output cap"
+        );
+        let queued = rx.try_iter().count();
+        assert!(
+            queued <= DRAIN_CHANNEL_BOUND,
+            "drain queued {queued} chunks past the cap, bound is {DRAIN_CHANNEL_BOUND}"
+        );
     }
 
     /// A registry row whose binary exists on disk, so the

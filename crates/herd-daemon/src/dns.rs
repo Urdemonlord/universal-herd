@@ -30,7 +30,7 @@
 //! `ResolverOpts` via `ResolverBuilder::options_mut`. Versions
 //! are pinned exactly in the workspace `Cargo.toml`.
 
-use crate::runtimes::{collect_drain, drain_pipe, kill_child_tree};
+use crate::runtimes::{DRAIN_CHANNEL_BOUND, collect_drain, drain_pipe, kill_child_tree};
 #[cfg(target_os = "linux")]
 use crate::runtimes::{find_program, path_dirs};
 use crate::{DaemonState, KNOWN_SCAN_DEPTH, known_domains_in, proxy::port_owner, state::Link};
@@ -610,8 +610,8 @@ fn run_command_with_timeout(
     // `runtimes` drain sends chunks over a channel, so collection
     // below can stop at the grace deadline instead of joining
     // forever.
-    let (stdout_tx, stdout_rx) = mpsc::channel();
-    let (stderr_tx, stderr_rx) = mpsc::channel();
+    let (stdout_tx, stdout_rx) = mpsc::sync_channel(DRAIN_CHANNEL_BOUND);
+    let (stderr_tx, stderr_rx) = mpsc::sync_channel(DRAIN_CHANNEL_BOUND);
     let stdout_cancel = Arc::new(AtomicBool::new(false));
     let stderr_cancel = Arc::new(AtomicBool::new(false));
     if let Some(stdout) = child.stdout.take() {

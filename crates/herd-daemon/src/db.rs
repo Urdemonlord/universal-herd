@@ -225,6 +225,17 @@ pub fn db_tools_dir(source: &str, binary_dir: &Path) -> PathBuf {
     if source == SOURCE_SYSTEM_MANAGER { binary_dir.to_path_buf() } else { binary_dir.join("bin") }
 }
 
+/// Resolve one database tool inside a tools dir: Windows archives
+/// contain `postgres.exe` / `mysqld.exe` etc., so the spawn path
+/// needs the `.exe` suffix there; elsewhere the bare name.
+pub fn db_tool_path(bin_dir: &Path, tool: &str) -> PathBuf {
+    if cfg!(target_os = "windows") {
+        bin_dir.join(format!("{tool}.exe"))
+    } else {
+        bin_dir.join(tool)
+    }
+}
+
 // ---------------------------------------------------------------------
 // Validation
 // ---------------------------------------------------------------------
@@ -383,6 +394,29 @@ pub struct DbInstalled {
     pub binary_dir: PathBuf,
     pub data_dir: PathBuf,
     pub source: String,
+    /// True when the install reused a data dir that already existed
+    /// (kept by an uninstall without `--delete-data`): rollback
+    /// must not delete it, or a failed reinstall would destroy
+    /// data the operator deliberately kept.
+    pub reused_data_dir: bool,
+}
+
+/// A data dir is reusable for a fresh install when it already
+/// holds an initialized cluster of the same major version:
+/// PostgreSQL writes `PG_VERSION` (major only, e.g. `17`) at
+/// init; MySQL writes the `mysql/` system-schema dir. Anything
+/// else in the way is refused, so a reinstall never re-inits
+/// over unrelated files.
+fn postgres_data_dir_reusable(data_dir: &Path, version: &str) -> bool {
+    let major = version.split('.').next().unwrap_or(version);
+    match fs::read_to_string(data_dir.join("PG_VERSION")) {
+        Ok(found) => found.trim() == major,
+        Err(_) => false,
+    }
+}
+
+fn mysql_data_dir_reusable(data_dir: &Path) -> bool {
+    data_dir.join("mysql").is_dir()
 }
 
 /// Install PostgreSQL on Windows: download the EDB zip plus its
@@ -407,12 +441,19 @@ pub fn install_postgres_archive(
         ));
     }
     let data_dir = db_data_dir(config_dir, "postgres");
-    if data_dir.exists() {
-        return Err(format!(
-            "PostgreSQL data directory {} already exists; refusing to re-init over it",
-            data_dir.display()
-        ));
-    }
+    let reused_data_dir = if data_dir.exists() {
+        if postgres_data_dir_reusable(&data_dir, version) {
+            true
+        } else {
+            return Err(format!(
+                "PostgreSQL data directory {} already exists and is not an initialized PostgreSQL {} cluster; refusing to re-init over it",
+                data_dir.display(),
+                version.split('.').next().unwrap_or(version)
+            ));
+        }
+    } else {
+        false
+    };
     let tmp_root = databases_root(config_dir).join(format!(".tmp-{}", unique_suffix()));
     fs::create_dir_all(&tmp_root)
         .map_err(|e| format!("failed to create temp dir {}: {e}", tmp_root.display()))?;
@@ -426,6 +467,7 @@ pub fn install_postgres_archive(
         &bin_dir,
         &data_dir,
         &tmp_root,
+        reused_data_dir,
     );
     let _ = fs::remove_dir_all(&tmp_root);
     if result.is_err() {
@@ -451,6 +493,7 @@ fn install_postgres_archive_inner(
     bin_dir: &Path,
     data_dir: &Path,
     tmp_root: &Path,
+    reused_data_dir: bool,
 ) -> Result<DbInstalled, String> {
     let archive_path = tmp_root.join(filename);
     http.fetch_file(archive_url, &archive_path, MAX_DB_ARCHIVE_BYTES, DOWNLOAD_TIMEOUT)
@@ -476,8 +519,8 @@ fn install_postgres_archive_inner(
     // `lib/`, `share/`. The extractor strips that root, so the
     // binaries land directly in `extract_tmp/bin`.
     let extracted_bin = extract_tmp.join("bin");
-    let server = extracted_bin.join("postgres");
-    if !server.exists() && !extracted_bin.join("postgres.exe").exists() {
+    let server = db_tool_path(&extracted_bin, "postgres");
+    if !server.exists() {
         return Err(format!(
             "archive {filename} did not contain bin/postgres; refusing to install an incomplete tree"
         ));
@@ -498,7 +541,9 @@ fn install_postgres_archive_inner(
         .map_err(|e| format!("failed to move binaries into {}: {e}", bin_dir.display()))?;
     // `bin_dir` is the version root (bin/, lib/, share/); the
     // tools `init_postgres` runs live in bin/.
-    init_postgres(config_dir, &bin_dir.join("bin"), data_dir)?;
+    if !reused_data_dir {
+        init_postgres(config_dir, &bin_dir.join("bin"), data_dir)?;
+    }
     Ok(DbInstalled {
         name: "postgres".to_string(),
         db_type: "postgres".to_string(),
@@ -506,6 +551,7 @@ fn install_postgres_archive_inner(
         binary_dir: bin_dir.to_path_buf(),
         data_dir: data_dir.to_path_buf(),
         source: SOURCE_POSTGRES_ARCHIVE.to_string(),
+        reused_data_dir,
     })
 }
 
@@ -515,8 +561,8 @@ fn install_postgres_archive_inner(
 /// data dir behind). `initdb` refuses to run as root; that
 /// failure is reported verbatim so the operator knows why.
 pub fn init_postgres(config_dir: &Path, bin_dir: &Path, data_dir: &Path) -> Result<(), String> {
-    let initdb = bin_dir.join("initdb");
-    if !initdb.exists() && !bin_dir.join("initdb.exe").exists() {
+    let initdb = db_tool_path(bin_dir, "initdb");
+    if !initdb.exists() {
         return Err(format!("{} has no initdb; refusing to init", bin_dir.display()));
     }
     let tmp_data =
@@ -579,12 +625,18 @@ pub fn install_mysql_archive(
         ));
     }
     let data_dir = db_data_dir(config_dir, "mysql");
-    if data_dir.exists() {
-        return Err(format!(
-            "MySQL data directory {} already exists; refusing to re-init over it",
-            data_dir.display()
-        ));
-    }
+    let reused_data_dir = if data_dir.exists() {
+        if mysql_data_dir_reusable(&data_dir) {
+            true
+        } else {
+            return Err(format!(
+                "MySQL data directory {} already exists and is not an initialized MySQL cluster; refusing to re-init over it",
+                data_dir.display()
+            ));
+        }
+    } else {
+        false
+    };
     let tmp_root = databases_root(config_dir).join(format!(".tmp-{}", unique_suffix()));
     fs::create_dir_all(&tmp_root)
         .map_err(|e| format!("failed to create temp dir {}: {e}", tmp_root.display()))?;
@@ -598,6 +650,7 @@ pub fn install_mysql_archive(
         &bin_dir,
         &data_dir,
         &tmp_root,
+        reused_data_dir,
     );
     let _ = fs::remove_dir_all(&tmp_root);
     if result.is_err() {
@@ -623,6 +676,7 @@ fn install_mysql_archive_inner(
     bin_dir: &Path,
     data_dir: &Path,
     tmp_root: &Path,
+    reused_data_dir: bool,
 ) -> Result<DbInstalled, String> {
     let archive_path = tmp_root.join(filename);
     http.fetch_file(archive_url, &archive_path, MAX_DB_ARCHIVE_BYTES, DOWNLOAD_TIMEOUT)
@@ -672,8 +726,8 @@ fn install_mysql_archive_inner(
     // `share/`. The extractor strips that root, so the binaries
     // land directly in `extract_tmp/bin`.
     let extracted_bin = extract_tmp.join("bin");
-    let server = extracted_bin.join("mysqld");
-    if !server.exists() && !extracted_bin.join("mysqld.exe").exists() {
+    let server = db_tool_path(&extracted_bin, "mysqld");
+    if !server.exists() {
         return Err(format!(
             "archive {filename} did not contain bin/mysqld; refusing to install an incomplete tree"
         ));
@@ -694,7 +748,9 @@ fn install_mysql_archive_inner(
         .map_err(|e| format!("failed to move binaries into {}: {e}", bin_dir.display()))?;
     // `bin_dir` is the version root (bin/, lib/, share/); the
     // tools `init_mysql` runs live in bin/.
-    init_mysql(config_dir, &bin_dir.join("bin"), data_dir)?;
+    if !reused_data_dir {
+        init_mysql(config_dir, &bin_dir.join("bin"), data_dir)?;
+    }
     Ok(DbInstalled {
         name: "mysql".to_string(),
         db_type: "mysql".to_string(),
@@ -702,6 +758,7 @@ fn install_mysql_archive_inner(
         binary_dir: bin_dir.to_path_buf(),
         data_dir: data_dir.to_path_buf(),
         source: SOURCE_MYSQL_ARCHIVE.to_string(),
+        reused_data_dir,
     })
 }
 
@@ -726,8 +783,8 @@ fn mysql_user_arg() -> Option<String> {
 /// fixed credentials; no `my.cnf` is written, the server is
 /// started with its arguments on the command line.
 pub fn init_mysql(config_dir: &Path, bin_dir: &Path, data_dir: &Path) -> Result<(), String> {
-    let mysqld = bin_dir.join("mysqld");
-    if !mysqld.exists() && !bin_dir.join("mysqld.exe").exists() {
+    let mysqld = db_tool_path(bin_dir, "mysqld");
+    if !mysqld.exists() {
         return Err(format!("{} has no mysqld; refusing to init", bin_dir.display()));
     }
     let tmp_data =
@@ -767,6 +824,15 @@ pub fn init_mysql(config_dir: &Path, bin_dir: &Path, data_dir: &Path) -> Result<
 /// `postgres --version` and only a 17.x is accepted.
 pub fn postgres_system_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
+    // Test-only override (the integration test points it at its
+    // fake-PostgreSQL shims): first, so a host with a real
+    // PostgreSQL 17 cannot hijack the test's tools. Follows the
+    // `HERD_CONFIG_DIR` precedent in lib.rs.
+    if let Ok(dir) = std::env::var("HERD_TEST_POSTGRES_BIN_DIR")
+        && !dir.is_empty()
+    {
+        candidates.push(PathBuf::from(dir));
+    }
     #[cfg(target_os = "macos")]
     {
         candidates.push(PathBuf::from("/opt/homebrew/opt/postgresql@17/bin"));
@@ -843,13 +909,22 @@ pub fn postgres_system_install_hint() -> String {
 pub fn install_postgres_system(config_dir: &Path) -> Result<DbInstalled, String> {
     let (bin_dir, version) = detect_postgres_system()?;
     let data_dir = db_data_dir(config_dir, "postgres");
-    if data_dir.exists() {
-        return Err(format!(
-            "PostgreSQL data directory {} already exists; refusing to re-init over it",
-            data_dir.display()
-        ));
+    let reused_data_dir = if data_dir.exists() {
+        if postgres_data_dir_reusable(&data_dir, &version) {
+            true
+        } else {
+            return Err(format!(
+                "PostgreSQL data directory {} already exists and is not an initialized PostgreSQL {} cluster; refusing to re-init over it",
+                data_dir.display(),
+                version.split('.').next().unwrap_or(&version)
+            ));
+        }
+    } else {
+        false
+    };
+    if !reused_data_dir {
+        init_postgres(config_dir, &bin_dir, &data_dir)?;
     }
-    init_postgres(config_dir, &bin_dir, &data_dir)?;
     Ok(DbInstalled {
         name: "postgres".to_string(),
         db_type: "postgres".to_string(),
@@ -857,6 +932,7 @@ pub fn install_postgres_system(config_dir: &Path) -> Result<DbInstalled, String>
         binary_dir: bin_dir,
         data_dir,
         source: SOURCE_SYSTEM_MANAGER.to_string(),
+        reused_data_dir,
     })
 }
 
@@ -873,7 +949,7 @@ pub fn postgres_service_def(bin_dir: &Path, data_dir: &Path, port: u16) -> Servi
     ServiceDef {
         name: "postgres".to_string(),
         kind: Some("postgres".to_string()),
-        command: bin_dir.join("postgres").to_string_lossy().into_owned(),
+        command: db_tool_path(bin_dir, "postgres").to_string_lossy().into_owned(),
         args: vec![
             "-D".to_string(),
             data_dir.to_string_lossy().into_owned(),
@@ -892,7 +968,7 @@ pub fn postgres_service_def(bin_dir: &Path, data_dir: &Path, port: u16) -> Servi
 /// accepts connections before it is ready to answer queries).
 pub fn postgres_ready(bin_dir: &Path, port: u16) -> bool {
     run_command_timeout(
-        &bin_dir.join("pg_isready"),
+        &db_tool_path(bin_dir, "pg_isready"),
         &["-h", "127.0.0.1", "-p", &port.to_string()],
         Duration::from_secs(5),
     )
@@ -929,7 +1005,7 @@ pub fn run_postgres_client(
     extra_args: &[&str],
     timeout: Duration,
 ) -> Result<std::process::Output, String> {
-    let binary = bin_dir.join(tool);
+    let binary = db_tool_path(bin_dir, tool);
     let port = port.to_string();
     let mut args: Vec<&str> = vec!["-h", "127.0.0.1", "-p", &port, "-U", "root"];
     if tool == "psql" {
@@ -998,6 +1074,18 @@ pub fn postgres_drop(bin_dir: &Path, port: u16, database: &str) -> Result<(), St
     Ok(())
 }
 
+/// Temp path for a backup in flight: a unique file in the same
+/// directory as the target, so the rename into place stays on one
+/// filesystem. The caller dumps into this path and renames it over
+/// the target only on success; a failed dump leaves no partial
+/// file behind to block a retry, and two concurrent backups to
+/// the same target cannot interleave.
+fn backup_temp_path(file: &Path) -> PathBuf {
+    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let parent = file.parent().unwrap_or_else(|| Path::new(""));
+    parent.join(format!(".herd-backup-{name}-{}", unique_suffix()))
+}
+
 /// Dump one PostgreSQL database to `file` with `pg_dump`. The
 /// target must not already exist (overwriting a user's file
 /// silently is not a backup); the parent dir must exist.
@@ -1017,14 +1105,21 @@ pub fn postgres_backup(
     {
         return Err(format!("backup directory {} does not exist", parent.display()));
     }
-    run_postgres_client(
+    let tmp = backup_temp_path(file);
+    let tmp_arg = tmp.to_string_lossy().into_owned();
+    if let Err(error) = run_postgres_client(
         bin_dir,
         "pg_dump",
         port,
         database,
-        &["-f", &file.to_string_lossy()],
+        &["-f", &tmp_arg],
         DB_CLIENT_TIMEOUT,
-    )?;
+    ) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    fs::rename(&tmp, file)
+        .map_err(|e| format!("failed to move backup into {}: {e}", file.display()))?;
     Ok(())
 }
 
@@ -1066,6 +1161,11 @@ pub fn mysql_service_def(bin_dir: &Path, data_dir: &Path, port: u16) -> ServiceD
         "--no-defaults".to_string(),
         format!("--datadir={}", data_dir.to_string_lossy()),
         "--bind-address=127.0.0.1".to_string(),
+        // `--bind-address` covers only the classic protocol: the X
+        // Plugin defaults to all interfaces (MySQL 8.0 Reference
+        // Manual 22.5.6.2, `mysqlx_bind_address` default `*`), so
+        // without this a managed MySQL listens on 0.0.0.0:33060.
+        "--mysqlx-bind-address=127.0.0.1".to_string(),
         format!("--port={port}"),
     ];
     if let Some(user) = mysql_user_arg() {
@@ -1074,7 +1174,7 @@ pub fn mysql_service_def(bin_dir: &Path, data_dir: &Path, port: u16) -> ServiceD
     ServiceDef {
         name: "mysql".to_string(),
         kind: Some("mysql".to_string()),
-        command: bin_dir.join("mysqld").to_string_lossy().into_owned(),
+        command: db_tool_path(bin_dir, "mysqld").to_string_lossy().into_owned(),
         args,
         workdir: Some(data_dir.to_string_lossy().into_owned()),
         port: Some(port),
@@ -1090,7 +1190,7 @@ pub fn mysql_service_def(bin_dir: &Path, data_dir: &Path, port: u16) -> ServiceD
 pub fn mysql_ready(bin_dir: &Path, port: u16) -> bool {
     let port = port.to_string();
     run_child_with_timeout(
-        &bin_dir.join("mysqladmin"),
+        &db_tool_path(bin_dir, "mysqladmin"),
         &["ping", "-h", "127.0.0.1", "-P", &port, "-u", "root", "--protocol=TCP"],
         Duration::from_secs(5),
         &[("MYSQL_PWD", None)],
@@ -1111,7 +1211,7 @@ pub fn run_mysql_client(
     extra_args: &[&str],
     timeout: Duration,
 ) -> Result<std::process::Output, String> {
-    let binary = bin_dir.join(tool);
+    let binary = db_tool_path(bin_dir, tool);
     let port = port.to_string();
     let mut args: Vec<&str> = vec!["-h", "127.0.0.1", "-P", &port, "-u", "root", "--protocol=TCP"];
     args.extend(extra_args);
@@ -1154,7 +1254,7 @@ pub fn mysql_create(bin_dir: &Path, port: u16, database: &str) -> Result<(), Str
 /// Drop a MySQL database. System databases are refused.
 pub fn mysql_drop(bin_dir: &Path, port: u16, database: &str) -> Result<(), String> {
     validate_database_name(database)?;
-    if system_databases("mysql").contains(&database) {
+    if system_databases("mysql").iter().any(|name| name.eq_ignore_ascii_case(database)) {
         return Err(format!(
             "refusing to drop system database {database:?}; it belongs to MySQL itself"
         ));
@@ -1183,13 +1283,23 @@ pub fn mysql_backup(bin_dir: &Path, port: u16, database: &str, file: &Path) -> R
     {
         return Err(format!("backup directory {} does not exist", parent.display()));
     }
-    run_mysql_client(
+    let tmp = backup_temp_path(file);
+    let result_file = format!("--result-file={}", tmp.to_string_lossy());
+    // `--routines` and `--events` are off by default (MySQL 8.0
+    // Reference Manual 6.5.4): a plain dump silently omits stored
+    // procedures, functions, and scheduled events.
+    if let Err(error) = run_mysql_client(
         bin_dir,
         "mysqldump",
         port,
-        &[database, &format!("--result-file={}", file.to_string_lossy())],
+        &[database, "--routines", "--events", &result_file],
         DB_CLIENT_TIMEOUT,
-    )?;
+    ) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    fs::rename(&tmp, file)
+        .map_err(|e| format!("failed to move backup into {}: {e}", file.display()))?;
     Ok(())
 }
 
@@ -1201,6 +1311,9 @@ pub fn mysql_backup(bin_dir: &Path, port: u16, database: &str, file: &Path) -> R
 /// (spaces in the path are safe).
 pub fn mysql_restore(bin_dir: &Path, port: u16, database: &str, file: &Path) -> Result<(), String> {
     validate_database_name(database)?;
+    if file.to_string_lossy().chars().any(|c| c.is_ascii_control()) {
+        return Err("restore file path must not contain control characters".to_string());
+    }
     if !file.exists() {
         return Err(format!("restore file {} does not exist", file.display()));
     }
@@ -1358,6 +1471,7 @@ pub fn connection_info(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::io::Write;
 
     #[test]
@@ -1517,13 +1631,80 @@ mod tests {
     fn mysql_service_def_binds_loopback_and_names_mysql() {
         let def = mysql_service_def(Path::new("/bin"), Path::new("/data"), 3306);
         assert_eq!(def.name, "mysql");
-        assert_eq!(def.command, "/bin/mysqld");
+        assert_eq!(
+            def.command,
+            db_tool_path(Path::new("/bin"), "mysqld").to_string_lossy().into_owned()
+        );
         assert!(def.args.contains(&"--no-defaults".to_string()));
         assert!(def.args.contains(&"--datadir=/data".to_string()));
         assert!(def.args.contains(&"--bind-address=127.0.0.1".to_string()));
+        assert!(def.args.contains(&"--mysqlx-bind-address=127.0.0.1".to_string()));
         assert!(def.args.contains(&"--port=3306".to_string()));
         assert_eq!(def.workdir.as_deref(), Some("/data"));
         assert_eq!(def.port, Some(3306));
+    }
+
+    #[test]
+    fn mysql_drop_refuses_system_database_case_insensitively() {
+        // C2: the validator accepts uppercase, and MySQL resolves
+        // names case-insensitively on Windows/macOS, so `MYSQL`
+        // must be refused exactly like `mysql`.
+        let dir = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["MYSQL", "Mysql", "mysql", "INFORMATION_SCHEMA", "Sys"] {
+            let err = mysql_drop(&dir, 3306, name).unwrap_err();
+            assert!(err.contains("system database"), "{name}: {err}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mysql_restore_refuses_control_characters_in_path() {
+        // C3: `source <path>` takes the rest of the line, so a
+        // newline in the path would append SQL as root.
+        let dir = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        for evil in [
+            "dump.sql
+DROP DATABASE appdb; --",
+            "dump.sql\rDROP DATABASE appdb; --",
+        ] {
+            let err = mysql_restore(&dir, 3306, "appdb", &dir.join(evil)).unwrap_err();
+            assert!(err.contains("control characters"), "{evil:?}: {err}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn postgres_backup_removes_partial_file_on_dump_failure() {
+        // C15: a failed dump must leave neither a partial file at
+        // the target nor a temp file behind.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("pg_dump");
+        {
+            let mut file = fs::File::create(&script).unwrap();
+            writeln!(file, "#!/bin/sh").unwrap();
+            writeln!(file, "while [ $# -gt 0 ]; do").unwrap();
+            writeln!(file, "  if [ \"$1\" = \"-f\" ]; then echo partial > \"$2\"; fi").unwrap();
+            writeln!(file, "  shift").unwrap();
+            writeln!(file, "done").unwrap();
+            writeln!(file, "exit 1").unwrap();
+        }
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let target = dir.join("dump.sql");
+        let _ = postgres_backup(&dir, 5432, "appdb", &target).unwrap_err();
+        assert!(!target.exists(), "failed backup left a partial file at the target");
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".herd-backup-"))
+            .collect();
+        assert!(leftovers.is_empty(), "failed backup left temp files behind: {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1568,19 +1749,31 @@ mod tests {
         assert_eq!(db_data_dir(config, "postgres"), PathBuf::from("/cfg/databases/data/postgres"));
     }
 
+    /// Resolve a Unix tool from its usual homes: Linux keeps
+    /// `true`/`false`/`sleep` in `/bin`, macOS in `/usr/bin`.
+    /// `None` when the tool is nowhere to be found.
+    #[cfg(unix)]
+    fn unix_tool(name: &str) -> Option<PathBuf> {
+        for dir in ["/bin", "/usr/bin"] {
+            let path = Path::new(dir).join(name);
+            if path.exists() {
+                return Some(path);
+            }
+        }
+        None
+    }
+
     #[test]
     fn run_command_timeout_reports_exit_and_timeout() {
         #[cfg(unix)]
         {
-            assert!(
-                run_command_timeout(Path::new("/bin/true"), &[], Duration::from_secs(5)).is_ok()
-            );
-            assert!(
-                run_command_timeout(Path::new("/bin/false"), &[], Duration::from_secs(5)).is_err()
-            );
+            let Some(true_path) = unix_tool("true") else { return };
+            let Some(false_path) = unix_tool("false") else { return };
+            let Some(sleep_path) = unix_tool("sleep") else { return };
+            assert!(run_command_timeout(&true_path, &[], Duration::from_secs(5)).is_ok());
+            assert!(run_command_timeout(&false_path, &[], Duration::from_secs(5)).is_err());
             let err =
-                run_command_timeout(Path::new("/bin/sleep"), &["5"], Duration::from_millis(200))
-                    .unwrap_err();
+                run_command_timeout(&sleep_path, &["5"], Duration::from_millis(200)).unwrap_err();
             assert!(err.contains("timed out"), "{err}");
         }
     }

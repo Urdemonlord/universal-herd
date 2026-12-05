@@ -61,8 +61,9 @@ service sama dengan nama database service (`postgres`,
    `pg_isready` / `mysqladmin ping`, bukan cuma TCP connect
    (server menerima koneksi sebelum siap menjawab query).
    Readiness yang gagal me-rollback SELURUH install (stop,
-   unregister, hapus bin + data dir), jadi service
-   setengah jadi tidak pernah tertinggal.
+   unregister, hapus data dir, plus hapus bin hanya untuk
+   install arsip; install sistem tidak menghapus binari
+   sistem), jadi service setengah jadi tidak pernah tertinggal.
 
 Layout tersimpan: `binary_dir` adalah version root
 (`databases/bin/<type>/<version>`, tools di `bin/` di dalamnya)

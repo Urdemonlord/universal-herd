@@ -274,8 +274,9 @@ fi
     );
 }
 
-/// Restores `PATH` and drops `HERD_FAKE_PG_DATA` on drop, so a
-/// panic mid-test does not leak the shims into the next test.
+/// Restores `PATH` and drops `HERD_FAKE_PG_DATA` and
+/// `HERD_TEST_POSTGRES_BIN_DIR` on drop, so a panic mid-test
+/// does not leak the shims into the next test.
 struct EnvGuard {
     old_path: String,
 }
@@ -285,6 +286,7 @@ impl Drop for EnvGuard {
         unsafe {
             std::env::set_var("PATH", &self.old_path);
             std::env::remove_var("HERD_FAKE_PG_DATA");
+            std::env::remove_var("HERD_TEST_POSTGRES_BIN_DIR");
         }
     }
 }
@@ -302,6 +304,9 @@ async fn db_v1_full_flow_with_fake_postgres() {
     unsafe { std::env::set_var("PATH", &new_path) };
     let data_dir = config.path().join("databases").join("data").join("postgres");
     unsafe { std::env::set_var("HERD_FAKE_PG_DATA", &data_dir) };
+    // Point system detection at the shims even on a host with a
+    // real PostgreSQL 17 installed (C13).
+    unsafe { std::env::set_var("HERD_TEST_POSTGRES_BIN_DIR", &shim_dir) };
     // Restore the process environment on drop, even if the test
     // panics mid-flow: the next test in this binary must not see
     // the shims on PATH.
@@ -438,17 +443,17 @@ async fn db_v1_full_flow_with_fake_postgres() {
     assert_eq!(client.err_code("db.uninstall", json!({"name": "postgres"})).await, -32602);
 
     // Port collision: hold 5432, reinstall, and the install must
-    // take a different port (the retry in `db.install`). The data
-    // dir is cleared by hand first: the uninstall above kept it,
-    // and a reinstall over an existing data dir is refused by
-    // design. Skipped when 5432 is already held by something else
-    // in this sandbox.
-    let _ = fs::remove_dir_all(&data_dir);
+    // take a different port (the retry in `db.install`). The
+    // uninstall above kept the data dir, and the reinstall reuses
+    // it (an initialized PostgreSQL 17 cluster): the marker file
+    // from the first install must survive. Skipped when 5432 is
+    // already held by something else in this sandbox.
     if let Ok(held) = std::net::TcpListener::bind("127.0.0.1:5432") {
         let reinstalled = client.ok("db.install", json!({"type": "postgres"})).await;
         let port2 = reinstalled["port"].as_u64().expect("reinstall reports a port");
         assert_ne!(port2, 5432, "install retried past the held port");
         assert!(port2 > 0);
+        assert!(data_dir.join("db-appdb").exists(), "reinstall reuses the kept data dir");
         drop(held);
         // Uninstall with --delete-data removes the data dir.
         let uninstalled =
@@ -461,6 +466,7 @@ async fn db_v1_full_flow_with_fake_postgres() {
         // failing on environment state.
         let reinstalled = client.ok("db.install", json!({"type": "postgres"})).await;
         assert!(reinstalled["port"].as_u64().unwrap() > 0);
+        assert!(data_dir.join("db-appdb").exists(), "reinstall reuses the kept data dir");
         let uninstalled =
             client.ok("db.uninstall", json!({"name": "postgres", "delete_data": true})).await;
         assert_eq!(uninstalled["data_removed"], true);

@@ -1,5 +1,5 @@
 # Daemon DNS PR-2 (protocol 1.4 introduced the DNS methods;
-current protocol is 1.9, see `system.status`)
+current protocol is 1.10, see `system.status`)
 
 Embedded DNS server for known `.test` domains, built into the
 daemon on hickory-server 0.26.3. Listens on 127.0.0.1:53 (UDP and

@@ -192,13 +192,7 @@ pub fn verify_detached_signature(
     if mpi_end != rest.len() {
         return Err("trailing bytes after the signature MPI".to_string());
     }
-    if sig.len() != key.size() {
-        return Err(format!(
-            "signature length {} does not match the {}-byte RSA key",
-            sig.len(),
-            key.size()
-        ));
-    }
+    let sig = pad_signature_to_key_size(sig, key.size())?;
     // RFC 4880 section 5.2.4: the hash covers the data, then the hashed
     // portion of the signature packet (version through the hashed
     // subpackets), then the trailer 0x04 0xFF and the big-endian length of
@@ -427,6 +421,26 @@ fn read_be_u32(data: &[u8], i: usize) -> Result<u32, String> {
 }
 
 /// Read an MPI (RFC 4880 section 3.2): a two-octet bit count followed by
+/// Left-pad a signature MPI to the RSA modulus size: RFC 4880
+/// section 3.2 MPIs omit leading zero octets, so a valid signature
+/// can be shorter than the modulus. Longer than the modulus is
+/// impossible for a value below n and is rejected.
+fn pad_signature_to_key_size(mut sig: Vec<u8>, key_size: usize) -> Result<Vec<u8>, String> {
+    if sig.len() > key_size {
+        return Err(format!(
+            "signature length {} exceeds the {}-byte RSA key",
+            sig.len(),
+            key_size
+        ));
+    }
+    if sig.len() < key_size {
+        let mut padded = vec![0u8; key_size - sig.len()];
+        padded.append(&mut sig);
+        return Ok(padded);
+    }
+    Ok(sig)
+}
+
 /// that many bits, big-endian. The encoding must be canonical: the unused
 /// top bits of the first byte must be zero.
 fn read_mpi(data: &[u8], i: usize) -> Result<(Vec<u8>, usize), String> {
@@ -443,6 +457,7 @@ fn read_mpi(data: &[u8], i: usize) -> Result<(Vec<u8>, usize), String> {
     Ok((bytes.to_vec(), i + 2 + nbytes))
 }
 
+#[derive(Debug)]
 struct Subpacket<'a> {
     kind: u8,
     body: &'a [u8],
@@ -460,7 +475,15 @@ fn parse_subpackets(mut area: &[u8]) -> Result<Vec<Subpacket<'_>>, String> {
         let body = area
             .get(used..used.checked_add(len).ok_or("subpacket length overflow")?)
             .ok_or("truncated subpacket")?;
-        out.push(Subpacket { kind: body[0], body: &body[1..] });
+        let raw_kind = body[0];
+        let critical = raw_kind & 0x80 != 0;
+        let kind = raw_kind & 0x7f;
+        if critical && kind != 33 {
+            return Err(format!(
+                "unsupported critical signature subpacket type {kind}; failing closed"
+            ));
+        }
+        out.push(Subpacket { kind, body: &body[1..] });
         area = &area[used + len..];
     }
     Ok(out)
@@ -505,6 +528,43 @@ SL6WFcNtGG3f6SJZI1wEKSuAxHtTZqETYyIy3e5BLZUGkDMH2w==
 =medw
 -----END PGP SIGNATURE-----"#;
 
+    /// Throwaway test key `Herd Short MPI Test <shortmpi@herd.local>`,
+    /// RSA 1024, generated with sandbox gpg 2.4.4 for these tests
+    /// only. Fingerprint
+    /// `C8706AD8EBE878696B971F6D1AEBAC12AF4B5DD0`.
+    const SHORT_MPI_KEY_ARMOR: &str = r#"-----BEGIN PGP PUBLIC KEY BLOCK-----
+
+mI0EaxR+jgEEALBGHvmM6PlGje+VO6/UXkHzuUH58AJgQbqPnEH5ubZ9xiX4TWcf
+Dwo2z2VzpfUybbj9BX9JuiBlyuI6xQ0gjeJp+8c8LD3eoCjZ0kS2NGzol+guVAFL
+SGdLOz50LKJHab7+06jW6cbEZ3pI5cEWVonLZCHC7MCoPqYx+SXZ+Ko/ABEBAAG0
+KUhlcmQgU2hvcnQgTVBJIFRlc3QgPHNob3J0bXBpQGhlcmQubG9jYWw+iNEEEwEK
+ADsWIQTIcGrY6+h4aWuXH20a66wSr0td0AUCaxR+jgIbAwULCQgHAgIiAgYVCgkI
+CwIEFgIDAQIeBwIXgAAKCRAa66wSr0td0FzFA/9i40JIaTziEyYRmduWnKqZhTvg
+ZTDKrZrTkvRVoKwyhvK7Z6VqiKWjOTcbC2NBgcThlyXNslm1uNSiBjOzXAX5op5D
+1X+xkcuFLeBXIqSZxVIyOzI1s8h4rAS9POWZ8bijGRq8tuZ/9T8X+sRa+iHNEhxC
+CzHG5miWo4NZpVO6ew==
+=D+py
+-----END PGP PUBLIC KEY BLOCK-----"#;
+
+    const SHORT_MPI_KEY_FINGERPRINT: [u8; 20] = [
+        0xc8, 0x70, 0x6a, 0xd8, 0xeb, 0xe8, 0x78, 0x69, 0x6b, 0x97, 0x1f, 0x6d, 0x1a, 0xeb, 0xac,
+        0x12, 0xaf, 0x4b, 0x5d, 0xd0,
+    ];
+
+    /// Detached signature over `b"hello herd short mpi 35\n"`, made
+    /// with the short-MPI test key, `--digest-algo SHA256`, sandbox
+    /// gpg 2.4.4. Its MPI is 1016 bits (127 bytes), one byte shorter
+    /// than the 128-byte modulus: a valid signature the old
+    /// length-equality check rejected.
+    const SHORT_MPI_SIGNATURE_ARMOR: &str = r#"-----BEGIN PGP SIGNATURE-----
+
+iLIEAAEIAB0WIQTIcGrY6+h4aWuXH20a66wSr0td0AUCaxR+lAAKCRAa66wSr0td
+0HMnA/jAGKuEiwR3cKGxDWah3HnSroiY97Ll+e0J9oQ3gmvj8dIQmshEPgpHi3bp
+0BFpbJnn4JDShglcg1wA51+lPSo/0U7vmuOk9IhxXV6jN2UHOPRDeLR55PPGkLff
+bQhnqF3xMwD3KCy5GLLemqsuYPwtpRjv35LRFkqzt4rEMgh7
+=gsso
+-----END PGP SIGNATURE-----"#;
+
     fn test_data() -> Cursor<&'static [u8]> {
         Cursor::new(b"hello herd\n".as_slice())
     }
@@ -531,6 +591,19 @@ SL6WFcNtGG3f6SJZI1wEKSuAxHtTZqETYyIy3e5BLZUGkDMH2w==
             &TEST_KEY_FINGERPRINT,
             &mut test_data(),
             TEST_SIGNATURE_ARMOR,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn short_mpi_signature_verifies() {
+        // C5 end to end: the MPI is 127 bytes, the key is 128;
+        // the verifier left-pads instead of rejecting.
+        verify_detached_signature(
+            SHORT_MPI_KEY_ARMOR,
+            &SHORT_MPI_KEY_FINGERPRINT,
+            &mut Cursor::new(b"hello herd short mpi 35\n".as_slice()),
+            SHORT_MPI_SIGNATURE_ARMOR,
         )
         .unwrap();
     }
@@ -572,6 +645,33 @@ SL6WFcNtGG3f6SJZI1wEKSuAxHtTZqETYyIy3e5BLZUGkDMH2w==
         )
         .unwrap_err();
         assert!(err.contains("does not match the pinned fingerprint"), "{err}");
+    }
+
+    #[test]
+    fn short_signature_is_left_padded_to_the_key_size() {
+        // C5: an MPI one byte short of the modulus pads with a
+        // leading zero; exact size passes through; longer fails.
+        assert_eq!(pad_signature_to_key_size(vec![0x01, 0x02], 4).unwrap(), vec![0, 0, 0x01, 0x02]);
+        assert_eq!(pad_signature_to_key_size(vec![1, 2, 3, 4], 4).unwrap(), vec![1, 2, 3, 4]);
+        assert!(pad_signature_to_key_size(vec![1, 2, 3, 4, 5], 4).is_err());
+    }
+
+    #[test]
+    fn subpacket_critical_bit_is_masked_and_unknown_critical_rejected() {
+        // C16: a critical issuer-fingerprint subpacket (0x80 | 33)
+        // must still match the kind-33 lookup.
+        let mut area = vec![22u8, 0xA1, 0x04];
+        area.extend([0u8; 20]);
+        let parsed = parse_subpackets(&area).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].kind, 33);
+        // An unknown critical subpacket fails closed.
+        let err = parse_subpackets(&[2u8, 0x85, 0x01]).unwrap_err();
+        assert!(err.contains("critical"), "{err}");
+        // The same type non-critical parses and is ignored.
+        let parsed = parse_subpackets(&[2u8, 0x05, 0x01]).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].kind, 5);
     }
 
     #[test]

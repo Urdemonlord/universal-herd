@@ -10,9 +10,11 @@ in spirit: one section per release, grouped by area.
 - New `db.list/install/uninstall/create/drop/connection/backup/restore`
   (protocol 1.9 to 1.10, schema 2 to 3 with one new table
   `db_services`) and `herd db ...` CLI: one instance per type,
-  PostgreSQL 17.12 and MySQL 8.0.46, under
-  `<config>/databases/bin/<type>/<version>/` with data under
-  `<config>/databases/data/<name>/`. Start/stop/logs go through
+  PostgreSQL 17.12 and MySQL 8.0.46. Archive installs keep
+  binaries under `<config>/databases/bin/<type>/<version>/`;
+  macOS/Linux PostgreSQL uses the detected system install, so
+  its binaries stay where the package manager put them. Data
+  lives under `<config>/databases/data/<name>/`. Start/stop/logs go through
   the existing `services.*`; the service name is the type
   (`postgres`, `mysql`).
 - PostgreSQL Windows installs the EDB zip verified against its
