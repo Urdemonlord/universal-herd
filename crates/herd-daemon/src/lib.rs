@@ -7,9 +7,9 @@ use certs::{
 use certs::{leaf_crt_path, leaf_key_path};
 use db::{
     DB_READY_TIMEOUT, DbInstallAction, DbInstalled, autostart_services, connection_info, db_backup,
-    db_create, db_drop, db_ready, db_restore, db_service_def, default_port, install_mysql_archive,
-    install_plan as db_install_plan, install_postgres_archive, install_postgres_system,
-    pinned_version, wait_ready,
+    db_create, db_drop, db_ready, db_restore, db_service_def, db_tools_dir, default_port,
+    install_mysql_archive, install_plan as db_install_plan, install_postgres_archive,
+    install_postgres_system, pinned_version, wait_ready,
 };
 use directories::ProjectDirs;
 use dns::DnsHandle;
@@ -3250,7 +3250,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             for _attempt in 0..db::DB_INSTALL_START_ATTEMPTS {
                 let def = match db_service_def(
                     &db_type,
-                    &installed.binary_dir,
+                    &db_tools_dir(&installed.source, &installed.binary_dir),
                     &installed.data_dir,
                     port,
                 ) {
@@ -3337,7 +3337,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             // before reporting success. A timeout rolls the
             // whole install back (stop, unregister, remove
             // dirs) so a half-installed service never lingers.
-            let ready_bin = installed.binary_dir.clone();
+            let ready_bin = db_tools_dir(&installed.source, &installed.binary_dir);
             let ready_port = port;
             let ready_name = name.clone();
             let ready_type = db_type.clone();
@@ -3458,7 +3458,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(service) => service,
                 Err(message) => return invalid_params(request.id, message),
             };
-            let bin_dir = PathBuf::from(&service.binary_dir);
+            let bin_dir = db_tools_dir(&service.source, &PathBuf::from(&service.binary_dir));
             let port = service.port;
             let db_type_for_task = service.db_type.clone();
             let database_for_task = database.clone();
@@ -3491,7 +3491,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(service) => service,
                 Err(message) => return invalid_params(request.id, message),
             };
-            let bin_dir = PathBuf::from(&service.binary_dir);
+            let bin_dir = db_tools_dir(&service.source, &PathBuf::from(&service.binary_dir));
             let port = service.port;
             let db_type_for_task = service.db_type.clone();
             let database_for_task = database.clone();
@@ -3524,7 +3524,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(service) => service,
                 Err(message) => return invalid_params(request.id, message),
             };
-            let bin_dir = PathBuf::from(&service.binary_dir);
+            let bin_dir = db_tools_dir(&service.source, &PathBuf::from(&service.binary_dir));
             let port = service.port;
             let db_type_for_task = service.db_type.clone();
             let ready =
@@ -3580,7 +3580,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(service) => service,
                 Err(message) => return invalid_params(request.id, message),
             };
-            let bin_dir = PathBuf::from(&service.binary_dir);
+            let bin_dir = db_tools_dir(&service.source, &PathBuf::from(&service.binary_dir));
             let port = service.port;
             let db_type_for_task = service.db_type.clone();
             let database_for_task = database.clone();
@@ -3624,7 +3624,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(service) => service,
                 Err(message) => return invalid_params(request.id, message),
             };
-            let bin_dir = PathBuf::from(&service.binary_dir);
+            let bin_dir = db_tools_dir(&service.source, &PathBuf::from(&service.binary_dir));
             let port = service.port;
             let db_type_for_task = service.db_type.clone();
             let database_for_task = database.clone();

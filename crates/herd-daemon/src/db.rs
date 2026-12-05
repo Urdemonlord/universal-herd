@@ -213,6 +213,18 @@ pub fn db_data_dir(config_dir: &Path, name: &str) -> PathBuf {
     databases_root(config_dir).join("data").join(name)
 }
 
+/// Resolve the directory that holds the database tools from a
+/// stored install record: an archive install stores the version
+/// root (`databases/bin/<type>/<version>`), and the tools live
+/// in `bin/` under it; a system-manager install stores the
+/// tools directory itself. Any other source is treated as an
+/// archive layout: the only stored layout with a `bin/` subdir,
+/// so a wrong guess fails closed (the tool path does not exist)
+/// instead of running a stranger's binary.
+pub fn db_tools_dir(source: &str, binary_dir: &Path) -> PathBuf {
+    if source == SOURCE_SYSTEM_MANAGER { binary_dir.to_path_buf() } else { binary_dir.join("bin") }
+}
+
 // ---------------------------------------------------------------------
 // Validation
 // ---------------------------------------------------------------------
@@ -484,7 +496,9 @@ fn install_postgres_archive_inner(
     })?;
     fs::rename(&extract_tmp, bin_dir)
         .map_err(|e| format!("failed to move binaries into {}: {e}", bin_dir.display()))?;
-    init_postgres(config_dir, bin_dir, data_dir)?;
+    // `bin_dir` is the version root (bin/, lib/, share/); the
+    // tools `init_postgres` runs live in bin/.
+    init_postgres(config_dir, &bin_dir.join("bin"), data_dir)?;
     Ok(DbInstalled {
         name: "postgres".to_string(),
         db_type: "postgres".to_string(),
@@ -678,7 +692,9 @@ fn install_mysql_archive_inner(
     })?;
     fs::rename(&extract_tmp, bin_dir)
         .map_err(|e| format!("failed to move binaries into {}: {e}", bin_dir.display()))?;
-    init_mysql(config_dir, bin_dir, data_dir)?;
+    // `bin_dir` is the version root (bin/, lib/, share/); the
+    // tools `init_mysql` runs live in bin/.
+    init_mysql(config_dir, &bin_dir.join("bin"), data_dir)?;
     Ok(DbInstalled {
         name: "mysql".to_string(),
         db_type: "mysql".to_string(),
@@ -1592,6 +1608,101 @@ mod tests {
             fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
             assert_eq!(probe_binary_version(&script).unwrap(), "17.12");
             let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn db_tools_dir_resolves_both_stored_layouts() {
+        let root = Path::new("/cfg/databases/bin/mysql/8.0.46");
+        assert_eq!(
+            db_tools_dir(SOURCE_MYSQL_ARCHIVE, root),
+            PathBuf::from("/cfg/databases/bin/mysql/8.0.46/bin")
+        );
+        assert_eq!(
+            db_tools_dir(SOURCE_POSTGRES_ARCHIVE, root),
+            PathBuf::from("/cfg/databases/bin/mysql/8.0.46/bin")
+        );
+        let tools = Path::new("/usr/lib/postgresql/17/bin");
+        assert_eq!(db_tools_dir(SOURCE_SYSTEM_MANAGER, tools), tools.to_path_buf());
+    }
+
+    #[test]
+    fn archive_layout_resolves_tools_through_bin() {
+        // Unix only: the fake tools are shell scripts. Builds a
+        // version root exactly as an archive install leaves it
+        // (bin/, lib/, share/ under the root) and proves init,
+        // the service definition, readiness, and the client all
+        // resolve through bin/ — the layout the live MySQL test
+        // caught init missing (it joined `mysqld` onto the root).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+            let root = base.join("8.0.46");
+            let bin = root.join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            let write_shim = |name: &str, body: &str| {
+                let path = bin.join(name);
+                fs::write(&path, body).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            };
+            // mysqld --initialize-insecure --datadir <tmp>
+            // (--user=root is appended as root): create the
+            // datadir it is given.
+            write_shim(
+                "mysqld",
+                "#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in --datadir) mkdir -p \"$2\"; shift 2;; *) shift;; esac; done\n",
+            );
+            write_shim("mysqladmin", "#!/bin/sh\nexit 0\n");
+            write_shim("mysql", "#!/bin/sh\nexit 0\n");
+            write_shim("mysqldump", "#!/bin/sh\nexit 0\n");
+            // initdb -D <tmp> -U root --auth=trust: create the dir.
+            write_shim(
+                "initdb",
+                "#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in -D) mkdir -p \"$2\"; shift 2;; *) shift;; esac; done\n",
+            );
+            write_shim("postgres", "#!/bin/sh\nexit 0\n");
+            write_shim("pg_isready", "#!/bin/sh\nexit 0\n");
+            write_shim("psql", "#!/bin/sh\nexit 0\n");
+            write_shim("pg_dump", "#!/bin/sh\nexit 0\n");
+
+            let config = base.join("config");
+            let mysql_data = base.join("mysql-data");
+            let tools = db_tools_dir(SOURCE_MYSQL_ARCHIVE, &root);
+            assert_eq!(tools, bin);
+            assert!(
+                init_mysql(&config, &root, &mysql_data).is_err(),
+                "init against the version root must fail: mysqld lives in bin/"
+            );
+            init_mysql(&config, &tools, &mysql_data).unwrap();
+            assert!(mysql_data.exists(), "fake mysqld must have created the data dir");
+            let def = db_service_def("mysql", &tools, &mysql_data, 3306).unwrap();
+            assert_eq!(def.command, bin.join("mysqld").to_string_lossy());
+            assert!(db_ready("mysql", &tools, 3306));
+            assert!(
+                run_mysql_client(
+                    &tools,
+                    "mysql",
+                    3306,
+                    &["-e", "SELECT 1"],
+                    Duration::from_secs(5)
+                )
+                .is_ok()
+            );
+
+            let pg_data = base.join("pg-data");
+            let pg_tools = db_tools_dir(SOURCE_POSTGRES_ARCHIVE, &root);
+            assert_eq!(pg_tools, bin);
+            assert!(
+                init_postgres(&config, &root, &pg_data).is_err(),
+                "init against the version root must fail: initdb lives in bin/"
+            );
+            init_postgres(&config, &pg_tools, &pg_data).unwrap();
+            assert!(pg_data.exists(), "fake initdb must have created the data dir");
+            let pg_def = db_service_def("postgres", &pg_tools, &pg_data, 5432).unwrap();
+            assert_eq!(pg_def.command, bin.join("postgres").to_string_lossy());
+            assert!(db_ready("postgres", &pg_tools, 5432));
+            let _ = fs::remove_dir_all(&base);
         }
     }
 }

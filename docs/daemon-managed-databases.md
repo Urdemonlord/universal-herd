@@ -64,6 +64,12 @@ service sama dengan nama database service (`postgres`,
    unregister, hapus bin + data dir), jadi service
    setengah jadi tidak pernah tertinggal.
 
+Layout tersimpan: `binary_dir` adalah version root
+(`databases/bin/<type>/<version>`, tools di `bin/` di dalamnya)
+untuk install arsip; install sistem menyimpan direktori tools
+langsung. Uninstall menghapus version root utuh untuk install
+arsip, bukan `bin/`-nya saja.
+
 ## Kredensial dan keamanan
 
 Login tetap: user `root`, password kosong, loopback saja
