@@ -33,7 +33,7 @@
 use crate::runtimes::{
     SOURCE_NODE_ARCHIVE, SOURCE_PHP_ZIP, SOURCE_SYSTEM_MANAGER, SystemManager, bin_dir_for_install,
     detect_runtimes_in, extract_version, find_program, install_dir, minor_of, path_dirs,
-    runtimes_root,
+    probe_runtime_version, runtimes_root,
 };
 use crate::state::{RuntimeInstall, StateStore};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -1631,18 +1631,26 @@ fn unique_suffix() -> String {
 
 /// Probe an install dir for a working binary of `runtime` and
 /// return the version it reports. Detection reuses the hardened
-/// probe (`detect_runtimes_in`: 5s deadline, process-group kill),
-/// so a corrupt binary cannot hang the install.
+/// probe (`probe_runtime_version`: 5s deadline, process-group
+/// kill, one retry on a transient failure), so a corrupt binary
+/// cannot hang the install.
 fn probe_installed(runtime: &str, source: &str, dir: &Path) -> Result<String, String> {
     let bin_dir = bin_dir_for_install(source, runtime, dir);
-    let found = detect_runtimes_in(std::slice::from_ref(&bin_dir));
-    let info = found.iter().find(|info| info.name == runtime).ok_or_else(|| {
-        format!(
+    match probe_runtime_version(runtime, &bin_dir) {
+        Ok(Some(version)) => Ok(version),
+        // No binary at all: the old message, unchanged.
+        Ok(None) => Err(format!(
             "the installed {runtime} binary at {} did not report a version; the archive may be corrupt",
             bin_dir.display()
-        )
-    })?;
-    Ok(info.version.clone())
+        )),
+        // The binary is there but the probe failed (F13): name the
+        // reason instead of hiding it behind the corrupt-archive
+        // guess, so a transient failure reads as one.
+        Err(error) => Err(format!(
+            "the installed {runtime} binary at {} did not report a version ({error}); the archive may be corrupt",
+            bin_dir.display()
+        )),
+    }
 }
 
 /// A pending archive install (finding #25, PR-B): written to disk
@@ -2031,22 +2039,28 @@ pub fn install_php_windows(
         // provisions composer.phar and upserts the registry
         // row, so reinstalling an existing PHP is the recovery
         // for a missing phar instead of an error. A directory
-        // that probes to another version, or not at all, is
-        // still refused as before.
-        if let Ok(probed) = probe_installed("php", SOURCE_PHP_ZIP, &dir)
-            && probed == full
-        {
-            return Ok(Installed {
-                runtime: "php".to_string(),
-                version: full,
-                path: dir,
-                source: SOURCE_PHP_ZIP,
-            });
+        // that probes to another version is still refused as
+        // before; a directory whose probe fails (F13) reports
+        // the probe error, which names the transient cause and
+        // is retryable, instead of the misleading
+        // "already installed".
+        match probe_installed("php", SOURCE_PHP_ZIP, &dir) {
+            Ok(probed) if probed == full => {
+                return Ok(Installed {
+                    runtime: "php".to_string(),
+                    version: full,
+                    path: dir,
+                    source: SOURCE_PHP_ZIP,
+                });
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "PHP {full} is already installed at {}; run `runtimes.uninstall` first",
+                    dir.display()
+                ));
+            }
+            Err(error) => return Err(error),
         }
-        return Err(format!(
-            "PHP {full} is already installed at {}; run `runtimes.uninstall` first",
-            dir.display()
-        ));
     }
     let root = runtimes_root(config_dir);
     fs::create_dir_all(&root)
@@ -2945,6 +2959,54 @@ mod tests {
         let http = FixtureHttpClient::default();
         let error = install_php_windows(&dir, "8.3.37", &urls, &http).unwrap_err();
         assert!(error.contains("already installed"), "unexpected error: {error}");
+    }
+
+    /// Round 10 (F13): a fake `php` that fails to run must report
+    /// the probe failure, not "already installed". Before the fix
+    /// the probe error was swallowed and the install refused the
+    /// directory as if another version lived there.
+    #[test]
+    #[cfg(unix)]
+    fn install_php_windows_reports_a_failed_probe_instead_of_already_installed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDirGuard::new("php-adopt-probe-fails");
+        let install = install_dir(&dir, "php", "8.3.37");
+        fs::create_dir_all(&install).unwrap();
+        let php = install.join("php");
+        fs::write(&php, "#!/bin/sh\necho \"PHP 8.3.37 (cli)\"\nexit 1\n").unwrap();
+        fs::set_permissions(&php, fs::Permissions::from_mode(0o755)).unwrap();
+        let urls = InstallUrls {
+            php_releases_api: "https://fixtures.invalid/php-api".to_string(),
+            php_downloads: "https://fixtures.invalid/php-dl".to_string(),
+            ..InstallUrls::default()
+        };
+        let http = FixtureHttpClient::default();
+        let error = install_php_windows(&dir, "8.3.37", &urls, &http).unwrap_err();
+        assert!(!error.contains("already installed"), "unexpected error: {error}");
+        assert!(error.contains("did not report a version"), "unexpected error: {error}");
+    }
+
+    /// Round 10 (F13): same as above for a binary that runs fine
+    /// but prints no parseable version.
+    #[test]
+    #[cfg(unix)]
+    fn install_php_windows_reports_an_unparseable_probe_instead_of_already_installed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDirGuard::new("php-adopt-probe-garbage");
+        let install = install_dir(&dir, "php", "8.3.37");
+        fs::create_dir_all(&install).unwrap();
+        let php = install.join("php");
+        fs::write(&php, "#!/bin/sh\necho \"not a version at all\"\n").unwrap();
+        fs::set_permissions(&php, fs::Permissions::from_mode(0o755)).unwrap();
+        let urls = InstallUrls {
+            php_releases_api: "https://fixtures.invalid/php-api".to_string(),
+            php_downloads: "https://fixtures.invalid/php-dl".to_string(),
+            ..InstallUrls::default()
+        };
+        let http = FixtureHttpClient::default();
+        let error = install_php_windows(&dir, "8.3.37", &urls, &http).unwrap_err();
+        assert!(!error.contains("already installed"), "unexpected error: {error}");
+        assert!(error.contains("did not report a version"), "unexpected error: {error}");
     }
 
     #[test]
