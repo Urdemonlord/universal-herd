@@ -5,13 +5,41 @@ in spirit: one section per release, grouped by area.
 
 ## [Unreleased]
 
+### Runtime provisioning (PR #36: serve follow-ups)
+
+- Service names are now escaped injectively (F2b): `-` -> `--`,
+  `.` -> `-0`, so `foo.bar.test` and `foo-bar.test` no longer
+  collapse to the same service name. Migration, one time: every
+  served project's service name changes (e.g. `php-myapp-test`
+  becomes `php-myapp-0test`), so a project served before this
+  change must be served again; the old definition is not removed
+  automatically, because the daemon cannot tell an old php
+  service for that project from a user-made service.
+- `projects.serve` now synthesizes a router per project at
+  `<config_dir>/routers/<service-name>.php` (F4a): a file that
+  exists under the docroot is served directly (`return false`),
+  everything else falls through to `<docroot>/index.php`, with a
+  traversal guard (`realpath` + docroot prefix check). The file
+  is written on serve and removed on unserve and on failed serve
+  (rollback). Without `index.php` in the docroot there is no
+  router, as before. Protocol stays 1.9: no new method or field.
+- Pin resolution is now one shared function for `runtimes.which`
+  and `projects.serve` (G4a): the walk stops at the nearest
+  known project (a directory listed by `known_projects_in`) and
+  uses only that project's exact pin. A subdirectory inherits
+  its project's pin; a nested known project is independent and
+  never inherits its parent's pin. `runtimes.which` previously
+  walked past a nested project to the parent's pin while serve
+  used the exact pin only, so the two disagreed.
+
 ### Runtime provisioning (PR-C)
 
 - New `projects.serve` / `projects.unserve`: serve one site with
   `php -S`, using the PHP binary the project resolves to (pin,
   then global default, then system, design section 4.4). The
-  daemon synthesizes a service named `php-<domain>` (dots
-  sanitized, since service names allow only `a-z`, `0-9`, `-`)
+  daemon synthesizes a service named `php-<domain>` (the
+  domain escaped since PR #36 F2b, since service names allow
+  only `a-z`, `0-9`, `-`)
   with kind `php`, starts it through the supervisor, and returns
   the domain, `http://<domain>` URL, port, runtime, and version.
   The proxy already routes a running service by project workdir,
@@ -19,7 +47,8 @@ in spirit: one section per release, grouped by area.
   `"serving": {"port": N} | null` per project, derived from
   running services. `herd projects serve <path>` /
   `herd projects unserve <path>` are the CLI for them.
-  Protocol 1.8 to 1.9.
+  Protocol 1.8 to 1.9. (PR #36 changes the name escaping and
+  the router: see the PR #36 section above.)
 - New `herd php` / `herd composer`: run the PHP binary (or
   Composer) the current project resolves to, passing arguments
   through verbatim and exiting with the child's exit code.
@@ -32,9 +61,10 @@ in spirit: one section per release, grouped by area.
 - `php -S` is single-threaded and development-only: the serve
   response says so in a `note` field, and concurrent requests
   queue. Docroot is the first of `public`, then the project
-  root, holding `index.php`; that file doubles as the router
-  script when present (a Laravel `public/index.php` front
-  controller is passed as the router script). Serve refuses a project pinned to another
+  root, holding `index.php`; a synthesized router is written
+  for the project when `index.php` exists (PR #36 F4a; before
+  that, the file itself was passed as the router script, which
+  routed static assets through the front controller). Serve refuses a project pinned to another
   runtime instead of silently serving it with PHP, refuses a
   project with no domain, and refuses a second serve while one
   is running; a failed serve removes the definition it created,
@@ -48,13 +78,12 @@ in spirit: one section per release, grouped by area.
   6.3). Not in this PR:
   desktop pin UI, auto-start, per-version php.ini, disk size
   in `runtimes.list`, managed databases.
-- Known limitation: static assets under the docroot are routed
-  through the front controller (`php -S` runs the router script
-  for every request, and a Laravel `public/index.php` never
-  returns `false` to let the file be served as-is), so a request
-  for a static file is handled by `index.php` instead of being
-  served directly. A synthesized router is a design decision
-  still open.
+- Known limitation (fixed by PR #36 F4a, see above): static
+  assets under the docroot were routed through the front
+  controller (`php -S` runs the router script for every request,
+  and a Laravel `public/index.php` never returns `false` to let
+  the file be served as-is), so a request for a static file was
+  handled by `index.php` instead of being served directly.
 
 ### Runtime provisioning (PR-B)
 

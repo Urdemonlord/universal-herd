@@ -350,8 +350,13 @@ async fn serve_routes_through_proxy_and_unserve_falls_back() {
         .cloned()
         .unwrap_or_else(|| panic!("no route for myapp.test: {routes}"));
     assert_eq!(route["target"], "proxy");
-    assert_eq!(route["service"], "php-myapp-test");
+    assert_eq!(route["service"], "php-myapp-0test");
     assert_eq!(route["port"], serve_port);
+
+    // The synthesized router (PR #36 F4a) lives in the config
+    // dir, not in the project.
+    let router = config_dir.join("routers").join("php-myapp-0test.php");
+    assert!(router.is_file(), "serve must write the synthesized router");
 
     // Start the proxy and prove a real HTTP request reaches the
     // fake php through it.
@@ -372,6 +377,7 @@ async fn serve_routes_through_proxy_and_unserve_falls_back() {
     // the route falls back to the placeholder (no index.html).
     let unserved = client.ok("projects.unserve", json!({"path": web})).await;
     assert_eq!(unserved["serving"], false);
+    assert!(!router.exists(), "unserve must remove the synthesized router");
     let routes = client.ok("proxy.routes", json!({})).await;
     let route = routes["routes"]
         .as_array()

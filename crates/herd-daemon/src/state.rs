@@ -140,7 +140,7 @@ pub struct RuntimeDefault {
 
 /// A per-project runtime pin (G2): one project locked to one
 /// installed runtime version. `path` is the canonical project dir.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimePin {
     pub path: String,
     pub runtime: String,

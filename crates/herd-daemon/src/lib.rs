@@ -332,16 +332,32 @@ async fn detect_runtimes_companions(state: &DaemonState) -> Vec<RuntimeInfo> {
         .unwrap_or_default()
 }
 
-/// The pin for a path, or for the nearest ancestor that has
-/// one: `herd php` runs from anywhere inside a project (often a
-/// subdirectory like `public`), and the containing project's pin
-/// is the one that applies. Exact path first, then ancestors,
-/// nearest wins.
-fn pin_for_path_or_ancestor(pins: &[RuntimePin], path: &Path) -> Option<RuntimePin> {
+/// The pin for a path, decided by the nearest known project
+/// on the path (PR #36 G4a). `known_paths` is the list of
+/// project directories from `known_projects_in` (parked
+/// marker-bearing dirs plus linked projects, the same "known"
+/// that `projects.set_runtime` and `projects.serve` enforce):
+/// the walk stops at the first ancestor that is a known project
+/// and returns that project's exact pin (or `None` when it has
+/// none). A subdirectory of a project inherits that project's
+/// pin; a nested known project is independent, so it never
+/// inherits its parent's pin; a pin whose path is not a known
+/// project (unlinked after pinning) is ignored. When no known
+/// project is on the path there is no pin, and resolution falls
+/// through to the default and the system version. This single
+/// function serves both `runtimes.which` and `projects.serve`,
+/// so the two can never diverge again (the old
+/// `pin_for_path_or_ancestor` walked past a nested project to
+/// the parent's pin, while serve used the exact pin only).
+fn pin_for_nearest_project(
+    pins: &[RuntimePin],
+    known_paths: &[PathBuf],
+    path: &Path,
+) -> Option<RuntimePin> {
     let mut current = Some(path);
     while let Some(dir) = current {
-        if let Some(pin) = pins.iter().find(|pin| pin.path == path_string(dir)) {
-            return Some(pin.clone());
+        if known_paths.iter().any(|known| same_project(known, dir)) {
+            return pins.iter().find(|pin| same_project(Path::new(&pin.path), dir)).cloned();
         }
         current = dir.parent();
     }
@@ -820,17 +836,126 @@ fn php_router(docroot: &Path) -> Option<PathBuf> {
     router.is_file().then_some(router)
 }
 
+/// Escape a path for embedding in a PHP single-quoted string:
+/// backslash first (so an existing `\` does not eat the escape
+/// added for a quote), then the quote itself.
+fn php_escape_single_quoted(path: &str) -> String {
+    path.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+/// The synthesized `php -S` router for a project (PR #36 F4a):
+/// a file that exists under the docroot is served directly by
+/// `php -S` (`return false`), everything else falls through to
+/// the front controller. The docroot is embedded at synthesis
+/// time, escaped for a PHP single-quoted string. `realpath`
+/// resolves symlinks and `..`, and the prefix check keeps the
+/// candidate inside the docroot, so a request path cannot escape
+/// it. Written under `<config_dir>/routers/`, never in the user's
+/// repo, and only when `<docroot>/index.php` exists: without a
+/// front controller `php -S` already serves statics directly, so
+/// no router is needed.
+fn synthesized_router_php(docroot: &Path, domain: &str) -> String {
+    let docroot = php_escape_single_quoted(&docroot.to_string_lossy());
+    format!(
+        r#"<?php
+// Synthesized by Universal Herd `projects.serve` for {domain}.
+// Serves files that exist under the docroot directly; everything
+// else falls through to the front controller. Do not edit: this
+// file is regenerated on every serve and removed on unserve.
+$docroot = '{docroot}';
+$request_path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
+$real_docroot = realpath($docroot);
+$candidate = $real_docroot === false ? false : realpath($real_docroot . $request_path);
+if ($candidate !== false && is_file($candidate) && str_starts_with($candidate, $real_docroot . DIRECTORY_SEPARATOR)) {{
+    return false;
+}}
+require $docroot . '/index.php';
+"#,
+    )
+}
+
+/// Where a project's synthesized router lives:
+/// `<config_dir>/routers/<service-name>.php`. The service name
+/// is unique per serve and filename-safe on every OS.
+fn synthesized_router_path(config_dir: &Path, service_name: &str) -> PathBuf {
+    config_dir.join("routers").join(format!("{service_name}.php"))
+}
+
+/// Write (or overwrite, idempotently) a project's synthesized
+/// router and return its path. The content does not depend on
+/// the port, so one write per serve attempt is enough.
+fn write_synthesized_router(
+    config_dir: &Path,
+    service_name: &str,
+    docroot: &Path,
+    domain: &str,
+) -> std::io::Result<PathBuf> {
+    let path = synthesized_router_path(config_dir, service_name);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, synthesized_router_php(docroot, domain))?;
+    Ok(path)
+}
+
+/// Remove a project's synthesized router. Best-effort by
+/// design: a missing file (a pre-F4a serve never wrote one) is
+/// fine, and an orphaned file is inert because nothing
+/// references it once the service definition is gone.
+fn remove_synthesized_router(config_dir: &Path, service_name: &str) -> std::io::Result<()> {
+    match std::fs::remove_file(synthesized_router_path(config_dir, service_name)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Encode a domain into the suffix of a service name. `-`
+/// maps to `--` and `.` maps to `-0`; every other character
+/// (alphabet `[a-z0-9]` per `normalize_domain`) maps to itself.
+/// This is a prefix code, so it is injective: `foo.bar.test`
+/// and `foo-bar.test` encode differently (`foo-0bar-0test` vs
+/// `foo--bar-0test`), where the old dot-to-dash sanitizing
+/// collapsed both to `foo-bar-test` (round 1 PR #35 F2). The
+/// first and last domain characters are always `[a-z0-9]`, so
+/// the encoded suffix never starts or ends with `-`, and the
+/// output alphabet `[a-z0-9-]` passes `validate_service_name`.
+/// There is no production decode: `serving` is derived from
+/// workdir, not from the name, and `unserve` finds the service
+/// by workdir; decode is only a test helper proving the
+/// encoding is reversible.
+fn encode_service_domain(domain: &str) -> String {
+    let mut encoded = String::with_capacity(domain.len());
+    for c in domain.chars() {
+        match c {
+            '-' => encoded.push_str("--"),
+            '.' => encoded.push_str("-0"),
+            _ => encoded.push(c),
+        }
+    }
+    encoded
+}
+
 /// Service name for a served project: `php-<domain>` (design
-/// section 3.3), with dots sanitized because service names
+/// section 3.3), with the domain escaped because service names
 /// allow only `a-z, 0-9, '-'` (state.rs `validate_service_name`).
 fn php_service_name(domain: &str) -> String {
-    format!("php-{}", domain.replace('.', "-"))
+    format!("php-{}", encode_service_domain(domain))
 }
 
 /// Synthesize the `php -S` service definition for a project
 /// (design section 3.3): the absolute php binary, a loopback
-/// address, the docroot, and the router when one exists.
-fn php_service_def(project: &Path, domain: &str, binary: &Path, port: u16) -> ServiceDef {
+/// address, the docroot, and the router when one exists. The
+/// router is the synthesized one from `write_synthesized_router`
+/// (PR #36 F4a), passed in by the caller, which decides whether
+/// a front controller exists at all.
+fn php_service_def(
+    project: &Path,
+    domain: &str,
+    binary: &Path,
+    port: u16,
+    router: Option<&Path>,
+) -> ServiceDef {
     let docroot = php_docroot(project);
     let mut args = vec![
         "-S".to_string(),
@@ -838,7 +963,7 @@ fn php_service_def(project: &Path, domain: &str, binary: &Path, port: u16) -> Se
         "-t".to_string(),
         docroot.to_string_lossy().into_owned(),
     ];
-    if let Some(router) = php_router(&docroot) {
+    if let Some(router) = router {
         args.push(router.to_string_lossy().into_owned());
     }
     ServiceDef {
@@ -1710,10 +1835,16 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             // to the default and the system version.
             let (installs, defaults, pin) = {
                 let store = state.store.read().await;
+                // The same known-project list `projects.serve`
+                // uses, so the pin walk stops at the same project
+                // in both places (PR #36 G4a).
+                let known = known_projects(&store, KNOWN_SCAN_DEPTH);
+                let known_paths: Vec<PathBuf> =
+                    known.iter().map(|(project, _, _)| project.path.clone()).collect();
                 (
                     store.state.runtime_installs.clone(),
                     store.state.runtime_defaults.clone(),
-                    pin_for_path_or_ancestor(&store.state.runtime_pins, &path),
+                    pin_for_nearest_project(&store.state.runtime_pins, &known_paths, &path),
                 )
             };
             // PATH-only: the system step (§4.4 step 4) must see
@@ -1884,7 +2015,9 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                         ),
                     );
                 };
-                let pin = store.runtime_pin(&path_string(&path)).cloned();
+                let known_paths: Vec<PathBuf> =
+                    found.iter().map(|(project, _, _)| project.path.clone()).collect();
+                let pin = pin_for_nearest_project(&store.state.runtime_pins, &known_paths, &path);
                 (domain, pin)
             };
             // A pin to another runtime is not silently ignored:
@@ -1953,7 +2086,29 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                         );
                     }
                 };
-                let def = php_service_def(&path, &domain, &resolved.binary, port);
+                // The synthesized router (PR #36 F4a): only
+                // when a front controller exists; without one
+                // `php -S` serves statics directly and no router
+                // is needed. Written once per attempt, so a retry
+                // rewrites the same deterministic content.
+                let docroot = php_docroot(&path);
+                let router = match php_router(&docroot) {
+                    Some(_) => {
+                        match write_synthesized_router(state.config_dir(), &name, &docroot, &domain)
+                        {
+                            Ok(path) => Some(path),
+                            Err(error) => {
+                                return internal_error(
+                                    request.id,
+                                    format!("cannot write the synthesized router: {error}"),
+                                );
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                let def =
+                    php_service_def(&path, &domain, &resolved.binary, port, router.as_deref());
                 // Add + start under the store write lock (lock
                 // order: store, then supervisor, as in
                 // `services.start`), so a concurrent serve sees
@@ -2007,9 +2162,25 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                             Err(message) => {
                                 // Roll the definition back so a
                                 // failed serve leaves nothing
-                                // behind to trap the next attempt.
+                                // behind to trap the next attempt,
+                                // and remove the synthesized
+                                // router written for this attempt
+                                // for the same reason.
                                 let rollback = store.apply(|s| s.remove_service(&name));
-                                Err((message, rollback.err().map(|error| error.to_string())))
+                                let mut rollback_error =
+                                    rollback.err().map(|error| error.to_string());
+                                if router.is_some()
+                                    && let Err(error) =
+                                        remove_synthesized_router(state.config_dir(), &name)
+                                {
+                                    let text =
+                                        format!("could not remove the synthesized router: {error}");
+                                    rollback_error = Some(match rollback_error {
+                                        Some(existing) => format!("{existing}; {text}"),
+                                        None => text,
+                                    });
+                                }
+                                Err((message, rollback_error))
                             }
                         },
                         Err(error) => return state_error(request.id, error),
@@ -2087,6 +2258,10 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 if let Err(error) = store.apply(|s| s.remove_service(name)) {
                     return state_error(request.id, error);
                 }
+                // Best-effort: a pre-F4a serve never wrote a
+                // router file, and an orphaned one is inert
+                // once the definition is gone.
+                let _ = remove_synthesized_router(state.config_dir(), name);
             }
             Response::success(request.id, json!({"path": path, "serving": false}))
         }
@@ -3810,9 +3985,157 @@ mod tests {
         assert_eq!(php_router(&project), None);
     }
 
+    /// Inverse of `encode_service_domain`, test-only proof that
+    /// the encoding is reversible. No production code needs it:
+    /// `serving` is derived from workdir, not from the name.
+    fn decode_service_domain(encoded: &str) -> String {
+        let mut out = String::with_capacity(encoded.len());
+        let mut chars = encoded.chars();
+        while let Some(c) = chars.next() {
+            if c == '-' {
+                match chars.next() {
+                    Some('-') => out.push('-'),
+                    Some('0') => out.push('.'),
+                    _ => panic!("invalid escape in service name {encoded:?}"),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
     #[test]
-    fn php_service_name_sanitizes_dots() {
-        assert_eq!(php_service_name("myapp.test"), "php-myapp-test");
+    fn php_service_name_escapes_dots_and_dashes() {
+        assert_eq!(php_service_name("myapp.test"), "php-myapp-0test");
+        assert_eq!(php_service_name("foo-bar.test"), "php-foo--bar-0test");
+    }
+
+    #[test]
+    fn php_service_name_is_injective_for_collision_pair() {
+        // Round 1 PR #35 F2: these two domains collided under
+        // dot-to-dash sanitizing.
+        assert_ne!(php_service_name("foo.bar.test"), php_service_name("foo-bar.test"));
+        assert_eq!(php_service_name("foo.bar.test"), "php-foo-0bar-0test");
+        assert_eq!(php_service_name("foo-bar.test"), "php-foo--bar-0test");
+    }
+
+    #[test]
+    fn encode_service_domain_round_trips() {
+        for domain in ["myapp.test", "foo.bar.test", "foo-bar.test", "a-b.c-d.test", "x.test"] {
+            let encoded = encode_service_domain(domain);
+            assert_eq!(decode_service_domain(&encoded), domain, "{domain} -> {encoded}");
+            assert!(validate_service_name(&format!("php-{encoded}")).is_ok(), "{encoded}");
+        }
+    }
+
+    fn test_pin(path: &str, version: &str) -> RuntimePin {
+        RuntimePin {
+            path: path.to_string(),
+            runtime: "php".to_string(),
+            version: Some(version.to_string()),
+        }
+    }
+
+    #[test]
+    fn nearest_project_pin_stops_at_nested_project_without_pin() {
+        // PR #36 G4a: a nested known project without its own pin
+        // gets the default, not the parent's pin.
+        let pins = vec![test_pin("/sites/parent", "8.3.12")];
+        let known: Vec<PathBuf> = vec!["/sites/parent".into(), "/sites/parent/nested".into()];
+        assert_eq!(pin_for_nearest_project(&pins, &known, Path::new("/sites/parent/nested")), None);
+        assert_eq!(
+            pin_for_nearest_project(&pins, &known, Path::new("/sites/parent/nested/public")),
+            None
+        );
+    }
+
+    #[test]
+    fn nearest_project_pin_inherits_for_subdirectories() {
+        let pins = vec![test_pin("/sites/parent", "8.3.12")];
+        let known: Vec<PathBuf> = vec!["/sites/parent".into()];
+        let pin = pin_for_nearest_project(&pins, &known, Path::new("/sites/parent/public"));
+        assert_eq!(pin.and_then(|p| p.version), Some("8.3.12".to_string()));
+    }
+
+    #[test]
+    fn nearest_project_pin_prefers_nested_projects_own_pin() {
+        let pins =
+            vec![test_pin("/sites/parent", "8.3.12"), test_pin("/sites/parent/nested", "8.4.0")];
+        let known: Vec<PathBuf> = vec!["/sites/parent".into(), "/sites/parent/nested".into()];
+        let pin = pin_for_nearest_project(&pins, &known, Path::new("/sites/parent/nested"));
+        assert_eq!(pin.and_then(|p| p.version), Some("8.4.0".to_string()));
+    }
+
+    #[test]
+    fn nearest_project_pin_is_none_without_a_known_ancestor() {
+        let pins = vec![test_pin("/sites/parent", "8.3.12")];
+        let known: Vec<PathBuf> = vec!["/sites/parent".into()];
+        assert_eq!(pin_for_nearest_project(&pins, &known, Path::new("/sites/other")), None);
+    }
+
+    #[test]
+    fn nearest_project_pin_ignores_pins_on_unknown_paths() {
+        // A pin whose path is not a known project (the project
+        // was unlinked after pinning) does not leak into its
+        // children: the walk stops only at known projects.
+        let pins = vec![test_pin("/sites/gone", "8.3.12")];
+        let known: Vec<PathBuf> = vec![];
+        assert_eq!(pin_for_nearest_project(&pins, &known, Path::new("/sites/gone/sub")), None);
+    }
+
+    #[test]
+    fn synthesized_router_serves_existing_files_and_falls_through() {
+        let docroot = Path::new("/srv/myapp/public");
+        let content = synthesized_router_php(docroot, "myapp.test");
+        assert!(content.contains("$docroot = '/srv/myapp/public';"), "{content}");
+        assert!(content.contains("return false;"), "{content}");
+        assert!(content.contains("require $docroot . '/index.php';"), "{content}");
+        assert!(
+            content.contains("str_starts_with($candidate, $real_docroot . DIRECTORY_SEPARATOR)"),
+            "{content}"
+        );
+        assert!(content.contains("myapp.test"), "{content}");
+    }
+
+    #[test]
+    fn synthesized_router_escapes_docroot_for_single_quotes() {
+        // A docroot with a quote and a backslash must not break
+        // out of the PHP string literal.
+        let docroot = Path::new("/srv/o'brien\\app/public");
+        let content = synthesized_router_php(docroot, "myapp.test");
+        assert!(content.contains("$docroot = '/srv/o\\'brien\\\\app/public';"), "{content}");
+    }
+
+    #[test]
+    fn synthesized_router_path_is_deterministic_per_service() {
+        let config = Path::new("/cfg");
+        assert_eq!(
+            synthesized_router_path(config, "php-myapp-0test"),
+            PathBuf::from("/cfg/routers/php-myapp-0test.php")
+        );
+    }
+
+    #[test]
+    fn write_and_remove_synthesized_router_round_trip() {
+        let guard = TempDirGuard::new("herd-router");
+        let config = guard.path();
+        let docroot = Path::new("/srv/myapp/public");
+        let path =
+            write_synthesized_router(config, "php-myapp-0test", docroot, "myapp.test").unwrap();
+        assert_eq!(path, synthesized_router_path(config, "php-myapp-0test"));
+        assert!(path.is_file());
+        assert!(fs::read_to_string(&path).unwrap().contains("/srv/myapp/public"));
+        // Overwriting is idempotent: a second serve writes the
+        // same content.
+        let path2 =
+            write_synthesized_router(config, "php-myapp-0test", docroot, "myapp.test").unwrap();
+        assert_eq!(path, path2);
+        remove_synthesized_router(config, "php-myapp-0test").unwrap();
+        assert!(!path.exists());
+        // Removing again is fine (idempotent): a pre-F4a serve
+        // never wrote a router file.
+        remove_synthesized_router(config, "php-myapp-0test").unwrap();
     }
 
     #[test]
@@ -3821,8 +4144,10 @@ mod tests {
         let project = guard.path().join("app");
         fs::create_dir_all(project.join("public")).unwrap();
         fs::write(project.join("public").join("index.php"), "<?php echo 1;").unwrap();
-        let def = php_service_def(&project, "myapp.test", Path::new("/usr/bin/php"), 8123);
-        assert_eq!(def.name, "php-myapp-test");
+        let router = synthesized_router_path(guard.path(), "php-myapp-0test");
+        let def =
+            php_service_def(&project, "myapp.test", Path::new("/usr/bin/php"), 8123, Some(&router));
+        assert_eq!(def.name, "php-myapp-0test");
         assert_eq!(def.command, "/usr/bin/php");
         assert_eq!(def.port, Some(8123));
         assert_eq!(def.workdir.as_deref(), Some(project.to_str().unwrap()));
@@ -3834,7 +4159,7 @@ mod tests {
                 "127.0.0.1:8123".to_string(),
                 "-t".to_string(),
                 project.join("public").to_string_lossy().into_owned(),
-                project.join("public").join("index.php").to_string_lossy().into_owned(),
+                router.to_string_lossy().into_owned(),
             ]
         );
     }
@@ -3844,7 +4169,7 @@ mod tests {
         let guard = TempDirGuard::new("herd-php-def-norouter");
         let project = guard.path().join("app");
         fs::create_dir_all(&project).unwrap();
-        let def = php_service_def(&project, "myapp.test", Path::new("/usr/bin/php"), 8123);
+        let def = php_service_def(&project, "myapp.test", Path::new("/usr/bin/php"), 8123, None);
         assert_eq!(
             def.args,
             vec![
@@ -3997,7 +4322,7 @@ http.server.HTTPServer((host, int(port)), Handler).serve_forever()
             .as_array()
             .unwrap()
             .iter()
-            .find(|service| service["name"] == "php-myapp-test")
+            .find(|service| service["name"] == "php-myapp-0test")
             .expect("serve must create the php service");
         assert_eq!(def["kind"], "php");
         assert_eq!(def["status"], "running");
@@ -4007,7 +4332,16 @@ http.server.HTTPServer((host, int(port)), Handler).serve_forever()
         assert_eq!(args[1], format!("127.0.0.1:{port}"));
         assert_eq!(args[2], "-t");
         assert_eq!(args[3].as_str(), Some(web.join("public").to_str().unwrap()));
-        assert_eq!(args[4].as_str(), Some(web.join("public").join("index.php").to_str().unwrap()));
+        // The router is the synthesized one in the config dir
+        // (PR #36 F4a), not `index.php` itself.
+        let router = synthesized_router_path(&config_dir, "php-myapp-0test");
+        assert_eq!(
+            fs::canonicalize(args[4].as_str().unwrap()).unwrap(),
+            fs::canonicalize(&router).unwrap()
+        );
+        let router_content = fs::read_to_string(&router).unwrap();
+        assert!(router_content.contains(web.join("public").to_str().unwrap()), "{router_content}");
+        assert!(router_content.contains("return false;"), "{router_content}");
 
         // projects.list reports the serving port.
         let listed = dispatch_result(&state, "projects.list", json!({})).await.unwrap();
@@ -4029,9 +4363,11 @@ http.server.HTTPServer((host, int(port)), Handler).serve_forever()
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|service| service["name"] == "php-myapp-test"),
+                .any(|service| service["name"] == "php-myapp-0test"),
             "unserve must remove the synthesized service"
         );
+        // Unserve also removes the synthesized router file.
+        assert!(!router.exists(), "unserve must remove the synthesized router");
         let listed = dispatch_result(&state, "projects.list", json!({})).await.unwrap();
         let project = listed["projects"]
             .as_array()

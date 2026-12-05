@@ -33,15 +33,21 @@ yang berjalan, bukan field state baru.
 3. PHP di-resolve mengikuti §4.4 (pin php -> default php ->
    sistem php), pola yang sama dengan `runtimes.which`:
    deteksi PATH-only + companion, resolve di blocking thread.
-   Bila tidak ada PHP, error resolver sendiri yang menyebut
-   `runtimes.install`.
+   Pin diputuskan oleh proyek terdekat yang dikenal
+   (`pin_for_nearest_project`, PR #36 G4a): walk berhenti di
+   proyek dikenal pertama di atas path dan memakai pin
+   exact-nya, jadi serve dan `which` tidak pernah divergen
+   lagi. Bila tidak ada PHP, error resolver sendiri yang
+   menyebut `runtimes.install`.
 4. Daemon mensintesis `ServiceDef` kind `"php"` bernama
-   `php-<domain>` (titik disanitasi jadi `-`, karena nama
-   service hanya mengizinkan `a-z, 0-9, '-'`), lalu
-   `add_service` + `Supervisor::start`. Bila start gagal,
-   definisi dihapus lagi supaya serve yang gagal tidak
-   meninggalkan definisi mati. Serve kedua selagi berjalan
-   ditolak ("already serving", beserta portnya).
+   `php-<domain>` dengan domain di-escape (PR #36 F2b: `-` ->
+   `--`, `.` -> `-0`, supaya injektif; nama service hanya
+   mengizinkan `a-z, 0-9, '-'`), lalu `add_service` +
+   `Supervisor::start`. Bila start gagal, definisi dihapus
+   lagi supaya serve yang gagal tidak meninggalkan definisi
+   mati, begitu pula router sintesis yang ditulis untuk
+   percobaan itu. Serve kedua selagi berjalan ditolak
+   ("already serving", beserta portnya).
 5. Port dialokasi dengan bind 127.0.0.1:0 lalu dilepas; bila
    start gagal, ulangi dengan port baru, maks 3 percobaan
    total, lalu kembalikan error terakhir (desain §6.1; TOCTOU
@@ -55,23 +61,27 @@ supervisor, seperti `services.start`).
 ### Docroot dan router
 
 Docroot = kandidat pertama yang berisi `index.php` di antara
-`public` lalu root proyek. Router = `<docroot>/index.php`
-bila ada, jadi front controller Laravel
-(`public/index.php`) jalan; bila tidak ada `index.php` di
-mana pun, docroot = root proyek dan tanpa argumen router.
+`public` lalu root proyek. Router = router sintesis per
+proyek di `<config_dir>/routers/<service-name>.php` (PR #36
+F4a), ditulis saat serve dan dihapus saat unserve (dan saat
+serve gagal): file yang ada di docroot dikembalikan langsung
+(`return false`), sisanya ke `<docroot>/index.php`, dengan
+guard traversal (`realpath` + cek prefix docroot). Bila
+tidak ada `index.php` di mana pun, docroot = root proyek dan
+tanpa argumen router (statis dilayani langsung oleh `php -S`
+sendiri).
 
 Argumen service: `["-S", "127.0.0.1:<port>", "-t",
-<docroot>]` + router bila ada. Command = path absolut
-binary PHP hasil resolve.
+<docroot>]` + router sintesis bila ada. Command = path
+absolut binary PHP hasil resolve.
 
-Batasan: `php -S` menjalankan router untuk setiap request,
-termasuk aset statis; router harus mengembalikan `false`
-supaya file dilayani apa adanya, dan `public/index.php`
-Laravel tidak pernah mengembalikan `false`. Jadi request ke
-aset statis di docroot (mis. `/css/app.css`) ditangani front
-controller, bukan dilayani langsung sebagai file. Router
-sintesis ala `server.php` Laravel adalah keputusan desain
-yang masih terbuka, bukan bagian PR ini.
+Alasan router sintesis: `php -S` menjalankan router untuk
+setiap request, termasuk aset statis; router harus
+mengembalikan `false` supaya file dilayani apa adanya, dan
+`public/index.php` Laravel tidak pernah mengembalikan
+`false`. Dengan `index.php` sebagai router, request ke aset
+statis di docroot (mis. `/css/app.css`) ditangani front
+controller, bukan dilayani langsung sebagai file.
 
 ### Rute
 
@@ -96,8 +106,10 @@ bukan domain: domain tidak bisa diturunkan untuk proyek
 parked yang direktorinya sudah dihapus, dan satu proyek
 yang di-link dua kali bisa punya dua definisi serve.
 Setiap definisi yang cocok dihentikan (bila berjalan) dan
-dihapus. Bila tidak ada yang cocok, tetap berhasil dengan
-`{"serving": false}` (idempotent).
+dihapus, beserta file router sintesisnya (best-effort: serve
+pra-F4a tidak pernah menulis file router). Bila tidak ada
+yang cocok, tetap berhasil dengan `{"serving": false}`
+(idempotent).
 
 ## `herd php` / `herd composer`
 

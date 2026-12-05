@@ -15,7 +15,7 @@
 //! when `HERD_LIVE_DOWNLOAD=1` is set.
 
 #[cfg(unix)]
-use herd_daemon::state::{RuntimeDefault, RuntimeInstall, StateStore};
+use herd_daemon::state::{RuntimeDefault, RuntimeInstall, RuntimePin, StateStore};
 use herd_daemon::{DaemonState, serve};
 use herd_protocol::{Request, Response};
 use serde_json::{Value, json};
@@ -915,4 +915,152 @@ fn live_composer_phar_download_and_verify() {
     let placed_again = ensure_composer_phar(&config_dir, &urls, &http).unwrap();
     assert_eq!(placed_again, placed);
     assert_eq!(fs::metadata(&placed).unwrap().modified().unwrap(), before);
+}
+
+/// A fake installed PHP: a `<dir>/php` Python script (the
+/// `php-zip` layout: the binary sits directly in the install
+/// dir, `binary_path_for_install`) that answers `--version` with
+/// the given version and mimics `php -S` by binding the
+/// requested loopback address. No-lookup server (PR #35 round 6:
+/// plain `http.server.HTTPServer` stalls on macOS CI).
+#[cfg(unix)]
+fn seed_fake_php_install(config_dir: &std::path::Path, version: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = config_dir.join("runtimes").join("php").join(version);
+    fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("php");
+    let content = format!(
+        r#"#!/usr/bin/env python3
+import http.server
+import socketserver
+import sys
+
+if "--version" in sys.argv:
+    print("PHP {version} (cli) (built: Dec  3 2026 00:00:00) (NTS)")
+    sys.exit(0)
+
+addr = sys.argv[sys.argv.index("-S") + 1]
+host, port = addr.rsplit(":", 1)
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"fake-php-ok"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+class NoLookupHTTPServer(http.server.HTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
+
+NoLookupHTTPServer((host, int(port)), Handler).serve_forever()
+"#
+    );
+    fs::write(&script, content).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut store = StateStore::load(config_dir).unwrap();
+    store
+        .apply(|s| {
+            s.set_runtime_install(RuntimeInstall {
+                runtime: "php".to_string(),
+                version: version.to_string(),
+                path: dir.to_string_lossy().into_owned(),
+                source: "php-zip".to_string(),
+                installed_at: 1_700_000_000,
+            })
+        })
+        .unwrap();
+}
+
+/// PR #36 G4a: `runtimes.which` and `projects.serve` agree on
+/// the pin for a nested known project without its own pin (the
+/// default, not the parent's pin), for a subdirectory (the
+/// parent's pin), and for a nested project with its own pin.
+#[tokio::test]
+#[cfg(unix)]
+async fn serve_and_which_agree_on_nearest_project_pin() {
+    let dir_guard = TempDirGuard::new("herd-serve-which-pin-test");
+    let base = dir_guard.path().clone();
+    let config_dir = base.join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    seed_fake_php_install(&config_dir, "8.3.12");
+    seed_fake_php_install(&config_dir, "8.4.0");
+    seed_fake_php_install(&config_dir, "8.5.0");
+
+    let parent = base.join("parent");
+    fs::create_dir_all(parent.join("public")).unwrap();
+    fs::write(parent.join("composer.json"), "{}").unwrap();
+    fs::write(parent.join("public").join("index.php"), "<?php echo 'hi';").unwrap();
+    let nested = parent.join("nested");
+    fs::create_dir_all(nested.join("public")).unwrap();
+    fs::write(nested.join("composer.json"), "{}").unwrap();
+    fs::write(nested.join("public").join("index.php"), "<?php echo 'hi';").unwrap();
+
+    // The parent pin is written as a row, not through
+    // `projects.set_runtime`: that method validates the version
+    // against detection, which keeps only the newest binary per
+    // runtime name, so a pin to an older version is rejected once
+    // a newer one is installed (pre-existing PR-B behavior, not
+    // PR #36 scope). The row itself is legitimate state, and
+    // this test's subject is `which`/`serve` agreement, not
+    // `set_runtime` validation. The nested pin below goes
+    // through the API (8.5.0 is the newest detected version, so
+    // validation accepts it).
+    let mut store = StateStore::load(&config_dir).unwrap();
+    store
+        .apply(|s| {
+            s.set_runtime_pin(RuntimePin {
+                path: parent.to_string_lossy().into_owned(),
+                runtime: "php".to_string(),
+                version: Some("8.3.12".to_string()),
+            })
+        })
+        .unwrap();
+    drop(store);
+
+    let (mut client, _port) = start_daemon(&config_dir).await;
+
+    // Global default 8.4.0.
+    client.ok("runtimes.use", json!({"runtime": "php", "version": "8.4"})).await;
+
+    client.ok("projects.link", json!({"path": parent, "domain": "parent"})).await;
+    client.ok("projects.link", json!({"path": nested, "domain": "nested"})).await;
+
+    // Nested without its own pin: the default, not the parent pin.
+    let which = client.ok("runtimes.which", json!({"path": nested, "runtime": "php"})).await;
+    assert_eq!(which["via"], "default");
+    assert_eq!(which["version"], "8.4.0");
+    let served = client.ok("projects.serve", json!({"path": nested})).await;
+    assert_eq!(served["version"], "8.4.0");
+    client.ok("projects.unserve", json!({"path": nested})).await;
+
+    // A subdirectory of the parent inherits the parent pin.
+    let which =
+        client.ok("runtimes.which", json!({"path": parent.join("public"), "runtime": "php"})).await;
+    assert_eq!(which["via"], "pin");
+    assert_eq!(which["version"], "8.3.12");
+    let served = client.ok("projects.serve", json!({"path": parent})).await;
+    assert_eq!(served["version"], "8.3.12");
+    client.ok("projects.unserve", json!({"path": parent})).await;
+
+    // A nested project with its own pin uses its own pin.
+    client
+        .ok("projects.set_runtime", json!({"path": nested, "runtime": "php", "version": "8.5.0"}))
+        .await;
+    let which = client.ok("runtimes.which", json!({"path": nested, "runtime": "php"})).await;
+    assert_eq!(which["via"], "pin");
+    assert_eq!(which["version"], "8.5.0");
+    let served = client.ok("projects.serve", json!({"path": nested})).await;
+    assert_eq!(served["version"], "8.5.0");
+    client.ok("projects.unserve", json!({"path": nested})).await;
 }
