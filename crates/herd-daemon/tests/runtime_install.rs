@@ -330,7 +330,8 @@ async fn schema_v1_database_loads_through_the_daemon() {
     let config_dir = dir_guard.path().join("config");
     fs::create_dir_all(&config_dir).unwrap();
     // A version-1 database (the PR #30 schema), built by hand:
-    // the daemon must start on it and migrate it to version 2.
+    // the daemon must start on it and migrate it to version 3
+    // (via version 2, then version 3, in one load).
     let db_path = config_dir.join("state.db");
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
@@ -348,16 +349,16 @@ async fn schema_v1_database_loads_through_the_daemon() {
     }
     let (mut client, _port) = start_daemon(&config_dir).await;
     let status = client.ok("system.status", json!({})).await;
-    assert_eq!(status["protocol"], "1.9");
+    assert_eq!(status["protocol"], "1.10");
     let listed = client.ok("runtimes.list", json!({})).await;
     assert!(listed["runtimes"].is_array());
-    // The database on disk is version 2 now.
+    // The database on disk is version 3 now.
     let version: String = {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |row| row.get(0))
             .unwrap()
     };
-    assert_eq!(version, "2");
+    assert_eq!(version, "3");
 }
 
 /// A real Node.js install from nodejs.org, end to end through the

@@ -11,10 +11,12 @@ use serde_json::Value;
 /// `runtimes.list` `source`/`defaults` fields, and 1.7 -> 1.8 for
 /// the PR-B `runtimes.use`/`runtimes.which` methods, and 1.8 ->
 /// 1.9 for the PR-C `projects.serve`/`projects.unserve` methods
-/// and the `projects.list` `serving` field; see BSD:
+/// and the `projects.list` `serving` field, and 1.9 -> 1.10 for
+/// the managed database methods (`db.*`) and the `db_services`
+/// table; see BSD:
 /// method or field changes must raise the protocol version, not
 /// just the app version.
-pub const PROTOCOL_VERSION: &str = "1.9";
+pub const PROTOCOL_VERSION: &str = "1.10";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {

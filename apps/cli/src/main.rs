@@ -32,6 +32,13 @@ enum Command {
         #[command(subcommand)]
         command: ServiceCommand,
     },
+    /// Manage database services: PostgreSQL 17 and MySQL 8.0
+    /// (protocol 1.10). One instance per type; start/stop/logs
+    /// go through `herd services`.
+    Db {
+        #[command(subcommand)]
+        command: DbCommand,
+    },
     /// Detect runtimes installed on this machine and install new ones.
     Runtimes {
         #[command(subcommand)]
@@ -123,6 +130,76 @@ enum ProjectCommand {
     /// Stop serving a project started with `projects serve` and
     /// remove its synthesized service.
     Unserve { path: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum DbCommand {
+    /// List installed database services with their status.
+    List,
+    /// Install a database service: `herd db install postgres`.
+    /// The version is pinned in v1 (PostgreSQL 17.12, MySQL
+    /// 8.0.46); passing anything else is an error.
+    Install {
+        /// Database type: `postgres` or `mysql`.
+        db_type: String,
+        /// Version to install; defaults to the pinned version.
+        #[arg(long)]
+        version: Option<String>,
+        /// Start this service automatically when the daemon boots.
+        /// Default off.
+        #[arg(long)]
+        autostart: bool,
+    },
+    /// Uninstall a database service. The data directory is kept
+    /// unless `--delete-data` is given.
+    Uninstall {
+        /// Service name: `postgres` or `mysql`.
+        name: String,
+        /// Also remove the data directory.
+        #[arg(long)]
+        delete_data: bool,
+    },
+    /// Create a database in an installed service.
+    Create {
+        /// Service name: `postgres` or `mysql`.
+        name: String,
+        /// Database name (a SQL identifier, at most 63 characters).
+        database: String,
+    },
+    /// Drop a database. System databases are refused.
+    Drop {
+        /// Service name: `postgres` or `mysql`.
+        name: String,
+        /// Database name.
+        database: String,
+    },
+    /// Show the connection URL and environment for a service,
+    /// optionally for one database.
+    Connection {
+        /// Service name: `postgres` or `mysql`.
+        name: String,
+        /// Database name; defaults to `postgres` for PostgreSQL.
+        database: Option<String>,
+    },
+    /// Dump one database to a file. The target must not exist yet.
+    Backup {
+        /// Service name: `postgres` or `mysql`.
+        name: String,
+        /// Database name.
+        database: String,
+        /// Output file (resolved to an absolute path).
+        file: PathBuf,
+    },
+    /// Restore one database from a dump file. The database must
+    /// already exist (`herd db create` first).
+    Restore {
+        /// Service name: `postgres` or `mysql`.
+        name: String,
+        /// Database name.
+        database: String,
+        /// Dump file to replay.
+        file: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -357,6 +434,42 @@ async fn main() -> Result<()> {
             // so resolve the stored path without requiring it to exist.
             let absolute = herd_daemon::stored_dir(&path);
             print_call("projects.unserve", json!({"path": absolute})).await
+        }
+        Command::Db { command: DbCommand::List } => print_call("db.list", json!({})).await,
+        Command::Db { command: DbCommand::Install { db_type, version, autostart } } => {
+            let mut params = json!({"type": db_type, "autostart": autostart});
+            if let Some(version) = version {
+                params["version"] = json!(version);
+            }
+            print_call("db.install", params).await
+        }
+        Command::Db { command: DbCommand::Uninstall { name, delete_data } } => {
+            print_call("db.uninstall", json!({"name": name, "delete_data": delete_data})).await
+        }
+        Command::Db { command: DbCommand::Create { name, database } } => {
+            print_call("db.create", json!({"name": name, "database": database})).await
+        }
+        Command::Db { command: DbCommand::Drop { name, database } } => {
+            print_call("db.drop", json!({"name": name, "database": database})).await
+        }
+        Command::Db { command: DbCommand::Connection { name, database } } => {
+            let mut params = json!({"name": name});
+            if let Some(database) = database {
+                params["database"] = json!(database);
+            }
+            print_call("db.connection", params).await
+        }
+        Command::Db { command: DbCommand::Backup { name, database, file } } => {
+            let absolute = std::path::absolute(&file)
+                .with_context(|| format!("cannot resolve {}", file.display()))?;
+            print_call("db.backup", json!({"name": name, "database": database, "file": absolute}))
+                .await
+        }
+        Command::Db { command: DbCommand::Restore { name, database, file } } => {
+            let absolute = std::fs::canonicalize(&file)
+                .with_context(|| format!("cannot access {}", file.display()))?;
+            print_call("db.restore", json!({"name": name, "database": database, "file": absolute}))
+                .await
         }
         Command::Runtimes { command: RuntimeCommand::List } => {
             print_call("runtimes.list", json!({})).await

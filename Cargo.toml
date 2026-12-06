@@ -31,12 +31,15 @@ http-body-util = "=0.1.5"
 hyper = { version = "=1.13.0", features = ["http1", "server", "client"] }
 hyper-util = { version = "=0.1.21", features = ["client-legacy", "http1", "tokio"] }
 libc = "0.2"
+lzma-rust2 = "0.25"
 rustls = { version = "=0.23.46", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 rustls-native-certs = "0.7"
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
+rsa = "0.9"
+sha1 = "0.10"
+sha2 = { version = "0.10", features = ["oid"] }
 tar = "0.4"
 tokio = { version = "1", features = ["full"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["logging", "ring", "tls12"] }

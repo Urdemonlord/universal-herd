@@ -388,6 +388,30 @@ impl Supervisor {
     }
 }
 
+impl Drop for Supervisor {
+    /// Kill every running child when the supervisor is dropped: a
+    /// daemon that dies (or a test that panics mid-flow) must not
+    /// orphan managed processes. SIGKILL to the whole process
+    /// group on Unix (the child is its group leader), `start_kill`
+    /// for the direct child everywhere, then reap the direct child
+    /// so it does not linger as a zombie. Synchronous by necessity:
+    /// `Drop` cannot await, so the reap polls briefly.
+    fn drop(&mut self) {
+        for entry in self.running.values_mut() {
+            #[cfg(unix)]
+            signal_group(entry.pid, libc::SIGKILL);
+            let _ = entry.child.start_kill();
+            for _ in 0..100 {
+                match entry.child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 fn signal_group(pgid: u32, signal: i32) {
     // Signal the whole process group with the kill syscall directly.
@@ -573,6 +597,23 @@ mod tests {
         // The grandchild must be gone too: kill(pid, 0) fails with ESRCH.
         assert!(wait_process_gone(grandchild).await, "grandchild {grandchild} survived stop");
         assert!(sup.stop("sleeper").await.is_err(), "double stop must fail");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn drop_kills_running_services() {
+        // C12: a supervisor dropped mid-flow (daemon crash, test
+        // panic) must not orphan its children.
+        let dir = tmp_logs("drop");
+        let pid = {
+            let mut sup = Supervisor::new(dir.clone()).unwrap();
+            let (command, args) = sleeper_command();
+            let pid = sup.start(&def("sleeper", command, args, None)).await.unwrap();
+            assert_eq!(sup.status("sleeper"), "running");
+            pid
+        };
+        assert!(wait_process_gone(pid as i32).await, "service {pid} survived supervisor drop");
         fs::remove_dir_all(dir).unwrap();
     }
 

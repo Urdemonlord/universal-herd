@@ -56,8 +56,9 @@ pub const DAEMON_LOCK_FILE: &str = "daemon.lock";
 /// Current SQLite schema version, stored in the `meta` table.
 /// Version 1 is the PR #30 schema (six tables). Version 2 (PR-A,
 /// v0.3.0) adds `runtime_installs` and `runtime_defaults` for the
-/// runtime registry.
-pub const SCHEMA_VERSION: u32 = 2;
+/// runtime registry. Version 3 (managed databases v1, v0.3.0)
+/// adds `db_services` for the database registry.
+pub const SCHEMA_VERSION: u32 = 3;
 /// Version of the legacy JSON format, still checked while migrating.
 pub const STATE_VERSION: u32 = 1;
 
@@ -138,6 +139,38 @@ pub struct RuntimeDefault {
     pub version: String,
 }
 
+/// A managed database service (managed databases v1, v0.3.0): one
+/// row per instance. `name` is the service name (`"postgres"` or
+/// `"mysql"` in v1, one instance per type); `binary_dir` is the
+/// directory holding the server binaries (an extracted archive
+/// under `<config>/databases/bin/<type>/<version>`, or the system
+/// bin dir for a `system-manager` row); `data_dir` is the
+/// initialized data directory under
+/// `<config>/databases/data/<name>`. Binary and data dirs are
+/// separate so uninstalling the binaries never touches the data
+/// (the data dir is only removed with an explicit `--delete-data`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbService {
+    pub name: String,
+    /// `"postgres"` | `"mysql"` (v1).
+    pub db_type: String,
+    /// Resolved full version, e.g. "17.12" or "8.0.46".
+    pub version: String,
+    pub binary_dir: String,
+    pub data_dir: String,
+    pub port: u16,
+    /// How it was installed: "postgres-archive" | "mysql-archive" |
+    /// "system-manager".
+    pub source: String,
+    /// Start this service automatically when the daemon boots.
+    /// Default off; opt-in at install time (`db.install`
+    /// `autostart`).
+    #[serde(default)]
+    pub autostart: bool,
+    /// Unix seconds when the install finished.
+    pub installed_at: u64,
+}
+
 /// A per-project runtime pin (G2): one project locked to one
 /// installed runtime version. `path` is the canonical project dir.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,6 +234,10 @@ pub struct State {
     /// PR-A runtime defaults (empty until PR-B writes them).
     #[serde(default)]
     pub runtime_defaults: Vec<RuntimeDefault>,
+    /// Managed databases v1: one row per installed database
+    /// service (empty until `db.install` writes one).
+    #[serde(default)]
+    pub db_services: Vec<DbService>,
 }
 
 /// Validate and normalize a domain. Lowercases the input, appends the
@@ -382,8 +419,9 @@ impl StateStore {
             let state = read_state(&conn)?;
             // A version-1 database loads fine and is upgraded here,
             // in place, before the store is handed out: every
-            // `StateStore` ever returned holds a version-2 database.
+            // `StateStore` ever returned holds a version-3 database.
             migrate_schema_v1_to_v2(&mut conn)?;
+            migrate_schema_v2_to_v3(&mut conn)?;
             // Repair a marker lost to a crash between the migration
             // rename and the marker write, or to a failed marker
             // write the operator retried past: the database is
@@ -653,6 +691,44 @@ impl StateStore {
         self.state.runtime_installs.iter().find(|i| i.runtime == runtime && i.version == version)
     }
 
+    /// Record a managed database service, replacing any row for
+    /// the same name. The row is only a record: it does not prove
+    /// the files still exist, and an install of the same service
+    /// refuses while the row and the directories both exist.
+    pub fn set_db_service(&mut self, service: DbService) -> StateResult<()> {
+        if service.name.trim().is_empty()
+            || service.db_type.trim().is_empty()
+            || service.version.trim().is_empty()
+        {
+            return Err(invalid("database service must name a service, a type, and a version"));
+        }
+        if service.binary_dir.trim().is_empty() || service.data_dir.trim().is_empty() {
+            return Err(invalid("database service must name a binary dir and a data dir"));
+        }
+        if service.port == 0 {
+            return Err(invalid("database service must name a port"));
+        }
+        self.state.db_services.retain(|s| s.name != service.name);
+        self.state.db_services.push(service);
+        Ok(())
+    }
+
+    /// Remove a database service row. Errors when the row does not
+    /// exist, so an uninstall of a service the daemon never
+    /// installed is a caller error, not a silent no-op.
+    pub fn remove_db_service(&mut self, name: &str) -> StateResult<()> {
+        let before = self.state.db_services.len();
+        self.state.db_services.retain(|s| s.name != name);
+        if self.state.db_services.len() == before {
+            return Err(invalid(format!("database service {name:?} is not installed by Herd")));
+        }
+        Ok(())
+    }
+
+    pub fn db_service(&self, name: &str) -> Option<&DbService> {
+        self.state.db_services.iter().find(|s| s.name == name)
+    }
+
     pub fn runtime_default(&self, runtime: &str) -> Option<&RuntimeDefault> {
         self.state.runtime_defaults.iter().find(|d| d.runtime == runtime)
     }
@@ -719,6 +795,7 @@ CREATE TABLE IF NOT EXISTS runtime_pins(path TEXT PRIMARY KEY, runtime TEXT NOT 
 CREATE TABLE IF NOT EXISTS domains(domain TEXT PRIMARY KEY, cert_file TEXT NOT NULL, key_file TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, issuer TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS runtime_installs(runtime TEXT NOT NULL, version TEXT NOT NULL, path TEXT NOT NULL, source TEXT NOT NULL, installed_at INTEGER NOT NULL, PRIMARY KEY (runtime, version));
 CREATE TABLE IF NOT EXISTS runtime_defaults(runtime TEXT PRIMARY KEY, version TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS db_services(name TEXT PRIMARY KEY, type TEXT NOT NULL, version TEXT NOT NULL, binary_dir TEXT NOT NULL, data_dir TEXT NOT NULL, port INTEGER NOT NULL, source TEXT NOT NULL, autostart INTEGER NOT NULL DEFAULT 0, installed_at INTEGER NOT NULL);
 ";
 
 /// Write the whole state into an open connection inside one
@@ -732,7 +809,8 @@ fn write_state(conn: &mut Connection, state: &State, created: bool) -> StateResu
     tx.execute_batch(
         "DELETE FROM parked_paths; DELETE FROM links; DELETE FROM services; \
          DELETE FROM runtime_pins; DELETE FROM domains; \
-         DELETE FROM runtime_installs; DELETE FROM runtime_defaults;",
+         DELETE FROM runtime_installs; DELETE FROM runtime_defaults; \
+         DELETE FROM db_services;",
     )?;
     {
         let mut stmt = tx.prepare("INSERT INTO parked_paths(path) VALUES (?1)")?;
@@ -831,6 +909,31 @@ fn write_state(conn: &mut Connection, state: &State, created: bool) -> StateResu
             stmt.execute(rusqlite::params![default.runtime, default.version])?;
         }
     }
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO db_services(name, type, version, binary_dir, data_dir, port, source, autostart, installed_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?;
+        for service in &state.db_services {
+            let installed_at = i64::try_from(service.installed_at).map_err(|_| {
+                invalid(format!(
+                    "database service {} installed_at {} is out of range for storage",
+                    service.name, service.installed_at
+                ))
+            })?;
+            stmt.execute(rusqlite::params![
+                service.name,
+                service.db_type,
+                service.version,
+                service.binary_dir,
+                service.data_dir,
+                i64::from(service.port),
+                service.source,
+                i64::from(service.autostart),
+                installed_at,
+            ])?;
+        }
+    }
     tx.execute(
         "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?1)",
         [SCHEMA_VERSION.to_string()],
@@ -892,7 +995,7 @@ fn ensure_schema(conn: &Connection, created: bool) -> StateResult<()> {
                 [SCHEMA_VERSION.to_string()],
             )?;
         }
-        Some("1") => {}
+        Some("1") | Some("2") => {}
         Some(other) => {
             return Err(invalid(format!(
                 "unsupported state schema version {other} (expected {SCHEMA_VERSION}); refusing to load"
@@ -909,10 +1012,12 @@ fn ensure_schema(conn: &Connection, created: bool) -> StateResult<()> {
 /// as corrupt, not initialized as empty.
 ///
 /// Version 1 (PR #30) has six tables; version 2 (PR-A) adds
-/// `runtime_installs` and `runtime_defaults`. A version-1 database
+/// `runtime_installs` and `runtime_defaults`; version 3 (managed
+/// databases v1) adds `db_services`. A version-1 database
 /// is accepted here and migrated to version 2 by `load` right
-/// after `read_state`; the migration is what makes the new tables
-/// appear, never this check.
+/// after `read_state`, and a version-2 database is migrated to
+/// version 3 the same way; the migration is what makes the new
+/// tables appear, never this check.
 fn validate_schema(conn: &Connection) -> StateResult<()> {
     let version: Option<String> = conn
         .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |row| row.get(0))
@@ -929,6 +1034,17 @@ fn validate_schema(conn: &Connection) -> StateResult<()> {
             "runtime_installs",
             "runtime_defaults",
         ],
+        Some("3") => &[
+            "meta",
+            "parked_paths",
+            "links",
+            "services",
+            "runtime_pins",
+            "domains",
+            "runtime_installs",
+            "runtime_defaults",
+            "db_services",
+        ],
         Some(other) => {
             return Err(StateError::Db(format!(
                 "unsupported state schema version {other} (expected {SCHEMA_VERSION}); refusing to load"
@@ -944,7 +1060,7 @@ fn validate_schema(conn: &Connection) -> StateResult<()> {
     let mut stmt = conn.prepare(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN \
          ('meta', 'parked_paths', 'links', 'services', 'runtime_pins', 'domains', \
-         'runtime_installs', 'runtime_defaults')",
+         'runtime_installs', 'runtime_defaults', 'db_services')",
     )?;
     let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
     let mut present = Vec::new();
@@ -1056,10 +1172,14 @@ fn read_state(conn: &Connection) -> StateResult<State> {
             state.domains.push(row.map_err(StateError::from)?);
         }
     }
-    // Version-2 tables only exist on a version-2 database. A
-    // version-1 database loads with empty registry rows and is
-    // migrated by `load` right after this returns.
-    if stored_schema_version(conn)?.as_deref() == Some("2") {
+    // Version-2 tables only exist on a version-2-or-newer database.
+    // A version-1 database loads with empty registry rows and is
+    // migrated by `load` right after this returns. The version-3
+    // table is read only on a version-3 database; a version-2
+    // database loads with no database services and is migrated
+    // right after this returns.
+    let stored_version = stored_schema_version(conn)?;
+    if matches!(stored_version.as_deref(), Some("2") | Some("3")) {
         {
             let mut stmt = conn.prepare(
                 "SELECT runtime, version, path, source, installed_at \
@@ -1095,6 +1215,41 @@ fn read_state(conn: &Connection) -> StateResult<State> {
             }
         }
     }
+    if stored_version.as_deref() == Some("3") {
+        let mut stmt = conn.prepare(
+            "SELECT name, type, version, binary_dir, data_dir, port, source, autostart, installed_at \
+             FROM db_services ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let port: i64 = row.get(5)?;
+            let port = u16::try_from(port).map_err(|_| {
+                rusqlite::Error::InvalidColumnName(format!(
+                    "database service port {port} is out of range"
+                ))
+            })?;
+            let installed_at: i64 = row.get(8)?;
+            let installed_at = u64::try_from(installed_at).map_err(|_| {
+                rusqlite::Error::InvalidColumnName(format!(
+                    "database service installed_at {installed_at} is out of range"
+                ))
+            })?;
+            let autostart: i64 = row.get(7)?;
+            Ok(DbService {
+                name: row.get(0)?,
+                db_type: row.get(1)?,
+                version: row.get(2)?,
+                binary_dir: row.get(3)?,
+                data_dir: row.get(4)?,
+                port,
+                source: row.get(6)?,
+                autostart: autostart != 0,
+                installed_at,
+            })
+        })?;
+        for row in rows {
+            state.db_services.push(row.map_err(StateError::from)?);
+        }
+    }
     Ok(state)
 }
 
@@ -1121,6 +1276,22 @@ fn migrate_schema_v1_to_v2(conn: &mut Connection) -> StateResult<()> {
         "CREATE TABLE IF NOT EXISTS runtime_installs(runtime TEXT NOT NULL, version TEXT NOT NULL, path TEXT NOT NULL, source TEXT NOT NULL, installed_at INTEGER NOT NULL, PRIMARY KEY (runtime, version)); \
          CREATE TABLE IF NOT EXISTS runtime_defaults(runtime TEXT PRIMARY KEY, version TEXT NOT NULL); \
          UPDATE meta SET value = '2' WHERE key = 'schema_version';",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Migrate a version-2 database to version 3 in place: create the
+/// database-services registry table and stamp the version. Same
+/// shape as `migrate_schema_v1_to_v2`: one transaction, idempotent.
+fn migrate_schema_v2_to_v3(conn: &mut Connection) -> StateResult<()> {
+    if stored_schema_version(conn)?.as_deref() != Some("2") {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS db_services(name TEXT PRIMARY KEY, type TEXT NOT NULL, version TEXT NOT NULL, binary_dir TEXT NOT NULL, data_dir TEXT NOT NULL, port INTEGER NOT NULL, source TEXT NOT NULL, autostart INTEGER NOT NULL DEFAULT 0, installed_at INTEGER NOT NULL); \
+         UPDATE meta SET value = '3' WHERE key = 'schema_version';",
     )?;
     tx.commit()?;
     Ok(())
@@ -1970,7 +2141,8 @@ mod tests {
 
     /// A version-1 database (the PR #30 schema, built here by hand
     /// from the v1 DDL because current code never creates one) loads
-    /// with its rows intact and is migrated to version 2 in place.
+    /// with its rows intact and is migrated to version 3 in place
+    /// (via version 2, then version 3, in one load).
     #[test]
     fn schema_v1_database_migrates_to_v2_on_load() {
         let dir = tmp_dir("schema-v1-migration");
@@ -1990,12 +2162,13 @@ mod tests {
             .unwrap();
         }
         let mut store = StateStore::load(&dir).unwrap();
-        // The v1 rows survive, the registry starts empty.
+        // The v1 rows survive, the registries start empty.
         assert_eq!(store.state.runtime_pins.len(), 1);
         assert_eq!(store.runtime_pin("/srv/web").unwrap().runtime, "node");
         assert!(store.state.runtime_installs.is_empty());
         assert!(store.state.runtime_defaults.is_empty());
-        // The database on disk is version 2 now.
+        assert!(store.state.db_services.is_empty());
+        // The database on disk is version 3 now.
         let version: String = {
             let conn = Connection::open(&db_path).unwrap();
             conn.query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |row| {
@@ -2003,7 +2176,7 @@ mod tests {
             })
             .unwrap()
         };
-        assert_eq!(version, "2");
+        assert_eq!(version, "3");
         // A second load is a no-op migration, and new rows persist.
         store
             .set_runtime_install(RuntimeInstall {
@@ -2014,10 +2187,69 @@ mod tests {
                 installed_at: 1_700_000_000,
             })
             .unwrap();
+        store
+            .set_db_service(DbService {
+                name: "postgres".into(),
+                db_type: "postgres".into(),
+                version: "17.12".into(),
+                binary_dir: "/cfg/databases/bin/postgres/17.12".into(),
+                data_dir: "/cfg/databases/data/postgres".into(),
+                port: 5432,
+                source: "postgres-archive".into(),
+                autostart: false,
+                installed_at: 1_700_000_000,
+            })
+            .unwrap();
         store.save().unwrap();
         let reloaded = StateStore::load(&dir).unwrap();
         assert_eq!(reloaded.state.runtime_pins.len(), 1);
         assert_eq!(reloaded.state.runtime_installs.len(), 1);
+        assert_eq!(reloaded.state.db_services.len(), 1);
+        assert_eq!(reloaded.db_service("postgres").unwrap().port, 5432);
+        assert!(!reloaded.db_service("postgres").unwrap().autostart);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A version-2 database (built here by hand from the v2 DDL)
+    /// loads with its registry rows intact and is migrated to
+    /// version 3 in place, gaining an empty `db_services` table.
+    #[test]
+    fn schema_v2_database_migrates_to_v3_on_load() {
+        let dir = tmp_dir("schema-v2-migration");
+        let db_path = dir.join(STATE_FILE);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL); \
+                 CREATE TABLE parked_paths(path TEXT PRIMARY KEY); \
+                 CREATE TABLE links(path TEXT PRIMARY KEY, domain TEXT NOT NULL UNIQUE); \
+                 CREATE TABLE services(name TEXT PRIMARY KEY, command TEXT NOT NULL, args TEXT NOT NULL, port INTEGER, workdir TEXT, kind TEXT); \
+                 CREATE TABLE runtime_pins(path TEXT PRIMARY KEY, runtime TEXT NOT NULL, version TEXT); \
+                 CREATE TABLE domains(domain TEXT PRIMARY KEY, cert_file TEXT NOT NULL, key_file TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, issuer TEXT NOT NULL); \
+                 CREATE TABLE runtime_installs(runtime TEXT NOT NULL, version TEXT NOT NULL, path TEXT NOT NULL, source TEXT NOT NULL, installed_at INTEGER NOT NULL, PRIMARY KEY (runtime, version)); \
+                 CREATE TABLE runtime_defaults(runtime TEXT PRIMARY KEY, version TEXT NOT NULL); \
+                 INSERT INTO meta(key, value) VALUES ('schema_version', '2'); \
+                 INSERT INTO runtime_installs(runtime, version, path, source, installed_at) VALUES ('node', '22.23.5', '/cfg/runtimes/node/22.23.5', 'node-archive', 1700000000); \
+                 INSERT INTO runtime_defaults(runtime, version) VALUES ('node', '22');",
+            )
+            .unwrap();
+        }
+        let store = StateStore::load(&dir).unwrap();
+        assert_eq!(store.state.runtime_installs.len(), 1);
+        assert_eq!(store.state.runtime_defaults.len(), 1);
+        assert!(store.state.db_services.is_empty());
+        let version: String = {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(version, "3");
+        // A second load is a no-op migration.
+        let reloaded = StateStore::load(&dir).unwrap();
+        assert_eq!(reloaded.state.runtime_installs.len(), 1);
+        assert!(reloaded.state.db_services.is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 

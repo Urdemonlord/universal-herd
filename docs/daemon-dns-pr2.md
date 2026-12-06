@@ -1,5 +1,5 @@
 # Daemon DNS PR-2 (protocol 1.4 introduced the DNS methods;
-current protocol is 1.9, see `system.status`)
+current protocol is 1.10, see `system.status`)
 
 Embedded DNS server for known `.test` domains, built into the
 daemon on hickory-server 0.26.3. Listens on 127.0.0.1:53 (UDP and
@@ -43,7 +43,7 @@ becomes SERVFAIL.
 
 ## Methods
 
-Protocol version is `1.9` (`system.status` reports it). The
+Protocol version is `1.10` (`system.status` reports it). The
 `1.4` in the title is the protocol version that introduced
 these DNS methods.
 
@@ -347,6 +347,6 @@ must be spawned async, never with a blocking wait.
   arbitrary test data for the passthrough test, not the real
   version (the client passes the version through, it does not
   enforce it). `tests/smoke_real_daemon.rs` asserts the real
-  protocol (`"1.9"`). The workspace test suite does not run
+  protocol (`"1.10"`). The workspace test suite does not run
   them (`apps/desktop/src-tauri` is excluded from the
   workspace).
