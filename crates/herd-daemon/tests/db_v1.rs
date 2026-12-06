@@ -616,6 +616,27 @@ async fn db_v1_full_flow_with_fake_postgres() {
         .await;
     assert!(message.contains("must be one of"), "{message}");
 
+    // R6-R4 (sequential end state): once the project is unparked,
+    // a wire of it fails and creates nothing. The concurrent
+    // version of this race (unlink landing mid-wire) is covered
+    // by the dispatch-level test
+    // `wire_env_refuses_a_project_unlinked_mid_wire` in lib.rs,
+    // which pins the revalidation deterministically with a test
+    // hook; the race closure itself is proven by the lock audit
+    // in pr39-triage-round6.md.
+    assert_eq!(client.ok("projects.unpark", json!({"path": parked})).await["parked"], false);
+    let message = client
+        .err_message(
+            "db.wire_env",
+            json!({"path": project, "name": "postgres", "category": "database", "database": "unparkdb"}),
+        )
+        .await;
+    assert!(message.contains("is not known to the daemon"), "{message}");
+    assert!(
+        !data_dir.join("db-unparkdb").exists(),
+        "a wire on an unparked project must not create the database"
+    );
+
     // Uninstall keeps the data dir by default, and never removes
     // a system install's binaries (the shim dir must survive).
     let uninstalled = client.ok("db.uninstall", json!({"name": "postgres"})).await;

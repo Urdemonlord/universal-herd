@@ -2003,6 +2003,13 @@ pub fn redis_restore_check(file: &Path) -> Result<(), String> {
 /// and `\xHH` with exactly two hex digits (a `\x` without
 /// two hex digits is the literal `x`, as in Redis); single
 /// quotes are literal except `\'` for an escaped quote. A
+/// token is a sequence of BYTES, not characters (Redis tokens
+/// are byte strings): escapes and literal text are accumulated
+/// as bytes and the whole token is decoded as UTF-8 when it
+/// ends, so `\xc3\xa9` is `é`, not `Ã©` (R6-R1). A token whose
+/// bytes are not valid UTF-8 is an error: refusing is the only
+/// honest option, since the preflight cannot know which file
+/// Redis would read without guessing an encoding. A
 /// closing quote must be followed by whitespace or the end of
 /// the line, and an unbalanced quote is an error: Redis itself
 /// fails to start on such a line, so the check fails closed
@@ -2018,7 +2025,7 @@ fn split_redis_args(line: &str) -> Result<Vec<String>, String> {
         if i >= chars.len() {
             break;
         }
-        let mut arg = String::new();
+        let mut arg: Vec<u8> = Vec::new();
         // One token: unquoted runs and quoted sections may
         // follow each other; a quote may open mid-token.
         while i < chars.len() && !chars[i].is_whitespace() {
@@ -2049,22 +2056,22 @@ fn split_redis_args(line: &str) -> Result<Vec<String>, String> {
                                     let byte = u8::from_str_radix(&hex, 16).map_err(|_| {
                                         format!("invalid \\x escape {hex:?} in quoted config value")
                                     })?;
-                                    arg.push(byte as char);
+                                    arg.push(byte);
                                     i += 3;
                                 } else {
                                     match chars[i] {
-                                        'n' => arg.push('\n'),
-                                        'r' => arg.push('\r'),
-                                        't' => arg.push('\t'),
-                                        'b' => arg.push('\u{8}'),
-                                        'a' => arg.push('\u{7}'),
-                                        other => arg.push(other),
+                                        'n' => arg.push(b'\n'),
+                                        'r' => arg.push(b'\r'),
+                                        't' => arg.push(b'\t'),
+                                        'b' => arg.push(0x08),
+                                        'a' => arg.push(0x07),
+                                        other => push_redis_arg_char(&mut arg, other),
                                     }
                                     i += 1;
                                 }
                             }
                             c => {
-                                arg.push(c);
+                                push_redis_arg_char(&mut arg, c);
                                 i += 1;
                             }
                         }
@@ -2083,14 +2090,14 @@ fn split_redis_args(line: &str) -> Result<Vec<String>, String> {
                     let mut closed = false;
                     while i < chars.len() {
                         if chars[i] == '\\' && i + 1 < chars.len() && chars[i + 1] == '\'' {
-                            arg.push('\'');
+                            arg.push(b'\'');
                             i += 2;
                         } else if chars[i] == '\'' {
                             closed = true;
                             i += 1;
                             break;
                         } else {
-                            arg.push(chars[i]);
+                            push_redis_arg_char(&mut arg, chars[i]);
                             i += 1;
                         }
                     }
@@ -2104,14 +2111,27 @@ fn split_redis_args(line: &str) -> Result<Vec<String>, String> {
                     }
                 }
                 c => {
-                    arg.push(c);
+                    push_redis_arg_char(&mut arg, c);
                     i += 1;
                 }
             }
         }
-        args.push(arg);
+        args.push(finish_redis_arg(arg)?);
     }
     Ok(args)
+}
+
+/// Append one literal character to a token under construction,
+/// as its UTF-8 bytes: the token is a byte sequence (R6-R1).
+fn push_redis_arg_char(arg: &mut Vec<u8>, c: char) {
+    let mut buf = [0u8; 4];
+    arg.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+}
+
+/// Decode one finished token: its bytes must be valid UTF-8,
+/// or the config line cannot be trusted (R6-R1).
+fn finish_redis_arg(arg: Vec<u8>) -> Result<String, String> {
+    String::from_utf8(arg).map_err(|_| "token is not valid UTF-8 after escape decoding".to_string())
 }
 
 /// Whether one `include` path (or component) contains a glob
@@ -2194,7 +2214,8 @@ fn redis_glob_match_memo(
 /// `ch` against it. Returns (matched, chars consumed
 /// including the brackets), or `None` when there is no
 /// closing `]`. `!` or `^` after `[` negates; `a-z` is a
-/// range; a `]` first is a literal `]`.
+/// range; a `]` first is a literal `]`; `[:digit:]` and the
+/// other POSIX classes are units (R6-R2).
 fn redis_glob_class_match(pattern: &[char], ch: Option<&char>) -> Option<(bool, usize)> {
     let ch = *ch?;
     let mut i = 1;
@@ -2208,6 +2229,26 @@ fn redis_glob_class_match(pattern: &[char], ch: Option<&char>) -> Option<(bool, 
     let mut first = true;
     while i < pattern.len() && (pattern[i] != ']' || first) {
         first = false;
+        // POSIX character class (R6-R2): `[:digit:]` etc. inside
+        // brackets, as glibc `fnmatch` does for Redis's native
+        // `glob()`. Checked before the range rule, so
+        // `a-[:digit:]` keeps glibc's empty-range behavior (a
+        // range from `a` to `[`, then `:digit:` as literals). An
+        // unknown class name contributes no members: glibc's
+        // `[[:foo:]]` matches no file at all.
+        if pattern[i] == '['
+            && i + 1 < pattern.len()
+            && pattern[i + 1] == ':'
+            && let Some((class_matched, consumed)) = redis_glob_posix_class(&pattern[i..], ch)
+        {
+            if class_matched {
+                matched = true;
+            }
+            i += consumed;
+            continue;
+        }
+        // No closing `:]` after a `[:`: not a class construct;
+        // fall through and let `[` be a literal character below.
         if i + 2 < pattern.len() && pattern[i + 1] == '-' && pattern[i + 2] != ']' {
             if pattern[i] <= ch && ch <= pattern[i + 2] {
                 matched = true;
@@ -2224,6 +2265,45 @@ fn redis_glob_class_match(pattern: &[char], ch: Option<&char>) -> Option<(bool, 
         return None;
     }
     Some((matched != negated, i + 1))
+}
+
+/// Match `ch` against a POSIX character class `[:name:]` at the
+/// start of `pattern` (which begins with `[:`). Returns
+/// (matched, chars consumed including `[:` and `:]`), or `None`
+/// when there is no closing `:]` (not a class construct). The 12
+/// standard classes, ASCII-only (C locale, as Redis's `glob()`
+/// runs): `alnum alpha blank cntrl digit graph lower print
+/// punct space upper xdigit`. An unknown class name matches
+/// nothing: verified against glibc `glob()`, `[[:foo:]]`
+/// matches no file, it does NOT fall back to literal chars,
+/// but the construct is still consumed, so the rest of the
+/// bracket keeps parsing. `[.` collating elements and `[=`
+/// equivalence classes are left as literal characters.
+fn redis_glob_posix_class(pattern: &[char], ch: char) -> Option<(bool, usize)> {
+    let mut j = 2;
+    while j + 1 < pattern.len() && !(pattern[j] == ':' && pattern[j + 1] == ']') {
+        j += 1;
+    }
+    if j + 1 >= pattern.len() {
+        return None;
+    }
+    let name: String = pattern[2..j].iter().collect();
+    let matched = match name.as_str() {
+        "alnum" => ch.is_ascii_alphanumeric(),
+        "alpha" => ch.is_ascii_alphabetic(),
+        "blank" => ch == ' ' || ch == '\t',
+        "cntrl" => ch.is_ascii_control(),
+        "digit" => ch.is_ascii_digit(),
+        "graph" => ch.is_ascii_graphic(),
+        "lower" => ch.is_ascii_lowercase(),
+        "print" => ch.is_ascii() && !ch.is_ascii_control(),
+        "punct" => ch.is_ascii_punctuation(),
+        "space" => ch.is_ascii_whitespace(),
+        "upper" => ch.is_ascii_uppercase(),
+        "xdigit" => ch.is_ascii_hexdigit(),
+        _ => false,
+    };
+    Some((matched, j + 2))
 }
 
 /// Expand one `include` argument the way Redis's `glob()` call
@@ -2306,6 +2386,7 @@ fn check_redis_conf_file(
     visited: &mut Vec<PathBuf>,
     enabled: &mut bool,
     cwd: &mut PathBuf,
+    dbfilename: &mut Option<String>,
 ) -> Result<(), String> {
     if depth > REDIS_CONF_INCLUDE_MAX_DEPTH {
         return Err(format!(
@@ -2345,7 +2426,7 @@ fn check_redis_conf_file(
         }
     };
     visited.push(canonical);
-    let result = check_redis_conf_text(&text, path, depth, visited, enabled, cwd);
+    let result = check_redis_conf_text(&text, path, depth, visited, enabled, cwd, dbfilename);
     visited.pop();
     result
 }
@@ -2357,6 +2438,7 @@ fn check_redis_conf_text(
     visited: &mut Vec<PathBuf>,
     enabled: &mut bool,
     cwd: &mut PathBuf,
+    dbfilename: &mut Option<String>,
 ) -> Result<(), String> {
     for (index, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -2393,6 +2475,35 @@ fn check_redis_conf_text(
                 ));
             }
             *enabled = value.eq_ignore_ascii_case("yes");
+        } else if args[0].eq_ignore_ascii_case("dbfilename") {
+            // R6-R3: the restore writes its replacement to the
+            // fixed name `dump.rdb`, but Redis loads whatever
+            // `dbfilename` names (redis.conf: "The filename
+            // where to dump the DB"). Track the effective value
+            // last-wins, like `appendonly` above, so the caller
+            // can refuse when it is not `dump.rdb`. A bare
+            // `dbfilename` or extra arguments are malformed
+            // (Redis fails to start on them), so they fail
+            // closed. Only `dbfilename` is tracked, not `dir`:
+            // the daemon passes `--dir <data_dir>` on the
+            // redis-server command line and command-line
+            // arguments win over the file, so a conf `dir` is
+            // always overridden at restart.
+            let Some(value) = args.get(1) else {
+                return Err(format!(
+                    "{} line {} has dbfilename without a value; refusing to restore without knowing the effective config",
+                    path.display(),
+                    index + 1
+                ));
+            };
+            if args.len() > 2 {
+                return Err(format!(
+                    "{} line {} has dbfilename with extra arguments; refusing to restore without knowing the effective config",
+                    path.display(),
+                    index + 1
+                ));
+            }
+            *dbfilename = Some(value.clone());
         } else if args[0].eq_ignore_ascii_case("dir") {
             // R5-R4: `dir` is a standard config whose setter
             // chdirs immediately (setConfigDirOption,
@@ -2488,9 +2599,17 @@ fn check_redis_conf_text(
                     })?;
                     combined.push_str(&text);
                 }
-                check_redis_conf_text(&combined, &resolved, depth + 1, visited, enabled, cwd)?;
+                check_redis_conf_text(
+                    &combined,
+                    &resolved,
+                    depth + 1,
+                    visited,
+                    enabled,
+                    cwd,
+                    dbfilename,
+                )?;
             } else {
-                check_redis_conf_file(&resolved, depth + 1, visited, enabled, cwd)?;
+                check_redis_conf_file(&resolved, depth + 1, visited, enabled, cwd, dbfilename)?;
             }
         }
     }
@@ -2513,16 +2632,27 @@ fn check_redis_conf_text(
 /// file, so a missing conf would leave the instance offline.
 /// `dir` directives are tracked in textual order (R5-R4), and
 /// glob includes are parsed as the concatenation Redis parses
-/// (R5-R6).
+/// (R5-R6). The effective `dbfilename` is tracked the same way
+/// (R6-R3): a restore writes `dump.rdb`, so a conf that names a
+/// different dump file is refused before anything is stopped.
 pub fn redis_restore_aof_check(data_dir: &Path) -> Result<(), String> {
     let conf = data_dir.join("redis.conf");
     let mut enabled = false;
+    let mut dbfilename: Option<String> = None;
     let mut visited = Vec::new();
     // The server starts with the data dir as its working
     // directory (the service definition sets `workdir` to it);
     // `dir` directives move it from there in textual order.
     let mut cwd = data_dir.to_path_buf();
-    check_redis_conf_file(&conf, 0, &mut visited, &mut enabled, &mut cwd)?;
+    check_redis_conf_file(&conf, 0, &mut visited, &mut enabled, &mut cwd, &mut dbfilename)?;
+    if let Some(name) = &dbfilename
+        && name != "dump.rdb"
+    {
+        return Err(format!(
+            "{} sets dbfilename to {name}; a restore only replaces dump.rdb, and Redis would load {name} instead. Set dbfilename dump.rdb in the conf, then restore again",
+            conf.display()
+        ));
+    }
     if enabled {
         return Err(format!(
             "{} enables AOF (appendonly yes); a restore only replaces dump.rdb, and Redis would \
@@ -4027,6 +4157,64 @@ DROP DATABASE appdb; --",
     }
 
     #[test]
+    fn split_redis_args_decodes_hex_escapes_as_bytes() {
+        // R6-R1: a token is a byte string (sdssplitargs,
+        // src/sds.c): `\xc3\xa9` is the two bytes 0xC3 0xA9,
+        // which UTF-8-decode to `é` — not two Latin-1 chars
+        // `Ã©`. A token whose escape-produced bytes are not
+        // valid UTF-8 fails closed.
+        assert_eq!(
+            split_redis_args("include \"caf\\xc3\\xa9.conf\"").unwrap(),
+            vec!["include", "café.conf"]
+        );
+        // A literal non-ASCII char in the file passes through.
+        assert_eq!(split_redis_args("include café.conf").unwrap(), vec!["include", "café.conf"]);
+        assert!(split_redis_args("key \"\\xff\"").is_err());
+        assert!(split_redis_args("key \"a\\xffb\"").is_err());
+    }
+
+    #[test]
+    fn redis_glob_component_match_supports_posix_classes() {
+        // R6-R2: Redis uses native glob(), so `[[:digit:]]`
+        // is a POSIX character class, not literal characters.
+        // Verified against glibc glob() (6 Dec 2026).
+        let matches = |pattern: &str, name: &str| {
+            redis_glob_component_match(
+                &pattern.chars().collect::<Vec<_>>(),
+                &name.chars().collect::<Vec<_>>(),
+            )
+        };
+        assert!(matches("[[:digit:]]-*.conf", "1-persistence.conf"));
+        assert!(!matches("[[:digit:]]-*.conf", "a-persistence.conf"));
+        assert!(matches("[[:alpha:]]-*.conf", "a-persistence.conf"));
+        assert!(!matches("[[:alpha:]]-*.conf", "1-persistence.conf"));
+        assert!(matches("[![:digit:]]-*.conf", "a-x.conf"));
+        assert!(!matches("[![:digit:]]-*.conf", "1-x.conf"));
+        assert!(matches("[[:digit:]a]-*.conf", "a-x.conf"));
+        assert!(matches("[[:digit:]a]-*.conf", "1-x.conf"));
+        // An unknown class matches nothing (glibc does not fall
+        // back to literal chars), but the rest of the bracket
+        // still parses: `[[:foo:]a]` matches `a`, not `f`.
+        assert!(!matches("[[:foo:]]-*.conf", "f-foo.conf"));
+        assert!(!matches("[[:foo:]]-*.conf", "a-foo.conf"));
+        assert!(matches("[[:foo:]a]", "a"));
+        assert!(!matches("[[:foo:]a]", "f"));
+        // A range whose end is `[` is empty (glibc): `a-[:digit:]`
+        // matches neither `a` nor `1`.
+        assert!(!matches("[a-[:digit:]]", "a"));
+        assert!(!matches("[a-[:digit:]]", "1"));
+        // Other classes.
+        assert!(matches("[[:xdigit:]]", "f"));
+        assert!(!matches("[[:xdigit:]]", "g"));
+        assert!(matches("[[:upper:]]", "Z"));
+        assert!(!matches("[[:upper:]]", "z"));
+        assert!(matches("[[:space:]]", " "));
+        assert!(!matches("[[:space:]]", "x"));
+        // A non-ASCII char is never a member of an ASCII class.
+        assert!(!matches("[[:alpha:]]", "é"));
+    }
+
+    #[test]
     #[cfg(unix)]
     fn redis_restore_aof_check_reads_mid_token_quoted_values() {
         // R5-R2: Redis parses `y"es"` as `yes`, so an included
@@ -4140,6 +4328,102 @@ DROP DATABASE appdb; --",
         // expected: the `no` wins and the restore may proceed.
         fs::write(data.join("conf.d").join("10-a.conf"), "# note\n").unwrap();
         assert!(redis_restore_aof_check(&data).is_ok());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn redis_restore_aof_check_decodes_hex_escapes_in_include_paths() {
+        // R6-R1: an include path written with `\x` escapes must
+        // resolve to the file Redis reads: `caf\xc3\xa9.conf`
+        // is `café.conf`, and its `appendonly yes` must be seen.
+        let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        let data = base.join("data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("café.conf"), "appendonly yes\n").unwrap();
+        fs::write(data.join("redis.conf"), "appendonly no\ninclude \"caf\\xc3\\xa9.conf\"\n")
+            .unwrap();
+        let err = redis_restore_aof_check(&data).unwrap_err();
+        assert!(err.contains("appendonly yes"), "{err}");
+        // A glob with the same escapes must match the file too.
+        fs::write(data.join("redis.conf"), "appendonly no\ninclude \"caf\\xc3\\xa9*.conf\"\n")
+            .unwrap();
+        assert!(
+            redis_restore_aof_check(&data).is_err(),
+            "a glob include with \\x escapes must still find café.conf"
+        );
+        // Escape-produced bytes that are not valid UTF-8 fail
+        // closed instead of checking the wrong file.
+        fs::write(data.join("redis.conf"), "appendonly no\ninclude \"caf\\xff.conf\"\n").unwrap();
+        let err = redis_restore_aof_check(&data).unwrap_err();
+        assert!(err.contains("not valid UTF-8"), "{err}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn redis_restore_aof_check_expands_posix_class_globs() {
+        // R6-R2: Redis expands includes with native glob(),
+        // so `[[:digit:]]` is a character class, not literal
+        // characters; a file it matches that enables AOF must
+        // be refused.
+        let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        let data = base.join("data");
+        fs::create_dir_all(data.join("conf.d")).unwrap();
+        fs::write(data.join("conf.d").join("1-persistence.conf"), "appendonly yes\n").unwrap();
+        fs::write(data.join("conf.d").join("a-other.conf"), "appendonly no\n").unwrap();
+        fs::write(data.join("redis.conf"), "appendonly no\ninclude conf.d/[[:digit:]]-*.conf\n")
+            .unwrap();
+        assert!(
+            redis_restore_aof_check(&data).is_err(),
+            "a POSIX-class glob include matching an AOF file must be refused"
+        );
+        // An unknown class matches nothing (glibc), so no file
+        // is loaded and the restore may proceed.
+        fs::write(data.join("redis.conf"), "appendonly no\ninclude conf.d/[[:foo:]]-*.conf\n")
+            .unwrap();
+        assert!(redis_restore_aof_check(&data).is_ok());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn redis_restore_aof_check_refuses_a_changed_dbfilename() {
+        // R6-R3: the restore writes `dump.rdb`; a conf that
+        // names a different `dbfilename` would make Redis load
+        // the other file after restart, so the check refuses
+        // before anything is stopped.
+        let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        let data = base.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let conf = data.join("redis.conf");
+        fs::write(&conf, "appendonly no\ndbfilename other.rdb\n").unwrap();
+        let err = redis_restore_aof_check(&data).unwrap_err();
+        assert!(err.contains("dbfilename"), "{err}");
+        assert!(err.contains("other.rdb"), "{err}");
+        // The daemon's own value passes, as does no value.
+        fs::write(&conf, "appendonly no\ndbfilename dump.rdb\n").unwrap();
+        assert!(redis_restore_aof_check(&data).is_ok());
+        fs::write(&conf, "appendonly no\n").unwrap();
+        assert!(redis_restore_aof_check(&data).is_ok());
+        // Last-wins: a later line overrides an earlier one.
+        fs::write(&conf, "appendonly no\ndbfilename other.rdb\ndbfilename dump.rdb\n").unwrap();
+        assert!(redis_restore_aof_check(&data).is_ok());
+        fs::write(&conf, "appendonly no\ndbfilename dump.rdb\ndbfilename other.rdb\n").unwrap();
+        assert!(redis_restore_aof_check(&data).is_err());
+        // Quoted values are unquoted before comparing.
+        fs::write(&conf, "appendonly no\ndbfilename \"other.rdb\"\n").unwrap();
+        assert!(redis_restore_aof_check(&data).is_err());
+        // The value in an included file counts, last-wins
+        // across files.
+        fs::write(data.join("extra.conf"), "dbfilename other.rdb\n").unwrap();
+        fs::write(&conf, "appendonly no\ninclude extra.conf\n").unwrap();
+        assert!(redis_restore_aof_check(&data).is_err());
+        fs::write(&conf, "appendonly no\ninclude extra.conf\ndbfilename dump.rdb\n").unwrap();
+        assert!(redis_restore_aof_check(&data).is_ok());
+        // A bare dbfilename fails closed.
+        fs::write(&conf, "appendonly no\ndbfilename\n").unwrap();
+        assert!(redis_restore_aof_check(&data).is_err());
         let _ = fs::remove_dir_all(&base);
     }
 

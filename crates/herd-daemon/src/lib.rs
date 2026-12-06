@@ -1416,6 +1416,75 @@ fn unix_secs(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// The result of classifying a service for `services.start` /
+/// `services.stop` (R6-C1): the store read guard plus the
+/// database lock when the target is a managed database service.
+/// Both guards borrow `DaemonState`; the struct exists so the
+/// classify -> lock -> revalidate sequence (R4-R7, R5-R7) lives
+/// in one place instead of being duplicated between the two
+/// handlers, and so a future handler cannot get the order wrong.
+struct ClassifiedService<'a> {
+    /// The store read guard. Held through the supervisor call on
+    /// the plain path; on the managed path it is the RETAKEN
+    /// guard (the classification guard was released before
+    /// `state.db` was taken, lock order db -> store).
+    store: tokio::sync::RwLockReadGuard<'a, StateStore>,
+    /// The database lock, present only while the target is still
+    /// a managed database service. `revalidate` drops it when the
+    /// service is no longer managed (R5-C5).
+    db_lock: Option<tokio::sync::MutexGuard<'a, ()>>,
+    /// Whether the target was managed at classification time.
+    managed: bool,
+}
+
+impl ClassifiedService<'_> {
+    /// Revalidate under the database lock: the service could have
+    /// been uninstalled between the classification and the lock. A
+    /// service that no longer exists is refused by the caller; one
+    /// that exists but is no longer managed is a plain service now.
+    /// That is reachable, not impossible: `db.uninstall` can
+    /// complete and `services.create` can re-add the same name
+    /// while this call waits on the db lock (R5-C5), so the lock
+    /// is dropped and the call proceeds without it. The store
+    /// guard is kept, so the plain path still holds it through
+    /// the supervisor call (R5-R7).
+    fn revalidate(&mut self, name: &str) {
+        if self.managed && self.store.db_service(name).is_none() {
+            self.db_lock.take();
+        }
+    }
+}
+
+/// Classify a service name for `services.start` / `services.stop`
+/// (R6-C1): refuse an unregistered name at classification (R5-C2),
+/// then take `state.db` only for a managed database service, with
+/// the classification guard released first (lock order
+/// db -> store -> supervisor, R5-R7). A plain service never waits
+/// behind a database lifecycle operation holding `state.db`
+/// (R4-R7), and the returned guard is held through the supervisor
+/// call, so `db.install` cannot register and start a service with
+/// this name in between and have the call run without `state.db`.
+/// `services.remove` needs the store write lock, so it cannot
+/// interleave either.
+async fn classify_service<'a>(
+    state: &'a DaemonState,
+    name: &str,
+) -> Result<ClassifiedService<'a>, String> {
+    let store = state.store.read().await;
+    let managed = match store.service(name) {
+        Some(_) => store.db_service(name).is_some(),
+        None => return Err(format!("service {name:?} does not exist")),
+    };
+    let (store, db_lock) = if managed {
+        drop(store);
+        let db_lock = state.db.lock().await;
+        (state.store.read().await, Some(db_lock))
+    } else {
+        (store, None)
+    };
+    Ok(ClassifiedService { store, db_lock, managed })
+}
+
 #[allow(clippy::too_many_lines)]
 async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
     if request.jsonrpc != "2.0" {
@@ -2968,59 +3037,23 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(name) => name.to_string(),
                 Err(response) => return response,
             };
-            // R4-R7: classify the target FIRST, before the
-            // database lock: a plain service must not wait
-            // behind a database lifecycle operation (backup,
-            // install) that holds `state.db`. R2-R11 took the
-            // lock first and dropped it after the lookup, which
-            // still made plain services wait for the lock.
-            // R5-R7: the classification guard is HELD through
-            // the supervisor call on the plain path, so
-            // `db.install` cannot register and start a service
-            // with this name in between and have the start run
-            // without `state.db`. `services.remove` needs the
-            // store write lock, so it cannot interleave either.
-            // For a managed service the guard is released
-            // before `state.db` is taken (lock order
-            // db -> store -> supervisor), then retaken and the
-            // classification revalidated; if the service is no
-            // longer managed by then, the revalidation guard is
-            // held through the supervisor call instead.
-            let store = state.store.read().await;
-            let managed = match store.service(&name) {
-                Some(_) => store.db_service(&name).is_some(),
-                None => {
-                    return invalid_params(request.id, format!("service {name:?} does not exist"));
-                }
+            // R6-C1: classify + lock + revalidate live in one
+            // helper (`classify_service`): classify first
+            // (R4-R7), the guard held through the supervisor
+            // call on the plain path, released before `state.db`
+            // and retaken on the managed path (R5-R7), ghost
+            // refused at classification (R5-C2).
+            let mut classified = match classify_service(&state, &name).await {
+                Ok(classified) => classified,
+                Err(message) => return invalid_params(request.id, message),
             };
-            // Take the database lock only for a managed
-            // database service; a plain service never touches it.
-            let (store, mut _db_lock) = if managed {
-                drop(store);
-                let db_lock = state.db.lock().await;
-                (state.store.read().await, Some(db_lock))
-            } else {
-                (store, None)
-            };
-            let def = match store.service(&name) {
+            let def = match classified.store.service(&name) {
                 Some(def) => def.clone(),
                 None => {
                     return invalid_params(request.id, format!("service {name:?} does not exist"));
                 }
             };
-            // Revalidate under the database lock: the service
-            // could have been uninstalled between the
-            // classification and the lock. A service that no
-            // longer exists is refused above; one that exists
-            // but is no longer managed is a plain service now.
-            // That is reachable, not impossible: `db.uninstall`
-            // can complete and `services.create` can re-add the
-            // same name while this start waits on the db lock
-            // (R5-C5), so the lock is dropped and the start
-            // proceeds without it.
-            if managed && store.db_service(&name).is_none() {
-                _db_lock.take();
-            }
+            classified.revalidate(&name);
             let mut supervisor = state.supervisor.lock().await;
             match supervisor.start(&def).await {
                 Ok(pid) => Response::success(
@@ -3038,44 +3071,17 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(name) => name.to_string(),
                 Err(response) => return response,
             };
-            // R4-R7: same classify-first as `services.start` —
-            // a plain service must not wait behind a database
-            // lifecycle operation holding `state.db`.
-            // R5-C2: a name that is not registered is refused
-            // HERE, at classification. The old code classified
-            // a ghost name as plain and let `supervisor.stop`
-            // report it, skipping `state.db` entirely, so a
-            // stop could race `db.install` and kill the child
-            // during its readiness wait, forcing an install
-            // rollback.
-            // R5-R7: same held-guard rule as `services.start`:
-            // the classification guard is held through the
-            // supervisor call on the plain path; the managed
-            // path releases it before `state.db`, retakes it,
-            // and revalidates.
-            let store = state.store.read().await;
-            let managed = match store.service(&name) {
-                Some(_) => store.db_service(&name).is_some(),
-                None => {
-                    return invalid_params(request.id, format!("service {name:?} does not exist"));
-                }
+            // R6-C1: same helper as `services.start`. A name
+            // that is not registered is refused at classification
+            // (R5-C2). If the service vanished entirely between
+            // classification and here, only possible on the
+            // managed path where the guard was released, the
+            // supervisor reports the unknown service itself.
+            let mut classified = match classify_service(&state, &name).await {
+                Ok(classified) => classified,
+                Err(message) => return invalid_params(request.id, message),
             };
-            let (store, mut _db_lock) = if managed {
-                drop(store);
-                let db_lock = state.db.lock().await;
-                (state.store.read().await, Some(db_lock))
-            } else {
-                (store, None)
-            };
-            // Revalidate under the lock: if the service is no
-            // longer managed, the lock is not needed. (If it
-            // vanished entirely between classification and
-            // here, only possible on the managed path where the
-            // guard was released, the supervisor reports the
-            // unknown service itself.)
-            if managed && store.db_service(&name).is_none() {
-                _db_lock.take();
-            }
+            classified.revalidate(&name);
             let mut supervisor = state.supervisor.lock().await;
             match supervisor.stop(&name).await {
                 Ok(code) => Response::success(
@@ -4440,6 +4446,37 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     );
                 }
             }
+            // R6-R4: revalidate the registration under a store
+            // read guard, and HOLD that guard through the side
+            // effects below (auto-create + `.env` write). The
+            // scope scan above ran lock-free on a cloned
+            // snapshot, so `projects.unlink` (store write) could
+            // remove the only registration in between; the
+            // revalidation catches that, and the held guard
+            // blocks any unlink until the effects land. The
+            // check is lexical (link, or parked-root coverage
+            // within the scan depth): the scan already proved
+            // the directory is a real Laravel project, so no
+            // walk is needed here, and the lock is never held
+            // across a filesystem walk. Lock order stays
+            // db -> store -> supervisor: this handler already
+            // holds `_db_lock`, and no supervisor lock is taken
+            // while the guard is held.
+            #[cfg(test)]
+            run_test_wire_env_hook();
+            let _store_guard = {
+                let store = state.store.read().await;
+                if !project_still_registered(&store.state, &path) {
+                    return invalid_params(
+                        request.id,
+                        format!(
+                            "project at {} is no longer known to the daemon (its registration was removed during the wire); park its parent with projects.park or link it with projects.link first",
+                            path.display()
+                        ),
+                    );
+                }
+                store
+            };
             // Auto-create the database first when the service
             // runs and the caller named one: wiring then points
             // at a database that exists. An already-existing
@@ -4562,6 +4599,52 @@ pub(crate) fn known_projects_in(
     }
     enriched.sort_by(|a, b| a.0.path.cmp(&b.0.path));
     enriched
+}
+
+/// Test-only hook that runs in `db.wire_env` after the `.env`
+/// validation and before the registration revalidation (R6-R4),
+/// so a test can unlink the project deterministically in that
+/// window and prove the revalidation catches it. Production code
+/// never sets it. Precedent: `TEST_PUBLISH_HOOK` in env.rs (R4-R6).
+#[cfg(test)]
+static TEST_WIRE_ENV_HOOK: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn run_test_wire_env_hook() {
+    let guard = TEST_WIRE_ENV_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hook) = guard.as_ref() {
+        hook();
+    }
+}
+
+/// Whether `path` is still covered by the daemon's project
+/// registrations in `state`: an exact link, or a project dir at
+/// most `KNOWN_SCAN_DEPTH` levels below a parked root (the same
+/// coverage `scan_projects` finds: root at depth 0, descending
+/// while `depth < max_depth`). Lexical only, no filesystem walk:
+/// the scope scan already proved the directory is a real Laravel
+/// project; this only re-checks the REGISTRATION, which is what
+/// `projects.unlink` / `projects.unpark` can remove while a wire
+/// runs (R6-R4). Used by `db.wire_env` to revalidate under a
+/// store read guard held through the side effects. Both paths are
+/// canonical (parked roots and links are stored canonical, the
+/// wire path is canonicalized at handler entry), so a lexical
+/// prefix check is sound here.
+fn project_still_registered(state: &State, path: &Path) -> bool {
+    if state.links.iter().any(|link| same_project(Path::new(&link.path), path)) {
+        return true;
+    }
+    state.parked_paths.iter().any(|root| {
+        let root = Path::new(root);
+        if same_project(root, path) {
+            return true;
+        }
+        match path.strip_prefix(root) {
+            Ok(relative) => relative.components().count() <= KNOWN_SCAN_DEPTH,
+            Err(_) => false,
+        }
+    })
 }
 
 fn known_projects(
@@ -5122,6 +5205,128 @@ mod tests {
         let state = State { version: 1, parked_paths: vec![], links: vec![], ..Default::default() };
         assert!(known_projects_in(&state, KNOWN_SCAN_DEPTH).is_empty());
         assert!(known_domains_in(&state, KNOWN_SCAN_DEPTH).is_empty());
+    }
+
+    #[test]
+    fn project_still_registered_matches_links_and_parked_coverage() {
+        // R6-R4: the revalidation is lexical — a link, or a
+        // project at most KNOWN_SCAN_DEPTH levels below a parked
+        // root (the same coverage scan_projects finds).
+        let guard = TempDirGuard::new("herd-still-registered");
+        let root = fs::canonicalize(guard.path()).unwrap();
+        let direct = root.join("myapp");
+        let nested = root.join("a").join("b").join("deep");
+        let too_deep = root.join("a").join("b").join("c").join("d").join("toofar");
+        // Outside the parked root: a second temp dir, so the
+        // parked root cannot cover it.
+        let outside_guard = TempDirGuard::new("herd-still-registered-outside");
+        let outside = fs::canonicalize(outside_guard.path()).unwrap().join("linked");
+        let state = State {
+            version: 1,
+            parked_paths: vec![path_string(&root)],
+            links: vec![Link { path: path_string(&outside), domain: "outside.test".into() }],
+            ..Default::default()
+        };
+        assert!(project_still_registered(&state, &root));
+        assert!(project_still_registered(&state, &direct));
+        assert!(project_still_registered(&state, &nested));
+        assert!(!project_still_registered(&state, &too_deep));
+        assert!(project_still_registered(&state, &outside));
+        // Removing the only registration unregisters it.
+        let unlinked = State { links: vec![], ..state.clone() };
+        assert!(!project_still_registered(&unlinked, &outside));
+        let unparked = State { parked_paths: vec![], ..state.clone() };
+        assert!(!project_still_registered(&unparked, &direct));
+    }
+
+    /// Register a test-only wire hook that sleeps in
+    /// `db.wire_env` after validation and before the
+    /// revalidation; unregisters on drop, so a panic cannot
+    /// leak it into another test. (Same pattern as
+    /// `PublishHookGuard` in env.rs, R4-R6.)
+    struct WireHookGuard;
+    impl WireHookGuard {
+        fn sleep(millis: u64) -> Self {
+            let mut guard = TEST_WIRE_ENV_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(Box::new(move || {
+                std::thread::sleep(std::time::Duration::from_millis(millis));
+            }));
+            WireHookGuard
+        }
+    }
+    impl Drop for WireHookGuard {
+        fn drop(&mut self) {
+            let mut guard = TEST_WIRE_ENV_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+        }
+    }
+
+    // Multi-thread: the hook blocks its worker thread with a
+    // plain sleep, so the unlink issued by this task needs a
+    // second worker to run while the wire is in the hook.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wire_env_refuses_a_project_unlinked_mid_wire() {
+        // R6-R4: an unlink landing after the scope scan but
+        // before the side effects must fail the wire, not let
+        // it create a database and edit .env for a project the
+        // daemon no longer knows. The hook widens the window
+        // deterministically (400 ms); the unlink is issued
+        // 100 ms in, while the wire is still in the hook.
+        let guard = TempDirGuard::new("herd-wire-unlink-race");
+        let config_dir = guard.path().join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let state = DaemonState::load(&config_dir).unwrap();
+        let project = guard.path().join("myapp");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("artisan"), "#!/usr/bin/env php\n").unwrap();
+        fs::write(project.join("composer.json"), r#"{"require": {"laravel/framework": "^12.0"}}"#)
+            .unwrap();
+        let original_env = "DB_HOST=x\n";
+        fs::write(project.join(".env"), original_env).unwrap();
+        dispatch_result(&state, "projects.link", json!({"path": project, "domain": "myapp"}))
+            .await
+            .unwrap();
+        // A postgres service definition, not running: the wire
+        // still edits .env for it, but creates no database.
+        {
+            let mut store = state.store.write().await;
+            store.state.db_services.push(DbService {
+                name: "postgres".into(),
+                db_type: "postgres".into(),
+                version: "17.12".into(),
+                binary_dir: guard.path().join("bin").to_string_lossy().into_owned(),
+                data_dir: guard.path().join("data").to_string_lossy().into_owned(),
+                port: 5432,
+                source: "postgres-archive".into(),
+                autostart: false,
+                installed_at: 0,
+            });
+        }
+        let _hook = WireHookGuard::sleep(400);
+        let wire_state = Arc::clone(&state);
+        let wire_project = project.clone();
+        let wire = tokio::spawn(async move {
+            dispatch(
+                rpc_request(
+                    "db.wire_env",
+                    json!({"path": wire_project, "name": "postgres", "category": "database", "database": "myapp"}),
+                ),
+                wire_state,
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let unlinked = dispatch_result(&state, "projects.unlink", json!({"path": project})).await;
+        assert!(unlinked.is_ok(), "{unlinked:?}");
+        let response = wire.await.unwrap();
+        let error = response.error.expect("the raced wire must fail");
+        assert_eq!(error.code, -32602);
+        assert!(error.message.contains("no longer known"), "{}", error.message);
+        assert_eq!(fs::read_to_string(project.join(".env")).unwrap(), original_env);
+        assert!(
+            !project.join(".env.universal-herd.bak").exists(),
+            "no backup may be taken by a failed wire"
+        );
     }
 
     #[test]
