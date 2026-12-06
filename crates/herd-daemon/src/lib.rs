@@ -153,6 +153,19 @@ pub struct DaemonState {
     /// shape as `certs` held across the blocking certificate
     /// call in `domains.secure`).
     runtimes: Mutex<()>,
+    /// Serializes database lifecycle operations: `db.install`,
+    /// `db.uninstall`, and the five client handlers (`db.create`,
+    /// `db.drop`, `db.connection`, `db.backup`, `db.restore`) all
+    /// take this lock and hold it through the whole handler, so a
+    /// client call cannot use a service an uninstall is removing.
+    /// They used to share the `runtimes` lock, which made a long
+    /// database download or dump block project runtime commands
+    /// that need the same guard (F7). Lock order: this lock
+    /// before any store lock, never the reverse, and no handler
+    /// takes both this lock and `runtimes`. Holding it across the
+    /// `spawn_blocking` install and removal is safe: the blocking
+    /// closures take no locks, so there is no circular wait.
+    db: Mutex<()>,
     /// The running HTTP proxy (PR-1), if `proxy.start` was called.
     /// Only the proxy handlers touch this slot; the HTTP request
     /// handler never locks it, so it cannot deadlock against the
@@ -189,6 +202,7 @@ impl DaemonState {
             certs: Mutex::new(()),
             trust: Mutex::new(()),
             runtimes: Mutex::new(()),
+            db: Mutex::new(()),
             proxy: Mutex::new(None),
             dns: Mutex::new(None),
         }))
@@ -1093,14 +1107,15 @@ async fn db_service_running(state: &DaemonState, name: &str) -> Result<DbService
     Ok(service)
 }
 
-/// Remove a database service's registry row and service
-/// definition after a failed install/start, ignoring missing
-/// rows: rollback must not fail because one of the two was
-/// never written. The error is returned: a caller that ignores
-/// a failed rollback would report "rolled back" while the rows
-/// are still registered.
-async fn rollback_db_registration(state: &DaemonState, name: &str) -> Result<(), String> {
-    let mut store = state.store.write().await;
+/// Remove a database service's registry row and service definition
+/// after a failed install/start, ignoring missing rows: rollback
+/// must not fail because one of the two was never written. Takes
+/// the store guard from the caller, so a caller that already holds
+/// the store write lock (the readiness rollback, F6) can deregister
+/// without re-locking. The error is returned: a caller that ignores
+/// a failed rollback would report "rolled back" while the rows are
+/// still registered.
+fn deregister_db_service(store: &mut StateStore, name: &str) -> Result<(), String> {
     store
         .apply(|s| {
             let _ = s.remove_service(name);
@@ -1108,6 +1123,13 @@ async fn rollback_db_registration(state: &DaemonState, name: &str) -> Result<(),
             Ok(())
         })
         .map_err(|error| error.to_string())
+}
+
+/// Same as `deregister_db_service`, taking the store write lock
+/// itself, for callers that do not hold it yet.
+async fn rollback_db_registration(state: &DaemonState, name: &str) -> Result<(), String> {
+    let mut store = state.store.write().await;
+    deregister_db_service(&mut store, name)
 }
 
 /// Remove a directory, treating a missing directory as success:
@@ -3239,11 +3261,11 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(action) => action,
                 Err(message) => return internal_error(request.id, message),
             };
-            // One runtime-operation lock for the whole handler
-            // (see the `runtimes` field): the install + register
+            // One database-lifecycle lock for the whole handler
+            // (see the `db` field): the install + register
             // + start cannot interleave with an uninstall
             // removing the same service.
-            let _runtime_lock = state.runtimes.lock().await;
+            let _db_lock = state.db.lock().await;
             let config_dir = state.config_dir().to_path_buf();
             let version_for_install = version.clone();
             let db_type_for_install = db_type.clone();
@@ -3412,7 +3434,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     }
                 }
             }
-            let Some(pid) = started else {
+            let Some(mut pid) = started else {
                 let cleanup_error = remove_db_install_dirs(
                     &installed.source,
                     &installed.binary_dir,
@@ -3456,24 +3478,59 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Err(error) => Some(format!("readiness check task failed: {error}")),
             };
             let ready_message = if ready_message.is_none() {
-                let alive = {
+                // Report the PID of the process that is actually
+                // running now, not the one the start loop spawned:
+                // a concurrent stop + start during readiness can
+                // replace the process, and the old PID would be
+                // stale (F5). `pid` reaps first, so `None` means
+                // the child exited in between.
+                let current = {
                     let mut supervisor = state.supervisor.lock().await;
-                    supervisor.is_running(&name)
+                    supervisor.pid(&name)
                 };
-                if alive {
-                    None
-                } else {
-                    Some("database service exited during readiness; check its log".to_string())
+                match current {
+                    Some(current_pid) => {
+                        pid = current_pid;
+                        None
+                    }
+                    None => {
+                        Some("database service exited during readiness; check its log".to_string())
+                    }
                 }
             } else {
                 ready_message
             };
             if let Some(message) = ready_message {
-                {
-                    let mut supervisor = state.supervisor.lock().await;
-                    let _ = supervisor.stop(&name).await;
+                // Roll back under the store write lock first, then
+                // the supervisor lock, across the stop, the
+                // deregistration, and the dir removal (F6): the old
+                // code stopped under the supervisor lock, released
+                // it, and only then deregistered, so a concurrent
+                // `services.start` could spawn a replacement from
+                // the still-registered definition and the rollback
+                // would delete the install dirs under the live
+                // process. The store write lock blocks that start;
+                // the supervisor lock blocks stop/start. Only stop
+                // when a child is actually running; if the stop
+                // fails, fail closed and deregister nothing, so
+                // the live service stays registered.
+                let mut store = state.store.write().await;
+                let mut supervisor = state.supervisor.lock().await;
+                let stop_result = if supervisor.is_running(&name) {
+                    supervisor.stop(&name).await
+                } else {
+                    Ok(None)
+                };
+                if let Err(stop_error) = stop_result {
+                    return internal_error(
+                        request.id,
+                        format!(
+                            "database service {name:?} started but did not become ready: {message}; rollback failed: could not stop the service: {stop_error}; the install was NOT rolled back, check {}",
+                            log_path.display()
+                        ),
+                    );
                 }
-                if let Err(rollback_error) = rollback_db_registration(&state, &name).await {
+                if let Err(rollback_error) = deregister_db_service(&mut store, &name) {
                     return internal_error(
                         request.id,
                         format!(
@@ -3526,7 +3583,11 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     return invalid_params(request.id, "params.delete_data must be a boolean");
                 }
             };
-            let _runtime_lock = state.runtimes.lock().await;
+            // One database-lifecycle lock for the whole handler
+            // (see the `db` field): the stop + delete +
+            // unregister cannot interleave with a client call
+            // using this service.
+            let _db_lock = state.db.lock().await;
             let service = {
                 let store = state.store.read().await;
                 match store.db_service(&name) {
@@ -3603,10 +3664,10 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             if let Err(message) = db::validate_database_name(&database) {
                 return invalid_params(request.id, message);
             }
-            // One runtime-operation lock for the whole handler
-            // (see the `runtimes` field): the operation cannot
+            // One database-lifecycle lock for the whole handler
+            // (see the `db` field): the operation cannot
             // interleave with an uninstall removing this service.
-            let _runtime_lock = state.runtimes.lock().await;
+            let _db_lock = state.db.lock().await;
             let service = match db_service_running(&state, &name).await {
                 Ok(service) => service,
                 Err(message) => return invalid_params(request.id, message),
@@ -3640,10 +3701,10 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             if let Err(message) = db::validate_database_name(&database) {
                 return invalid_params(request.id, message);
             }
-            // One runtime-operation lock for the whole handler
-            // (see the `runtimes` field): the operation cannot
+            // One database-lifecycle lock for the whole handler
+            // (see the `db` field): the operation cannot
             // interleave with an uninstall removing this service.
-            let _runtime_lock = state.runtimes.lock().await;
+            let _db_lock = state.db.lock().await;
             let service = match db_service_running(&state, &name).await {
                 Ok(service) => service,
                 Err(message) => return invalid_params(request.id, message),
@@ -3677,10 +3738,10 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     return invalid_params(request.id, "params.database must be a string");
                 }
             };
-            // One runtime-operation lock for the whole handler
-            // (see the `runtimes` field): the operation cannot
+            // One database-lifecycle lock for the whole handler
+            // (see the `db` field): the operation cannot
             // interleave with an uninstall removing this service.
-            let _runtime_lock = state.runtimes.lock().await;
+            let _db_lock = state.db.lock().await;
             let service = match db_service_running(&state, &name).await {
                 Ok(service) => service,
                 Err(message) => return invalid_params(request.id, message),
@@ -3737,10 +3798,10 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     "params.file must be an absolute path (the daemon resolves nothing relative to the caller)",
                 );
             }
-            // One runtime-operation lock for the whole handler
-            // (see the `runtimes` field): the operation cannot
+            // One database-lifecycle lock for the whole handler
+            // (see the `db` field): the operation cannot
             // interleave with an uninstall removing this service.
-            let _runtime_lock = state.runtimes.lock().await;
+            let _db_lock = state.db.lock().await;
             let service = match db_service_running(&state, &name).await {
                 Ok(service) => service,
                 Err(message) => return invalid_params(request.id, message),
@@ -3785,10 +3846,10 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     "params.file must be an absolute path (the daemon resolves nothing relative to the caller)",
                 );
             }
-            // One runtime-operation lock for the whole handler
-            // (see the `runtimes` field): the operation cannot
+            // One database-lifecycle lock for the whole handler
+            // (see the `db` field): the operation cannot
             // interleave with an uninstall removing this service.
-            let _runtime_lock = state.runtimes.lock().await;
+            let _db_lock = state.db.lock().await;
             let service = match db_service_running(&state, &name).await {
                 Ok(service) => service,
                 Err(message) => return invalid_params(request.id, message),

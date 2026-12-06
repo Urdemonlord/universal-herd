@@ -1075,15 +1075,99 @@ pub fn postgres_drop(bin_dir: &Path, port: u16, database: &str) -> Result<(), St
 }
 
 /// Temp path for a backup in flight: a unique file in the same
-/// directory as the target, so the rename into place stays on one
-/// filesystem. The caller dumps into this path and renames it over
-/// the target only on success; a failed dump leaves no partial
-/// file behind to block a retry, and two concurrent backups to
-/// the same target cannot interleave.
+/// directory as the target, so the finalize stays on one filesystem.
+/// The caller dumps into this path and finalizes it into place only
+/// on success; a failed dump leaves no partial file behind to block
+/// a retry, and two concurrent backups to the same target cannot
+/// interleave.
 fn backup_temp_path(file: &Path) -> PathBuf {
     let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let parent = file.parent().unwrap_or_else(|| Path::new(""));
     parent.join(format!(".herd-backup-{name}-{}", unique_suffix()))
+}
+
+/// Move a finished backup into place without replacing a file that
+/// appeared at the target after the preflight check: `fs::rename`
+/// on Unix silently overwrites an existing destination, which would
+/// break the backup contract ("the target must not already exist").
+/// A hard link fails when the destination exists, on Unix and on
+/// Windows, and the temp file lives in the same directory as the
+/// target, so the link stays on one filesystem. The temp file is
+/// removed afterwards either way.
+///
+/// A link failure that is not a target race (a filesystem without
+/// hard links, such as exFAT or FAT32, or a cross-device target)
+/// falls back to an exclusive create + copy (`finalize_backup_by_copy`),
+/// which keeps the same no-overwrite contract.
+fn finalize_backup(tmp: &Path, file: &Path) -> Result<(), String> {
+    match fs::hard_link(tmp, file) {
+        Ok(()) => {
+            let _ = fs::remove_file(tmp);
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(tmp);
+            Err(format!("backup target {} already exists; remove it first", file.display()))
+        }
+        Err(error) => {
+            // The link itself failed, not a target race: the
+            // filesystem may not support hard links at all
+            // (exFAT/FAT32), or the target may be on another
+            // device. The copy helper removes the temp file on
+            // every path, including its own failures, so this
+            // arm must not remove it again.
+            finalize_backup_by_copy(tmp, file).map_err(|copy_error| {
+                format!(
+                    "failed to move backup into {}: {copy_error} (hard link failed: {error})",
+                    file.display()
+                )
+            })
+        }
+    }
+}
+
+/// Copy a finished backup into place when the filesystem cannot
+/// hard-link it. The target is created with `create_new` (O_EXCL
+/// on Unix, CREATE_NEW on Windows): an atomic no-replace create,
+/// so a file that appears at the target in between still fails
+/// instead of being overwritten. Never `fs::rename` here: it
+/// overwrites on Unix and would reopen the TOCTOU hole
+/// `finalize_backup` closed. A failed copy removes the partial
+/// target and the temp file, so no half-written backup is left
+/// behind; the temp file is removed on every path.
+fn finalize_backup_by_copy(tmp: &Path, file: &Path) -> Result<(), String> {
+    let mut dest = match fs::OpenOptions::new().write(true).create_new(true).open(file) {
+        Ok(dest) => dest,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(tmp);
+            return Err(format!(
+                "backup target {} already exists; remove it first",
+                file.display()
+            ));
+        }
+        Err(error) => {
+            let _ = fs::remove_file(tmp);
+            return Err(format!("failed to create backup target {}: {error}", file.display()));
+        }
+    };
+    let mut src = match fs::File::open(tmp) {
+        Ok(src) => src,
+        Err(error) => {
+            drop(dest);
+            let _ = fs::remove_file(file);
+            let _ = fs::remove_file(tmp);
+            return Err(format!("failed to read backup temp file {}: {error}", tmp.display()));
+        }
+    };
+    if let Err(error) = std::io::copy(&mut src, &mut dest) {
+        drop(dest);
+        let _ = fs::remove_file(file);
+        let _ = fs::remove_file(tmp);
+        return Err(format!("failed to copy backup into {}: {error}", file.display()));
+    }
+    drop(dest);
+    let _ = fs::remove_file(tmp);
+    Ok(())
 }
 
 /// Dump one PostgreSQL database to `file` with `pg_dump`. The
@@ -1118,8 +1202,7 @@ pub fn postgres_backup(
         let _ = fs::remove_file(&tmp);
         return Err(error);
     }
-    fs::rename(&tmp, file)
-        .map_err(|e| format!("failed to move backup into {}: {e}", file.display()))?;
+    finalize_backup(&tmp, file)?;
     Ok(())
 }
 
@@ -1298,8 +1381,7 @@ pub fn mysql_backup(bin_dir: &Path, port: u16, database: &str, file: &Path) -> R
         let _ = fs::remove_file(&tmp);
         return Err(error);
     }
-    fs::rename(&tmp, file)
-        .map_err(|e| format!("failed to move backup into {}: {e}", file.display()))?;
+    finalize_backup(&tmp, file)?;
     Ok(())
 }
 
@@ -1691,11 +1773,16 @@ DROP DATABASE appdb; --",
             writeln!(file, "  if [ \"$1\" = \"-f\" ]; then echo partial > \"$2\"; fi").unwrap();
             writeln!(file, "  shift").unwrap();
             writeln!(file, "done").unwrap();
+            writeln!(file, "echo herd-fixture-ran >&2").unwrap();
             writeln!(file, "exit 1").unwrap();
         }
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         let target = dir.join("dump.sql");
-        let _ = postgres_backup(&dir, 5432, "appdb", &target).unwrap_err();
+        let err = postgres_backup(&dir, 5432, "appdb", &target).unwrap_err();
+        assert!(
+            err.contains("herd-fixture-ran"),
+            "dump fixture did not reach its intentional failure: {err}"
+        );
         assert!(!target.exists(), "failed backup left a partial file at the target");
         let leftovers: Vec<_> = fs::read_dir(&dir)
             .unwrap()
@@ -1705,6 +1792,140 @@ DROP DATABASE appdb; --",
             .collect();
         assert!(leftovers.is_empty(), "failed backup left temp files behind: {leftovers:?}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn postgres_backup_does_not_overwrite_target_that_appears_during_dump() {
+        // F1: the preflight check is not a reservation. A file
+        // that appears at the target while the dump runs must
+        // survive: the finalize must fail instead of silently
+        // overwriting it. The fixture creates the target itself
+        // (it knows the temp file's directory) and then succeeds.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("pg_dump");
+        {
+            let mut file = fs::File::create(&script).unwrap();
+            writeln!(file, "#!/bin/sh").unwrap();
+            writeln!(file, "out=\"\"").unwrap();
+            writeln!(file, "while [ $# -gt 0 ]; do").unwrap();
+            writeln!(file, "  if [ \"$1\" = \"-f\" ]; then out=\"$2\"; echo dumped > \"$2\"; fi")
+                .unwrap();
+            writeln!(file, "  shift").unwrap();
+            writeln!(file, "done").unwrap();
+            writeln!(file, "echo intruder > \"$(dirname \"$out\")/dump.sql\"").unwrap();
+            writeln!(file, "exit 0").unwrap();
+        }
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let target = dir.join("dump.sql");
+        let err = postgres_backup(&dir, 5432, "appdb", &target).unwrap_err();
+        assert!(
+            err.contains("already exists"),
+            "backup overwrote the target instead of failing: {err}"
+        );
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "intruder\n",
+            "backup overwrote the file that appeared during the dump"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".herd-backup-"))
+            .collect();
+        assert!(leftovers.is_empty(), "failed backup left temp files behind: {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalize_backup_by_copy_copies_temp_into_place() {
+        // R3: the copy fallback itself, unit-tested directly.
+        let dir = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let tmp = dir.join("tmp.sql");
+        let target = dir.join("dump.sql");
+        fs::write(&tmp, "dumped\n").unwrap();
+        finalize_backup_by_copy(&tmp, &target).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "dumped\n");
+        assert!(!tmp.exists(), "copy fallback left the temp file behind");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalize_backup_by_copy_refuses_existing_target() {
+        // R3: the exclusive create must fail, not overwrite, when
+        // the target appears in between; the pre-existing file
+        // survives untouched and the temp file is removed.
+        let dir = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let tmp = dir.join("tmp.sql");
+        let target = dir.join("dump.sql");
+        fs::write(&tmp, "dumped\n").unwrap();
+        fs::write(&target, "intruder\n").unwrap();
+        let err = finalize_backup_by_copy(&tmp, &target).unwrap_err();
+        assert!(err.contains("already exists"), "copy fallback overwrote the target: {err}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "intruder\n");
+        assert!(!tmp.exists(), "failed copy left the temp file behind");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalize_backup_by_copy_removes_partial_target_when_copy_fails() {
+        // R3: a failed copy must not leave a half-written backup
+        // behind. The temp file here is a directory, so opening
+        // it succeeds but reading it fails (EISDIR): the empty
+        // target created by the exclusive create is removed, and
+        // the error surfaces. (A directory, not chmod 000: the
+        // tests can run as root, where mode bits do not block a
+        // read.)
+        let dir = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let tmp = dir.join("tmp.sql");
+        let target = dir.join("dump.sql");
+        fs::create_dir(&tmp).unwrap();
+        let err = finalize_backup_by_copy(&tmp, &target).unwrap_err();
+        // On Unix opening a directory succeeds and the read fails
+        // with EISDIR during the copy; on Windows opening a
+        // directory fails outright (Access denied), so the failure
+        // surfaces at the open instead of the copy. Either way the
+        // contract is the same: an error is returned and the
+        // partial target is removed.
+        assert!(
+            err.contains("failed to copy") || err.contains("failed to read backup temp file"),
+            "unexpected error: {err}"
+        );
+        assert!(!target.exists(), "failed copy left a partial target behind");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn finalize_backup_falls_back_to_copy_when_hard_link_fails() {
+        // R3: the dispatch, end to end. /tmp and /dev/shm are
+        // separate tmpfs mounts, so a hard link between them
+        // fails with EXDEV, exactly like a link onto an exFAT
+        // stick (whose filesystem has no hard links at all).
+        // The probe link must fail first: if the two dirs ever
+        // land on one filesystem, this test would silently stop
+        // exercising the fallback.
+        let probe_src = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        let probe_dst = PathBuf::from("/dev/shm").join(format!("herd-db-test-{}", unique_suffix()));
+        fs::write(&probe_src, "x").unwrap();
+        assert!(
+            fs::hard_link(&probe_src, &probe_dst).is_err(),
+            "probe hard link across /tmp and /dev/shm succeeded; the fallback is not exercised here"
+        );
+        let _ = fs::remove_file(&probe_src);
+        let tmp = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        let target = PathBuf::from("/dev/shm").join(format!("herd-db-test-{}", unique_suffix()));
+        fs::write(&tmp, "dumped\n").unwrap();
+        finalize_backup(&tmp, &target).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "dumped\n");
+        assert!(!tmp.exists(), "finalize left the temp file behind");
+        let _ = fs::remove_file(&target);
     }
 
     #[test]

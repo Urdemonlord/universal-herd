@@ -29,10 +29,12 @@ service sama dengan nama database service (`postgres`,
 1. Tipe harus dikenal (`postgres`, `mysql`); versi harus sama dengan versi yang dipin
    (PostgreSQL 17.12, MySQL 8.0.46) atau tidak disebut sama
    sekali. Versi lain ditolak, bukan diinstal.
-2. Install berjalan di blocking thread di bawah satu
-   runtime-operation lock (pola yang sama dengan
-   `runtimes.install`): install + register + start tidak bisa
-   disela uninstall yang menghapus service yang sama.
+2. Install berjalan di blocking thread di bawah satu database
+   lock (`state.db`): install + register + start tidak bisa
+   disela operasi database lain (termasuk uninstall service
+   yang sama). Runtime command (`runtimes.*`) memakai lock-nya
+   sendiri dan bisa berjalan selagi install database memegang
+   lock-nya.
 3. PostgreSQL Windows: unduh zip EDB + `.sha256`-nya,
    verifikasi hash, ekstrak ke temp dir, probe versi,
    `initdb` ke temp data dir lalu rename atomik ke tempatnya
@@ -60,10 +62,19 @@ service sama dengan nama database service (`postgres`,
 6. Setelah start, readiness di-poll sampai 60 detik:
    `pg_isready` / `mysqladmin ping`, bukan cuma TCP connect
    (server menerima koneksi sebelum siap menjawab query).
-   Readiness yang gagal me-rollback SELURUH install (stop,
-   unregister, hapus data dir, plus hapus bin hanya untuk
-   install arsip; install sistem tidak menghapus binari
-   sistem), jadi service setengah jadi tidak pernah tertinggal.
+   Readiness yang gagal me-rollback install (stop, unregister,
+   hapus data dir yang dibuat percobaan ini, plus hapus bin
+   hanya untuk install arsip; install sistem tidak menghapus
+   binari sistem), jadi service setengah jadi tidak pernah
+   tertinggal. Empat pengecualian: data dir yang di-reuse dari
+   install sebelumnya dipertahankan; bila rollback registry
+   sendiri gagal, error dilaporkan dan file yang terdaftar
+   dipertahankan (tidak ada penghapusan dir); bila stop
+   gagal, install TIDAK di-rollback sama sekali, service tetap
+   terdaftar dan mungkin masih berjalan, error melaporkan log
+   untuk diperiksa; dan bila penghapusan dir gagal setelah
+   deregistrasi berhasil, install sudah di-rollback tapi
+   direktorinya bisa tertinggal, error melaporkannya.
 
 Layout tersimpan: `binary_dir` adalah version root
 (`databases/bin/<type>/<version>`, tools di `bin/` di dalamnya)

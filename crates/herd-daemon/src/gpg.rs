@@ -420,7 +420,6 @@ fn read_be_u32(data: &[u8], i: usize) -> Result<u32, String> {
     Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
-/// Read an MPI (RFC 4880 section 3.2): a two-octet bit count followed by
 /// Left-pad a signature MPI to the RSA modulus size: RFC 4880
 /// section 3.2 MPIs omit leading zero octets, so a valid signature
 /// can be shorter than the modulus. Longer than the modulus is
@@ -441,6 +440,7 @@ fn pad_signature_to_key_size(mut sig: Vec<u8>, key_size: usize) -> Result<Vec<u8
     Ok(sig)
 }
 
+/// Read an MPI (RFC 4880 section 3.2): a two-octet bit count followed by
 /// that many bits, big-endian. The encoding must be canonical: the unused
 /// top bits of the first byte must be zero.
 fn read_mpi(data: &[u8], i: usize) -> Result<(Vec<u8>, usize), String> {
