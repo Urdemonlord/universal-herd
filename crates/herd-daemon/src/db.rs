@@ -1824,6 +1824,39 @@ fn redis_info_persistence(bin_dir: &Path, port: u16) -> Result<(bool, bool, u64)
     }
 }
 
+/// The `dbfilename` the running instance saves under
+/// (R7-R1/R7-R4/R7-R5): `CONFIG GET dbfilename` via the same
+/// `redis-cli` path the backup poll already uses. The piped
+/// output is two lines, `dbfilename` then the value; a
+/// `N) "value"` form is accepted too, so the parse does not
+/// depend on the client's output style. The daemon passes
+/// `--dir <data_dir>` on the command line, so `dir` is always
+/// the data dir and only the filename can differ from the
+/// managed `dump.rdb`.
+pub fn redis_active_dbfilename(bin_dir: &Path, port: u16) -> Result<String, String> {
+    let out = run_redis_cli(bin_dir, port, &["CONFIG", "GET", "dbfilename"])?;
+    let mut lines = out.lines().map(|line| {
+        let line = line.trim();
+        // Numbered form: `1) "value"`. Strip the `N) ` prefix
+        // only when it is actually there, so a plain value that
+        // starts with a digit keeps it: `2dump.rdb` is a
+        // filename, not the number 2 followed by `dump.rdb`
+        // (stripping it unconditionally would misread the live
+        // name as `dump.rdb` and let a stale backup through).
+        let after_digits = line.trim_start_matches(|c: char| c.is_ascii_digit());
+        let line = after_digits.strip_prefix(") ").unwrap_or(line);
+        line.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')).unwrap_or(line)
+    });
+    for line in lines.by_ref() {
+        if line == "dbfilename" {
+            return lines.next().map(str::to_string).ok_or_else(|| {
+                "redis-cli CONFIG GET dbfilename printed the key without a value".to_string()
+            });
+        }
+    }
+    Err(format!("redis-cli CONFIG GET dbfilename printed no dbfilename line: {out:?}"))
+}
+
 /// Unix time in seconds, for the BGSAVE boundary wait below.
 /// The clock is the server's own (loopback), so it agrees with
 /// `LASTSAVE`; a pre-epoch clock reads as 0, so the wait runs
@@ -1871,6 +1904,19 @@ pub fn redis_backup(bin_dir: &Path, data_dir: &Path, port: u16, file: &Path) -> 
         return Err(format!("backup directory {} does not exist", parent.display()));
     }
     let before = redis_lastsave(bin_dir, port)?;
+    // R7-R1: refuse before BGSAVE when the running instance
+    // saves under another filename. BGSAVE would update that
+    // file while the copy below reads `dump.rdb`, so the backup
+    // would publish stale data and report success. The check
+    // runs after LASTSAVE (the instance already proved it
+    // answers) and before the second-wait, so a refusal costs
+    // no waiting.
+    let active = redis_active_dbfilename(bin_dir, port)?;
+    if active != "dump.rdb" {
+        return Err(format!(
+            "the running instance saves under dbfilename {active:?}, not dump.rdb; a backup would copy a stale dump.rdb. Migrate the live snapshot first (CONFIG SET dbfilename dump.rdb, then BGSAVE), or restart the instance with the managed configuration, then back up again"
+        ));
+    }
     wait_for_next_second(before);
     let bgsave = run_redis_cli(bin_dir, port, &["BGSAVE"])?;
     if !bgsave.contains("Background saving started") {
@@ -2226,23 +2272,40 @@ fn redis_glob_class_match(pattern: &[char], ch: Option<&char>) -> Option<(bool, 
         false
     };
     let mut matched = false;
+    // R7-R3: glibc fails the whole bracket when an unknown class
+    // is REACHED while matching ("fail when reached", proven
+    // against glibc `fnmatch`, 15 cases): a member that matched
+    // BEFORE the unknown class still counts
+    // (`[[:digit:][:foo:]]` matches `1`), but no member after
+    // it can (`[[:foo:]a]` matches nothing, not even `a`), and
+    // under negation an unknown class always fails the bracket
+    // (`[![:foo:]]` matches nothing). The flag records that an
+    // unknown class was reached; later members are parsed (so
+    // the bracket still ends at the right `]`) but cannot match.
+    let mut poisoned = false;
     let mut first = true;
     while i < pattern.len() && (pattern[i] != ']' || first) {
         first = false;
         // POSIX character class (R6-R2): `[:digit:]` etc. inside
         // brackets, as glibc `fnmatch` does for Redis's native
-        // `glob()`. Checked before the range rule, so
-        // `a-[:digit:]` keeps glibc's empty-range behavior (a
-        // range from `a` to `[`, then `:digit:` as literals). An
-        // unknown class name contributes no members: glibc's
-        // `[[:foo:]]` matches no file at all.
+        // `glob()`. Checked before the range rule, so a class in
+        // member position parses as a class; a class in
+        // range-end position is handled by the range branch
+        // below (R7-R3 follow-up), not here.
         if pattern[i] == '['
             && i + 1 < pattern.len()
             && pattern[i + 1] == ':'
-            && let Some((class_matched, consumed)) = redis_glob_posix_class(&pattern[i..], ch)
+            && let Some((class, consumed)) = redis_glob_posix_class(&pattern[i..], ch)
         {
-            if class_matched {
-                matched = true;
+            match class {
+                PosixClassMatch::Known(class_matched) => {
+                    if !poisoned && class_matched {
+                        matched = true;
+                    }
+                }
+                PosixClassMatch::Unknown => {
+                    poisoned = true;
+                }
             }
             i += consumed;
             continue;
@@ -2250,12 +2313,32 @@ fn redis_glob_class_match(pattern: &[char], ch: Option<&char>) -> Option<(bool, 
         // No closing `:]` after a `[:`: not a class construct;
         // fall through and let `[` be a literal character below.
         if i + 2 < pattern.len() && pattern[i + 1] == '-' && pattern[i + 2] != ']' {
-            if pattern[i] <= ch && ch <= pattern[i + 2] {
-                matched = true;
+            // R7-R3 (follow-up): a class after the hyphen is
+            // NOT a range end. glibc reads `X-[:class:]` as a
+            // construct that contributes no members and poisons
+            // the bracket exactly like an unknown class
+            // (`[.-[:digit:]]` matches neither `/` nor `5`, and
+            // `[0.-[:digit:]]` still matches `0`, the member
+            // before it), whether the class name is known or
+            // not. A well-formed `[:name:]` after the hyphen is
+            // consumed whole and sets `poisoned`; without a
+            // closing `:]` it is not a class, and the `[` stays
+            // a literal range end.
+            if pattern[i + 2] == '['
+                && i + 3 < pattern.len()
+                && pattern[i + 3] == ':'
+                && let Some((_, consumed)) = redis_glob_posix_class(&pattern[i + 2..], ch)
+            {
+                poisoned = true;
+                i += 2 + consumed;
+            } else {
+                if !poisoned && pattern[i] <= ch && ch <= pattern[i + 2] {
+                    matched = true;
+                }
+                i += 3;
             }
-            i += 3;
         } else {
-            if pattern[i] == ch {
+            if !poisoned && pattern[i] == ch {
                 matched = true;
             }
             i += 1;
@@ -2264,22 +2347,30 @@ fn redis_glob_class_match(pattern: &[char], ch: Option<&char>) -> Option<(bool, 
     if i >= pattern.len() {
         return None;
     }
-    Some((matched != negated, i + 1))
+    // A poisoned bracket matches only when a member matched
+    // before the unknown class and the bracket is not negated;
+    // otherwise the unknown class fails it outright (R7-R3).
+    Some((if poisoned { matched && !negated } else { matched != negated }, i + 1))
+}
+
+/// What a `[:name:]` construct means: a known class (whether `ch`
+/// is a member) or an unknown class name. glibc fails the whole
+/// bracket when an unknown class is REACHED while matching
+/// (R7-R3), so the caller must tell the two apart.
+enum PosixClassMatch {
+    Known(bool),
+    Unknown,
 }
 
 /// Match `ch` against a POSIX character class `[:name:]` at the
-/// start of `pattern` (which begins with `[:`). Returns
-/// (matched, chars consumed including `[:` and `:]`), or `None`
+/// start of `pattern` (which begins with `[:`). Returns the
+/// match and the chars consumed including `[:` and `:]`, or `None`
 /// when there is no closing `:]` (not a class construct). The 12
 /// standard classes, ASCII-only (C locale, as Redis's `glob()`
 /// runs): `alnum alpha blank cntrl digit graph lower print
-/// punct space upper xdigit`. An unknown class name matches
-/// nothing: verified against glibc `glob()`, `[[:foo:]]`
-/// matches no file, it does NOT fall back to literal chars,
-/// but the construct is still consumed, so the rest of the
-/// bracket keeps parsing. `[.` collating elements and `[=`
+/// punct space upper xdigit`. `[.` collating elements and `[=`
 /// equivalence classes are left as literal characters.
-fn redis_glob_posix_class(pattern: &[char], ch: char) -> Option<(bool, usize)> {
+fn redis_glob_posix_class(pattern: &[char], ch: char) -> Option<(PosixClassMatch, usize)> {
     let mut j = 2;
     while j + 1 < pattern.len() && !(pattern[j] == ':' && pattern[j + 1] == ']') {
         j += 1;
@@ -2289,19 +2380,21 @@ fn redis_glob_posix_class(pattern: &[char], ch: char) -> Option<(bool, usize)> {
     }
     let name: String = pattern[2..j].iter().collect();
     let matched = match name.as_str() {
-        "alnum" => ch.is_ascii_alphanumeric(),
-        "alpha" => ch.is_ascii_alphabetic(),
-        "blank" => ch == ' ' || ch == '\t',
-        "cntrl" => ch.is_ascii_control(),
-        "digit" => ch.is_ascii_digit(),
-        "graph" => ch.is_ascii_graphic(),
-        "lower" => ch.is_ascii_lowercase(),
-        "print" => ch.is_ascii() && !ch.is_ascii_control(),
-        "punct" => ch.is_ascii_punctuation(),
-        "space" => ch.is_ascii_whitespace(),
-        "upper" => ch.is_ascii_uppercase(),
-        "xdigit" => ch.is_ascii_hexdigit(),
-        _ => false,
+        "alnum" => PosixClassMatch::Known(ch.is_ascii_alphanumeric()),
+        "alpha" => PosixClassMatch::Known(ch.is_ascii_alphabetic()),
+        "blank" => PosixClassMatch::Known(ch == ' ' || ch == '\t'),
+        "cntrl" => PosixClassMatch::Known(ch.is_ascii_control()),
+        "digit" => PosixClassMatch::Known(ch.is_ascii_digit()),
+        "graph" => PosixClassMatch::Known(ch.is_ascii_graphic()),
+        "lower" => PosixClassMatch::Known(ch.is_ascii_lowercase()),
+        "print" => PosixClassMatch::Known(ch.is_ascii() && !ch.is_ascii_control()),
+        "punct" => PosixClassMatch::Known(ch.is_ascii_punctuation()),
+        // R7-R2: C-locale `space` includes vertical tab (0x0B),
+        // which `char::is_ascii_whitespace` excludes.
+        "space" => PosixClassMatch::Known(ch == '\x0B' || ch.is_ascii_whitespace()),
+        "upper" => PosixClassMatch::Known(ch.is_ascii_uppercase()),
+        "xdigit" => PosixClassMatch::Known(ch.is_ascii_hexdigit()),
+        _ => PosixClassMatch::Unknown,
     };
     Some((matched, j + 2))
 }
@@ -2635,7 +2728,11 @@ fn check_redis_conf_text(
 /// (R5-R6). The effective `dbfilename` is tracked the same way
 /// (R6-R3): a restore writes `dump.rdb`, so a conf that names a
 /// different dump file is refused before anything is stopped.
-pub fn redis_restore_aof_check(data_dir: &Path) -> Result<(), String> {
+/// Walk the restore conf and report the effective `appendonly`
+/// flag and `dbfilename` (both last-wins, includes + `dir`),
+/// shared by the preflight refusal below and by
+/// `redis_conf_dbfilename` (R7-R5).
+fn redis_conf_effective(data_dir: &Path) -> Result<(bool, Option<String>), String> {
     let conf = data_dir.join("redis.conf");
     let mut enabled = false;
     let mut dbfilename: Option<String> = None;
@@ -2645,11 +2742,47 @@ pub fn redis_restore_aof_check(data_dir: &Path) -> Result<(), String> {
     // `dir` directives move it from there in textual order.
     let mut cwd = data_dir.to_path_buf();
     check_redis_conf_file(&conf, 0, &mut visited, &mut enabled, &mut cwd, &mut dbfilename)?;
+    Ok((enabled, dbfilename))
+}
+
+/// The effective `dbfilename` the conf in `data_dir` names
+/// (last-wins across includes), or `None` when it is unset
+/// (Redis defaults to `dump.rdb`). Used by the restore
+/// preflight's active/config comparison (R7-R5).
+pub fn redis_conf_dbfilename(data_dir: &Path) -> Result<Option<String>, String> {
+    Ok(redis_conf_effective(data_dir)?.1)
+}
+
+/// Refuse a restore when the running instance's live snapshot
+/// and the restart configuration disagree about the dump file
+/// (R7-R5): the instance saves under the active name, the
+/// restart would load the conf's name, and a rollback would put
+/// back a `dump.rdb` that never held the live data. The caller
+/// runs this before stopping anything, while the instance is
+/// still up.
+pub fn redis_restore_active_matches_conf(
+    bin_dir: &Path,
+    port: u16,
+    data_dir: &Path,
+) -> Result<(), String> {
+    let active = redis_active_dbfilename(bin_dir, port)?;
+    let conf = redis_conf_dbfilename(data_dir)?.unwrap_or_else(|| "dump.rdb".to_string());
+    if active != conf {
+        return Err(format!(
+            "the running instance saves under dbfilename {active:?}, but the configuration it would restart from names {conf:?}; restoring dump.rdb would not touch the live snapshot, and a rollback would put back a stale file. Migrate the live snapshot first (CONFIG SET dbfilename dump.rdb, then BGSAVE), or restart the instance with the managed configuration, then restore again"
+        ));
+    }
+    Ok(())
+}
+
+pub fn redis_restore_aof_check(data_dir: &Path) -> Result<(), String> {
+    let conf = data_dir.join("redis.conf");
+    let (enabled, dbfilename) = redis_conf_effective(data_dir)?;
     if let Some(name) = &dbfilename
         && name != "dump.rdb"
     {
         return Err(format!(
-            "{} sets dbfilename to {name}; a restore only replaces dump.rdb, and Redis would load {name} instead. Set dbfilename dump.rdb in the conf, then restore again",
+            "{} sets dbfilename to {name}; a restore only replaces dump.rdb, and Redis would load {name} instead. The live snapshot lives in the file the instance was started with. Editing the conf alone does not move it. Migrate it first (CONFIG SET dbfilename dump.rdb, then BGSAVE), or restart the instance with the managed configuration, then restore again",
             conf.display()
         ));
     }
@@ -3790,8 +3923,11 @@ DROP DATABASE appdb; --",
     /// file, `BGSAVE` arms the save, `ping` answers PONG, and
     /// `INFO persistence` reports the same pending counter as
     /// `rdb_bgsave_in_progress` / `rdb_last_save_time` (the
-    /// backup poll reads INFO, not LASTSAVE, since R4-R1). The
-    /// save is NOT written by `BGSAVE`: a real server saves in
+    /// backup poll reads INFO, not LASTSAVE, since R4-R1).
+    /// `CONFIG GET dbfilename` answers from a
+    /// `$STATE/dbfilename` file, defaulting to `dump.rdb` when
+    /// the file is absent (R7-R1).
+    /// The save is NOT written by `BGSAVE`: a real server saves in
     /// the background, after the call returns, and a background
     /// task the fake spawns would die with the shim (the runner
     /// kills the whole process group when the child exits), so
@@ -3801,7 +3937,7 @@ DROP DATABASE appdb; --",
     #[cfg(unix)]
     fn write_fake_redis_cli(bin: &Path, state_dir: &Path, data_dir: &Path) {
         let body = format!(
-            "#!/bin/sh\nSTATE=\"{}\"\nDATA=\"{}\"\nCMD=\"\"\nfor a in \"$@\"; do CMD=\"$a\"; done\ncase \"$CMD\" in\n  LASTSAVE) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then N=$(($(cat \"$STATE/lastsave\" 2>/dev/null || echo 0) + 1)); echo \"$N\" > \"$STATE/lastsave\"; printf 'REDIS0012fake-rdb' > \"$DATA/dump.rdb\"; fi; fi; cat \"$STATE/lastsave\" 2>/dev/null || echo 0;;\n  persistence) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then N=$(($(cat \"$STATE/lastsave\" 2>/dev/null || echo 0) + 1)); echo \"$N\" > \"$STATE/lastsave\"; printf 'REDIS0012fake-rdb' > \"$DATA/dump.rdb\"; fi; fi; LS=$(cat \"$STATE/lastsave\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then IP=1; else IP=0; fi; printf '# Persistence\\nrdb_bgsave_in_progress:%s\\nrdb_last_bgsave_status:ok\\nrdb_last_save_time:%s\\n' \"$IP\" \"$LS\";;\n  BGSAVE) echo 1 > \"$STATE/pending\"; echo \"Background saving started\";;\n  ping) echo PONG;;\n  *) echo \"unexpected redis-cli command: $CMD\" >&2; exit 1;;\nesac\n",
+            "#!/bin/sh\nSTATE=\"{}\"\nDATA=\"{}\"\nCMD=\"\"\nfor a in \"$@\"; do CMD=\"$a\"; done\ncase \"$CMD\" in\n  LASTSAVE) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then N=$(($(cat \"$STATE/lastsave\" 2>/dev/null || echo 0) + 1)); echo \"$N\" > \"$STATE/lastsave\"; printf 'REDIS0012fake-rdb' > \"$DATA/dump.rdb\"; fi; fi; cat \"$STATE/lastsave\" 2>/dev/null || echo 0;;\n  persistence) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then N=$(($(cat \"$STATE/lastsave\" 2>/dev/null || echo 0) + 1)); echo \"$N\" > \"$STATE/lastsave\"; printf 'REDIS0012fake-rdb' > \"$DATA/dump.rdb\"; fi; fi; LS=$(cat \"$STATE/lastsave\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then IP=1; else IP=0; fi; printf '# Persistence\\nrdb_bgsave_in_progress:%s\\nrdb_last_bgsave_status:ok\\nrdb_last_save_time:%s\\n' \"$IP\" \"$LS\";;\n  BGSAVE) echo 1 > \"$STATE/pending\"; echo \"Background saving started\";;\n  dbfilename) echo \"dbfilename\"; cat \"$STATE/dbfilename\" 2>/dev/null || echo \"dump.rdb\";;\n  ping) echo PONG;;\n  *) echo \"unexpected redis-cli command: $CMD\" >&2; exit 1;;\nesac\n",
             state_dir.display(),
             data_dir.display()
         );
@@ -3829,6 +3965,87 @@ DROP DATABASE appdb; --",
 
     #[test]
     #[cfg(unix)]
+    fn redis_active_dbfilename_reads_the_running_instances_name() {
+        // R7-R1: `CONFIG GET dbfilename` is the running
+        // instance's answer, not the conf's. The fake answers
+        // from its `$STATE/dbfilename` file, defaulting to
+        // `dump.rdb` when the file is absent.
+        let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        let bin = base.join("bin");
+        let data = base.join("data");
+        let state = base.join("state");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        write_fake_redis_cli(&bin, &state, &data);
+        assert_eq!(redis_active_dbfilename(&bin, 6379).unwrap(), "dump.rdb");
+        fs::write(state.join("dbfilename"), "custom.rdb").unwrap();
+        assert_eq!(redis_active_dbfilename(&bin, 6379).unwrap(), "custom.rdb");
+        // A value starting with a digit is a filename, not a
+        // numbered-form prefix: `2dump.rdb` must come back
+        // whole, or a backup would misread it as `dump.rdb`
+        // and publish stale data.
+        fs::write(state.join("dbfilename"), "2dump.rdb").unwrap();
+        assert_eq!(redis_active_dbfilename(&bin, 6379).unwrap(), "2dump.rdb");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn redis_backup_refuses_a_running_instance_with_a_custom_dbfilename() {
+        // R7-R1: when the instance saves under another name,
+        // BGSAVE would update that file while the copy reads
+        // `dump.rdb`, so the backup must refuse before BGSAVE
+        // and publish nothing, leaving the stale `dump.rdb`
+        // and the target untouched.
+        let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        let bin = base.join("bin");
+        let data = base.join("data");
+        let state = base.join("state");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        write_fake_redis_cli(&bin, &state, &data);
+        fs::write(state.join("dbfilename"), "custom.rdb").unwrap();
+        fs::write(data.join("dump.rdb"), "REDIS0012stale-rdb").unwrap();
+        let target = base.join("dump.rdb");
+        let err = redis_backup(&bin, &data, 6379, &target).unwrap_err();
+        assert!(err.contains("custom.rdb"), "{err}");
+        assert!(!target.exists(), "a refused backup publishes nothing");
+        assert_eq!(fs::read_to_string(data.join("dump.rdb")).unwrap(), "REDIS0012stale-rdb");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn redis_restore_active_matches_conf_compares_live_and_restart_names() {
+        // R7-R5: the live snapshot and the restart conf must
+        // name the same file, or a restore (and its rollback)
+        // would operate on a `dump.rdb` that never held the
+        // live data. The check runs while the instance is up.
+        let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        let bin = base.join("bin");
+        let data = base.join("data");
+        let state = base.join("state");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        write_fake_redis_cli(&bin, &state, &data);
+        // Unset in the conf means the Redis default, dump.rdb.
+        fs::write(data.join("redis.conf"), "appendonly no\n").unwrap();
+        assert_eq!(redis_conf_dbfilename(&data).unwrap(), None);
+        redis_restore_active_matches_conf(&bin, 6379, &data).unwrap();
+        // Conf names custom.rdb, live instance still dump.rdb.
+        fs::write(data.join("redis.conf"), "dbfilename custom.rdb\n").unwrap();
+        assert_eq!(redis_conf_dbfilename(&data).unwrap().as_deref(), Some("custom.rdb"));
+        let err = redis_restore_active_matches_conf(&bin, 6379, &data).unwrap_err();
+        assert!(err.contains("custom.rdb"), "{err}");
+        assert!(err.contains("dump.rdb"), "{err}");
+        // Both name custom.rdb: the check passes.
+        fs::write(state.join("dbfilename"), "custom.rdb").unwrap();
+        redis_restore_active_matches_conf(&bin, 6379, &data).unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn redis_backup_does_not_overwrite_target_that_appears_during_bgsave() {
         // F1 for Redis: the preflight check is not a
         // reservation. A file that appears at the target while
@@ -3843,7 +4060,7 @@ DROP DATABASE appdb; --",
         fs::create_dir_all(&data).unwrap();
         let target = base.join("dump.rdb");
         let body = format!(
-            "#!/bin/sh\nSTATE=\"{}\"\nDATA=\"{}\"\nTARGET=\"{}\"\nCMD=\"\"\nfor a in \"$@\"; do CMD=\"$a\"; done\ncase \"$CMD\" in\n  LASTSAVE) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then N=$(($(cat \"$STATE/lastsave\" 2>/dev/null || echo 0) + 1)); echo \"$N\" > \"$STATE/lastsave\"; printf 'REDIS0012fake-rdb' > \"$DATA/dump.rdb\"; fi; fi; cat \"$STATE/lastsave\" 2>/dev/null || echo 0;;\n  persistence) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then N=$(($(cat \"$STATE/lastsave\" 2>/dev/null || echo 0) + 1)); echo \"$N\" > \"$STATE/lastsave\"; printf 'REDIS0012fake-rdb' > \"$DATA/dump.rdb\"; fi; fi; LS=$(cat \"$STATE/lastsave\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then IP=1; else IP=0; fi; printf '# Persistence\\nrdb_bgsave_in_progress:%s\\nrdb_last_bgsave_status:ok\\nrdb_last_save_time:%s\\n' \"$IP\" \"$LS\";;\n  BGSAVE) echo 1 > \"$STATE/pending\"; printf 'intruder\\n' > \"$TARGET\"; echo \"Background saving started\";;\n  ping) echo PONG;;\n  *) echo \"unexpected redis-cli command: $CMD\" >&2; exit 1;;\nesac\n",
+            "#!/bin/sh\nSTATE=\"{}\"\nDATA=\"{}\"\nTARGET=\"{}\"\nCMD=\"\"\nfor a in \"$@\"; do CMD=\"$a\"; done\ncase \"$CMD\" in\n  LASTSAVE) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then N=$(($(cat \"$STATE/lastsave\" 2>/dev/null || echo 0) + 1)); echo \"$N\" > \"$STATE/lastsave\"; printf 'REDIS0012fake-rdb' > \"$DATA/dump.rdb\"; fi; fi; cat \"$STATE/lastsave\" 2>/dev/null || echo 0;;\n  persistence) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then N=$(($(cat \"$STATE/lastsave\" 2>/dev/null || echo 0) + 1)); echo \"$N\" > \"$STATE/lastsave\"; printf 'REDIS0012fake-rdb' > \"$DATA/dump.rdb\"; fi; fi; LS=$(cat \"$STATE/lastsave\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then IP=1; else IP=0; fi; printf '# Persistence\\nrdb_bgsave_in_progress:%s\\nrdb_last_bgsave_status:ok\\nrdb_last_save_time:%s\\n' \"$IP\" \"$LS\";;\n  BGSAVE) echo 1 > \"$STATE/pending\"; printf 'intruder\\n' > \"$TARGET\"; echo \"Background saving started\";;\n  dbfilename) echo \"dbfilename\"; cat \"$STATE/dbfilename\" 2>/dev/null || echo \"dump.rdb\";;\n  ping) echo PONG;;\n  *) echo \"unexpected redis-cli command: $CMD\" >&2; exit 1;;\nesac\n",
             state.display(),
             data.display(),
             target.display()
@@ -3894,7 +4111,7 @@ DROP DATABASE appdb; --",
             .unwrap();
         fs::write(state.join("lastsave"), now.to_string()).unwrap();
         let body = format!(
-            "#!/bin/sh\nSTATE=\"{}\"\nDATA=\"{}\"\nCMD=\"\"\nfor a in \"$@\"; do CMD=\"$a\"; done\ncase \"$CMD\" in\n  LASTSAVE) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then date +%s > \"$STATE/lastsave\"; printf 'REDIS0012fake-rdb' > \"$DATA/dump.rdb\"; fi; fi; cat \"$STATE/lastsave\" 2>/dev/null || echo 0;;\n  persistence) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then date +%s > \"$STATE/lastsave\"; printf 'REDIS0012fake-rdb' > \"$DATA/dump.rdb\"; fi; fi; LS=$(cat \"$STATE/lastsave\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then IP=1; else IP=0; fi; printf '# Persistence\\nrdb_bgsave_in_progress:%s\\nrdb_last_bgsave_status:ok\\nrdb_last_save_time:%s\\n' \"$IP\" \"$LS\";;\n  BGSAVE) echo 1 > \"$STATE/pending\"; echo \"Background saving started\";;\n  ping) echo PONG;;\n  *) echo \"unexpected redis-cli command: $CMD\" >&2; exit 1;;\nesac\n",
+            "#!/bin/sh\nSTATE=\"{}\"\nDATA=\"{}\"\nCMD=\"\"\nfor a in \"$@\"; do CMD=\"$a\"; done\ncase \"$CMD\" in\n  LASTSAVE) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then date +%s > \"$STATE/lastsave\"; printf 'REDIS0012fake-rdb' > \"$DATA/dump.rdb\"; fi; fi; cat \"$STATE/lastsave\" 2>/dev/null || echo 0;;\n  persistence) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then date +%s > \"$STATE/lastsave\"; printf 'REDIS0012fake-rdb' > \"$DATA/dump.rdb\"; fi; fi; LS=$(cat \"$STATE/lastsave\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then IP=1; else IP=0; fi; printf '# Persistence\\nrdb_bgsave_in_progress:%s\\nrdb_last_bgsave_status:ok\\nrdb_last_save_time:%s\\n' \"$IP\" \"$LS\";;\n  BGSAVE) echo 1 > \"$STATE/pending\"; echo \"Background saving started\";;\n  dbfilename) echo \"dbfilename\"; cat \"$STATE/dbfilename\" 2>/dev/null || echo \"dump.rdb\";;\n  ping) echo PONG;;\n  *) echo \"unexpected redis-cli command: $CMD\" >&2; exit 1;;\nesac\n",
             state.display(),
             data.display()
         );
@@ -3929,7 +4146,7 @@ DROP DATABASE appdb; --",
         fs::create_dir_all(&data).unwrap();
         fs::create_dir_all(&state).unwrap();
         let body = format!(
-            "#!/bin/sh\nSTATE=\"{}\"\nDATA=\"{}\"\nCMD=\"\"\nfor a in \"$@\"; do CMD=\"$a\"; done\ncase \"$CMD\" in\n  LASTSAVE) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then echo 2 > \"$STATE/lastsave\"; printf 'REDIS0012requested-save' > \"$DATA/dump.rdb\"; fi; fi; cat \"$STATE/lastsave\" 2>/dev/null || echo 0;;\n  persistence) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then echo 2 > \"$STATE/lastsave\"; printf 'REDIS0012requested-save' > \"$DATA/dump.rdb\"; fi; fi; LS=$(cat \"$STATE/lastsave\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then IP=1; else IP=0; fi; printf '# Persistence\\nrdb_bgsave_in_progress:%s\\nrdb_last_bgsave_status:ok\\nrdb_last_save_time:%s\\n' \"$IP\" \"$LS\";;\n  BGSAVE) echo 1 > \"$STATE/lastsave\"; printf 'REDIS0012auto-snapshot' > \"$DATA/dump.rdb\"; echo 2 > \"$STATE/pending\"; echo \"Background saving started\";;\n  ping) echo PONG;;\n  *) echo \"unexpected redis-cli command: $CMD\" >&2; exit 1;;\nesac\n",
+            "#!/bin/sh\nSTATE=\"{}\"\nDATA=\"{}\"\nCMD=\"\"\nfor a in \"$@\"; do CMD=\"$a\"; done\ncase \"$CMD\" in\n  LASTSAVE) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then echo 2 > \"$STATE/lastsave\"; printf 'REDIS0012requested-save' > \"$DATA/dump.rdb\"; fi; fi; cat \"$STATE/lastsave\" 2>/dev/null || echo 0;;\n  persistence) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then echo 2 > \"$STATE/lastsave\"; printf 'REDIS0012requested-save' > \"$DATA/dump.rdb\"; fi; fi; LS=$(cat \"$STATE/lastsave\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then IP=1; else IP=0; fi; printf '# Persistence\\nrdb_bgsave_in_progress:%s\\nrdb_last_bgsave_status:ok\\nrdb_last_save_time:%s\\n' \"$IP\" \"$LS\";;\n  BGSAVE) echo 1 > \"$STATE/lastsave\"; printf 'REDIS0012auto-snapshot' > \"$DATA/dump.rdb\"; echo 2 > \"$STATE/pending\"; echo \"Background saving started\";;\n  dbfilename) echo \"dbfilename\"; cat \"$STATE/dbfilename\" 2>/dev/null || echo \"dump.rdb\";;\n  ping) echo PONG;;\n  *) echo \"unexpected redis-cli command: $CMD\" >&2; exit 1;;\nesac\n",
             state.display(),
             data.display()
         );
@@ -3964,7 +4181,7 @@ DROP DATABASE appdb; --",
         fs::create_dir_all(&data).unwrap();
         fs::create_dir_all(&state).unwrap();
         let body = format!(
-            "#!/bin/sh\nSTATE=\"{}\"\nDATA=\"{}\"\nCMD=\"\"\nfor a in \"$@\"; do CMD=\"$a\"; done\ncase \"$CMD\" in\n  LASTSAVE) cat \"$STATE/lastsave\" 2>/dev/null || echo 0;;\n  persistence) LS=$(cat \"$STATE/lastsave\" 2>/dev/null || echo 0); printf '# Persistence\\nrdb_bgsave_in_progress:0\\nrdb_last_bgsave_status:ok\\nrdb_last_save_time:%s\\n' \"$LS\";;\n  BGSAVE) echo 1 > \"$STATE/lastsave\"; printf 'REDIS0012fast-save' > \"$DATA/dump.rdb\"; echo \"Background saving started\";;\n  ping) echo PONG;;\n  *) echo \"unexpected redis-cli command: $CMD\" >&2; exit 1;;\nesac\n",
+            "#!/bin/sh\nSTATE=\"{}\"\nDATA=\"{}\"\nCMD=\"\"\nfor a in \"$@\"; do CMD=\"$a\"; done\ncase \"$CMD\" in\n  LASTSAVE) cat \"$STATE/lastsave\" 2>/dev/null || echo 0;;\n  persistence) LS=$(cat \"$STATE/lastsave\" 2>/dev/null || echo 0); printf '# Persistence\\nrdb_bgsave_in_progress:0\\nrdb_last_bgsave_status:ok\\nrdb_last_save_time:%s\\n' \"$LS\";;\n  BGSAVE) echo 1 > \"$STATE/lastsave\"; printf 'REDIS0012fast-save' > \"$DATA/dump.rdb\"; echo \"Background saving started\";;\n  dbfilename) echo \"dbfilename\"; cat \"$STATE/dbfilename\" 2>/dev/null || echo \"dump.rdb\";;\n  ping) echo PONG;;\n  *) echo \"unexpected redis-cli command: $CMD\" >&2; exit 1;;\nesac\n",
             state.display(),
             data.display()
         );
@@ -4001,7 +4218,7 @@ DROP DATABASE appdb; --",
         fs::create_dir_all(&state).unwrap();
         fs::write(state.join("status"), "ok").unwrap();
         let body = format!(
-            "#!/bin/sh\nSTATE=\"{}\"\nDATA=\"{}\"\nCMD=\"\"\nfor a in \"$@\"; do CMD=\"$a\"; done\ncase \"$CMD\" in\n  LASTSAVE) cat \"$STATE/lastsave\" 2>/dev/null || echo 0;;\n  persistence) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then echo err > \"$STATE/status\"; fi; else echo ok > \"$STATE/status\"; echo 2 > \"$STATE/lastsave\"; printf 'REDIS0012foreign-save' > \"$DATA/dump.rdb\"; fi; LS=$(cat \"$STATE/lastsave\" 2>/dev/null || echo 0); ST=$(cat \"$STATE/status\" 2>/dev/null || echo ok); if [ \"$P\" -gt 0 ]; then IP=1; else IP=0; fi; printf '# Persistence\\nrdb_bgsave_in_progress:%s\\nrdb_last_bgsave_status:%s\\nrdb_last_save_time:%s\\n' \"$IP\" \"$ST\" \"$LS\";;\n  BGSAVE) echo 1 > \"$STATE/pending\"; echo \"Background saving started\";;\n  ping) echo PONG;;\n  *) echo \"unexpected redis-cli command: $CMD\" >&2; exit 1;;\nesac\n",
+            "#!/bin/sh\nSTATE=\"{}\"\nDATA=\"{}\"\nCMD=\"\"\nfor a in \"$@\"; do CMD=\"$a\"; done\ncase \"$CMD\" in\n  LASTSAVE) cat \"$STATE/lastsave\" 2>/dev/null || echo 0;;\n  persistence) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then echo err > \"$STATE/status\"; fi; else echo ok > \"$STATE/status\"; echo 2 > \"$STATE/lastsave\"; printf 'REDIS0012foreign-save' > \"$DATA/dump.rdb\"; fi; LS=$(cat \"$STATE/lastsave\" 2>/dev/null || echo 0); ST=$(cat \"$STATE/status\" 2>/dev/null || echo ok); if [ \"$P\" -gt 0 ]; then IP=1; else IP=0; fi; printf '# Persistence\\nrdb_bgsave_in_progress:%s\\nrdb_last_bgsave_status:%s\\nrdb_last_save_time:%s\\n' \"$IP\" \"$ST\" \"$LS\";;\n  BGSAVE) echo 1 > \"$STATE/pending\"; echo \"Background saving started\";;\n  dbfilename) echo \"dbfilename\"; cat \"$STATE/dbfilename\" 2>/dev/null || echo \"dump.rdb\";;\n  ping) echo PONG;;\n  *) echo \"unexpected redis-cli command: $CMD\" >&2; exit 1;;\nesac\n",
             state.display(),
             data.display()
         );
@@ -4192,13 +4409,50 @@ DROP DATABASE appdb; --",
         assert!(!matches("[![:digit:]]-*.conf", "1-x.conf"));
         assert!(matches("[[:digit:]a]-*.conf", "a-x.conf"));
         assert!(matches("[[:digit:]a]-*.conf", "1-x.conf"));
-        // An unknown class matches nothing (glibc does not fall
-        // back to literal chars), but the rest of the bracket
-        // still parses: `[[:foo:]a]` matches `a`, not `f`.
+        // R7-R3 (corrects round 6): glibc fails the whole
+        // bracket when an unknown class is REACHED. A member
+        // that matched BEFORE it still counts, but no member
+        // after it can, and under negation the bracket matches
+        // nothing at all. Verified against glibc fnmatch()
+        // (6 Dec 2026, 15 cases).
         assert!(!matches("[[:foo:]]-*.conf", "f-foo.conf"));
         assert!(!matches("[[:foo:]]-*.conf", "a-foo.conf"));
-        assert!(matches("[[:foo:]a]", "a"));
+        assert!(!matches("[[:foo:]a]", "a"));
         assert!(!matches("[[:foo:]a]", "f"));
+        assert!(!matches("[[:foo:]a-z]", "m"));
+        assert!(matches("[a[:foo:]]", "a"));
+        assert!(matches("[a-z[:foo:]]", "m"));
+        assert!(matches("[[:digit:][:foo:]]", "1"));
+        assert!(matches("[[:digit:][:foo:]]", "5"));
+        assert!(!matches("[[:digit:][:foo:]]", "a"));
+        assert!(!matches("[[:foo:][:digit:]]", "1"));
+        assert!(!matches("[![:foo:]]", "a"));
+        assert!(!matches("[![:foo:]]", "f"));
+        assert!(!matches("[![:foo:]]", "z"));
+        assert!(!matches("[![:digit:][:foo:]]", "x"));
+        assert!(!matches("[![:digit:][:foo:]]", "1"));
+        assert!(!matches("[![:foo:]a]", "a"));
+        assert!(!matches("[![:foo:]a]", "b"));
+        assert!(!matches("[a-[:foo:]]", "a"));
+        assert!(!matches("[a-[:foo:]]", "b"));
+        // R7-R3 (follow-up): a class after a hyphen is not a
+        // range end. glibc reads `X-[:class:]` as a construct
+        // that contributes no members and poisons the bracket
+        // like an unknown class, whether the class is known or
+        // not; a member before it still counts. Verified
+        // against glibc fnmatch() (6 Dec 2026, 12 cases).
+        assert!(!matches("[.-[:digit:]]", "/"));
+        assert!(!matches("[.-[:digit:]]", "5"));
+        assert!(!matches("[.-[:digit:]]", "."));
+        assert!(matches("[0.-[:digit:]]", "0"));
+        assert!(!matches("[0.-[:digit:]]", "5"));
+        assert!(!matches("[0.-[:digit:]]", "/"));
+        assert!(!matches("[.-[:digit:]0]", "0"));
+        assert!(!matches("[a-[:digit:]b]", "b"));
+        assert!(!matches("[!.-[:digit:]]", "x"));
+        assert!(!matches("[!.-[:digit:]]", "5"));
+        assert!(matches("[[:digit:].-[:foo:]]", "5"));
+        assert!(!matches("[[:digit:].-[:foo:]]", "/"));
         // A range whose end is `[` is empty (glibc): `a-[:digit:]`
         // matches neither `a` nor `1`.
         assert!(!matches("[a-[:digit:]]", "a"));
@@ -4210,6 +4464,12 @@ DROP DATABASE appdb; --",
         assert!(!matches("[[:upper:]]", "z"));
         assert!(matches("[[:space:]]", " "));
         assert!(!matches("[[:space:]]", "x"));
+        // R7-R2: C-locale `space` includes vertical tab (0x0B),
+        // which `char::is_ascii_whitespace` excludes.
+        assert!(matches("[[:space:]]", "\x0B"));
+        // R7-R2 (audit): `blank` is space + tab only in the C
+        // locale, so vertical tab is not a member here.
+        assert!(!matches("[[:blank:]]", "\x0B"));
         // A non-ASCII char is never a member of an ASCII class.
         assert!(!matches("[[:alpha:]]", "é"));
     }

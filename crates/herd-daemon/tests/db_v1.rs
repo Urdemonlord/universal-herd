@@ -616,14 +616,12 @@ async fn db_v1_full_flow_with_fake_postgres() {
         .await;
     assert!(message.contains("must be one of"), "{message}");
 
-    // R6-R4 (sequential end state): once the project is unparked,
-    // a wire of it fails and creates nothing. The concurrent
-    // version of this race (unlink landing mid-wire) is covered
-    // by the dispatch-level test
+    // Once the project is unparked, a wire of it fails and creates
+    // nothing. The concurrent version of this race (unlink landing
+    // mid-wire) is covered by the dispatch-level test
     // `wire_env_refuses_a_project_unlinked_mid_wire` in lib.rs,
     // which pins the revalidation deterministically with a test
-    // hook; the race closure itself is proven by the lock audit
-    // in pr39-triage-round6.md.
+    // hook.
     assert_eq!(client.ok("projects.unpark", json!({"path": parked})).await["parked"], false);
     let message = client
         .err_message(
@@ -776,6 +774,10 @@ except OSError:
   BGSAVE)
     echo 1 > "$DATA_DIR/.fake-pending"
     echo "Background saving started"
+    ;;
+  dbfilename)
+    echo "dbfilename"
+    cat "$DATA_DIR/.fake-dbfilename" 2>/dev/null || echo "dump.rdb"
     ;;
   *) echo "redis-cli: unsupported command in test shim: $CMD" >&2; exit 1;;
 esac
