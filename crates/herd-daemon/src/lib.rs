@@ -9,7 +9,7 @@ use db::{
     DB_READY_TIMEOUT, DbInstallAction, DbInstalled, autostart_services, connection_info, db_backup,
     db_create, db_drop, db_ready, db_restore, db_service_def, db_tools_dir, default_port,
     install_mysql_archive, install_plan as db_install_plan, install_postgres_archive,
-    install_postgres_system, pinned_version, wait_ready,
+    install_postgres_system, install_redis_system, pinned_version, wait_ready,
 };
 use directories::ProjectDirs;
 use dns::DnsHandle;
@@ -53,6 +53,7 @@ use tracing::{info, warn};
 pub mod certs;
 pub mod db;
 pub mod dns;
+pub mod env;
 pub mod gpg;
 pub mod install;
 pub mod proxy;
@@ -166,6 +167,22 @@ pub struct DaemonState {
     /// `spawn_blocking` install and removal is safe: the blocking
     /// closures take no locks, so there is no circular wait.
     db: Mutex<()>,
+    /// Serializes `.env` wiring (R7-C1): `db.wire_env` takes
+    /// this lock after the hook and holds it through the
+    /// revalidation scan and the side effects (database create
+    /// and the `.env` write), while the four `projects.{park,unpark,
+    /// link,unlink}` handlers take it before `store.write()`.
+    /// That makes the two sides mutually exclusive, so no
+    /// registration change can slip between the revalidation
+    /// and the effects, without holding the store read guard
+    /// across the subprocess and the write (which would stall
+    /// every new store reader behind a queued writer). Lock
+    /// order: `db` (taken by the wire handler first), then
+    /// this lock, then the store lock; the mutators take this
+    /// lock before the store write and never take `db`. No
+    /// handler takes this lock twice, and no store reader
+    /// takes it, so this order cannot deadlock.
+    wire: Mutex<()>,
     /// The running HTTP proxy (PR-1), if `proxy.start` was called.
     /// Only the proxy handlers touch this slot; the HTTP request
     /// handler never locks it, so it cannot deadlock against the
@@ -203,6 +220,7 @@ impl DaemonState {
             trust: Mutex::new(()),
             runtimes: Mutex::new(()),
             db: Mutex::new(()),
+            wire: Mutex::new(()),
             proxy: Mutex::new(None),
             dns: Mutex::new(None),
         }))
@@ -1132,6 +1150,288 @@ async fn rollback_db_registration(state: &DaemonState, name: &str) -> Result<(),
     deregister_db_service(&mut store, name)
 }
 
+/// Start a Redis service definition and wait until it answers
+/// its readiness probe. Used by the `db.restore` paths, so a
+/// failed restore can put the previous data back and prove the
+/// service runs again before reporting.
+async fn start_redis_and_wait(
+    state: &DaemonState,
+    def: &ServiceDef,
+    bin_dir: &Path,
+    port: u16,
+) -> Result<u32, String> {
+    let pid = {
+        let mut supervisor = state.supervisor.lock().await;
+        supervisor.start(def).await?
+    };
+    let ready_bin = bin_dir.to_path_buf();
+    let ready = tokio::task::spawn_blocking(move || {
+        wait_ready("redis", DB_READY_TIMEOUT, move || db_ready("redis", &ready_bin, port))
+    })
+    .await;
+    match ready {
+        Ok(Ok(())) => Ok(pid),
+        Ok(Err(message)) => Err(message),
+        Err(error) => Err(format!("readiness check task failed: {error}")),
+    }
+}
+
+/// Roll back a Redis restore after the replacement: stop the
+/// service, put the previous `dump.rdb` back, start again.
+/// Returns `Ok(())` when the service runs again on the previous
+/// dump. `reason` names the failure that triggered the rollback
+/// and is quoted in the error paths. Extracted (R7-R4) so the
+/// "did not start" path and the post-start dbfilename mismatch
+/// path share the same rollback mechanics; the callers format
+/// their own success message, because the mismatch path cannot
+/// honestly say "the previous data was restored" (the rollback
+/// puts the file back, but the service then loads whatever file
+/// the conf still names).
+#[allow(clippy::too_many_arguments)]
+async fn rollback_redis_restore(
+    state: &DaemonState,
+    name: &str,
+    def: &ServiceDef,
+    bin_dir: &Path,
+    port: u16,
+    data_dir: &Path,
+    log_path: &Path,
+    reason: &str,
+) -> Result<(), String> {
+    {
+        let mut supervisor = state.supervisor.lock().await;
+        let _ = supervisor.stop(name).await;
+    }
+    let rolled_back: Result<(), String> = match tokio::task::spawn_blocking({
+        let data_dir = data_dir.to_path_buf();
+        move || db::redis_restore_rollback(&data_dir)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => Err(format!("rollback task failed: {error}")),
+    };
+    if let Err(rollback_error) = rolled_back {
+        return Err(format!(
+            "{reason}; rolling back to the previous dump also failed: {rollback_error}; check {}",
+            log_path.display()
+        ));
+    }
+    start_redis_and_wait(state, def, bin_dir, port).await.map_err(|restart_error| {
+        format!(
+            "{reason}; the previous data was restored but the service could not be started again: {restart_error}; check {}",
+            log_path.display()
+        )
+    })?;
+    Ok(())
+}
+
+/// Restore a Redis instance (design doc Q7): the service is
+/// stopped, `dump.rdb` is replaced (the previous file kept as
+/// a safety copy), the service is started again, and readiness
+/// is polled. When the restart fails, the previous `dump.rdb`
+/// is put back and the service is started again, so a failed
+/// restore never leaves the instance with a dump it cannot
+/// load. The handler already checked that the service is
+/// installed and running; this function checks the file and
+/// the absent `database` before stopping anything.
+#[allow(clippy::too_many_arguments)]
+async fn restore_redis(
+    state: &DaemonState,
+    id: Value,
+    name: &str,
+    service: &DbService,
+    database: Option<String>,
+    file_path: &Path,
+    file: &str,
+) -> Response {
+    if database.is_some() {
+        return invalid_params(
+            id,
+            "Redis restore covers the whole instance; do not pass params.database",
+        );
+    }
+    let bin_dir = db_tools_dir(&service.source, &PathBuf::from(&service.binary_dir));
+    let data_dir = PathBuf::from(&service.data_dir);
+    let port = service.port;
+    let def = {
+        let store = state.store.read().await;
+        store.service(name).cloned()
+    };
+    let Some(def) = def else {
+        return internal_error(
+            id,
+            format!("database service {name:?} has no service definition; refusing to restore"),
+        );
+    };
+    let log_path = {
+        let supervisor = state.supervisor.lock().await;
+        supervisor.log_path(name)
+    };
+    // Check the file before stopping anything: a bad file is
+    // refused while the instance is still up.
+    let checked: Result<(), String> = match tokio::task::spawn_blocking({
+        let file_path = file_path.to_path_buf();
+        move || db::redis_restore_check(&file_path)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => Err(format!("restore check task failed: {error}")),
+    };
+    if let Err(message) = checked {
+        return invalid_params(id, message);
+    }
+    // R2-R12: refuse a restore while AOF is on, before the
+    // service is stopped: with AOF enabled Redis loads the AOF
+    // at startup and ignores the replaced dump.rdb, so the
+    // restore would report success while the old data is
+    // served. The conf check runs on a blocking thread (file
+    // I/O) like the file check above.
+    let aof_checked: Result<(), String> = match tokio::task::spawn_blocking({
+        let data_dir = data_dir.clone();
+        move || db::redis_restore_aof_check(&data_dir)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => Err(format!("restore AOF check task failed: {error}")),
+    };
+    if let Err(message) = aof_checked {
+        return invalid_params(id, message);
+    }
+    // R7-R5: refuse before stopping when the running instance's
+    // live snapshot and the restart conf disagree about the dump
+    // file. The instance saves under the active name, the restart
+    // would load the conf's name, and a rollback would put back a
+    // `dump.rdb` that never held the live data. This runs while
+    // the instance is still up, via the same redis-cli path the
+    // backup uses (R7-R1).
+    let active_checked: Result<(), String> = match tokio::task::spawn_blocking({
+        let bin_dir = bin_dir.clone();
+        let data_dir = data_dir.clone();
+        move || db::redis_restore_active_matches_conf(&bin_dir, port, &data_dir)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => Err(format!("restore active-dbfilename check task failed: {error}")),
+    };
+    if let Err(message) = active_checked {
+        return invalid_params(id, message);
+    }
+    // Stop, replace, start. A failure at any step reports with
+    // the service running again on its previous data whenever
+    // that is still possible.
+    #[cfg(test)]
+    run_test_restore_hook();
+    if let Err(message) = {
+        let mut supervisor = state.supervisor.lock().await;
+        supervisor.stop(name).await
+    } {
+        return internal_error(id, message);
+    }
+    let replaced: Result<(), String> = match tokio::task::spawn_blocking({
+        let data_dir = data_dir.clone();
+        let file_path = file_path.to_path_buf();
+        move || db::redis_restore_replace(&data_dir, &file_path)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => Err(format!("restore task failed: {error}")),
+    };
+    if let Err(message) = replaced {
+        return match start_redis_and_wait(state, &def, &bin_dir, port).await {
+            Ok(_) => internal_error(
+                id,
+                format!("{message}; the service was started again with its previous data"),
+            ),
+            Err(restart_error) => internal_error(
+                id,
+                format!(
+                    "{message}; the service could not be started again: {restart_error}; check {}",
+                    log_path.display()
+                ),
+            ),
+        };
+    }
+    match start_redis_and_wait(state, &def, &bin_dir, port).await {
+        Ok(_) => {
+            // R7-R4: PONG only proves the service answers, not
+            // what it loaded. The conf is re-read at start, so
+            // a `dbfilename` change between the preflight and
+            // this start would serve another dataset while this
+            // restore reports success. Ask the running instance
+            // what it saves under; on a mismatch (or when the
+            // instance cannot be asked, fail closed) roll back
+            // exactly as when the dump did not start. Honest
+            // limit: the rollback puts the previous `dump.rdb`
+            // back, but the service then loads whatever file the
+            // conf still names, so the success message says so
+            // instead of claiming the previous data was restored.
+            let active = match tokio::task::spawn_blocking({
+                let bin_dir = bin_dir.clone();
+                move || db::redis_active_dbfilename(&bin_dir, port)
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => Err(format!("post-start dbfilename check task failed: {error}")),
+            };
+            let mismatch: Option<(String, String)> = match active {
+                Ok(name) if name == "dump.rdb" => None,
+                Ok(name) => Some((
+                    format!("the restored service loads dbfilename {name:?} instead of dump.rdb"),
+                    format!(
+                        "the previous dump.rdb was put back, but the service now loads {name:?} because the configuration still names it; fix the configuration, then restore again"
+                    ),
+                )),
+                Err(error) => Some((
+                    format!(
+                        "the restored service could not be asked which dump file it loads ({error})"
+                    ),
+                    "the previous dump.rdb was put back and the service is running again, but which dump file it loads could not be confirmed"
+                        .to_string(),
+                )),
+            };
+            if let Some((reason, running_note)) = mismatch {
+                return match rollback_redis_restore(
+                    state, name, &def, &bin_dir, port, &data_dir, &log_path, &reason,
+                )
+                .await
+                {
+                    Ok(()) => internal_error(id, format!("{reason}; {running_note}")),
+                    Err(message) => internal_error(id, message),
+                };
+            }
+            // Success: the safety copy is no longer needed.
+            let data_dir = data_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = fs::remove_file(db::redis_restore_safety_path(&data_dir));
+            })
+            .await;
+            Response::success(id, json!({"name": name, "file": file, "restored": true}))
+        }
+        Err(message) => {
+            let reason = format!("restored dump did not start ({message})");
+            match rollback_redis_restore(
+                state, name, &def, &bin_dir, port, &data_dir, &log_path, &reason,
+            )
+            .await
+            {
+                Ok(()) => internal_error(
+                    id,
+                    format!(
+                        "restored dump did not start: {message}; the previous data was restored and the service is running again"
+                    ),
+                ),
+                Err(message) => internal_error(id, message),
+            }
+        }
+    }
+}
+
 /// Remove a directory, treating a missing directory as success:
 /// a retried uninstall after a partial cleanup must not fail on
 /// what is already gone. Any other error fails the caller.
@@ -1168,7 +1468,7 @@ async fn remove_db_install_dirs(
     let data_dir = data_dir.to_path_buf();
     let source = source.to_string();
     tokio::task::spawn_blocking(move || {
-        if source != SOURCE_SYSTEM_MANAGER {
+        if !db::is_system_source(&source) {
             remove_dir_if_exists(&binary_dir)?;
         }
         if !keep_data_dir {
@@ -1227,6 +1527,75 @@ fn unix_secs(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// The result of classifying a service for `services.start` /
+/// `services.stop` (R6-C1): the store read guard plus the
+/// database lock when the target is a managed database service.
+/// Both guards borrow `DaemonState`; the struct exists so the
+/// classify -> lock -> revalidate sequence (R4-R7, R5-R7) lives
+/// in one place instead of being duplicated between the two
+/// handlers, and so a future handler cannot get the order wrong.
+struct ClassifiedService<'a> {
+    /// The store read guard. Held through the supervisor call on
+    /// the plain path; on the managed path it is the RETAKEN
+    /// guard (the classification guard was released before
+    /// `state.db` was taken, lock order db -> store).
+    store: tokio::sync::RwLockReadGuard<'a, StateStore>,
+    /// The database lock, present only while the target is still
+    /// a managed database service. `revalidate` drops it when the
+    /// service is no longer managed (R5-C5).
+    db_lock: Option<tokio::sync::MutexGuard<'a, ()>>,
+    /// Whether the target was managed at classification time.
+    managed: bool,
+}
+
+impl ClassifiedService<'_> {
+    /// Revalidate under the database lock: the service could have
+    /// been uninstalled between the classification and the lock. A
+    /// service that no longer exists is refused by the caller; one
+    /// that exists but is no longer managed is a plain service now.
+    /// That is reachable, not impossible: `db.uninstall` can
+    /// complete and `services.create` can re-add the same name
+    /// while this call waits on the db lock (R5-C5), so the lock
+    /// is dropped and the call proceeds without it. The store
+    /// guard is kept, so the plain path still holds it through
+    /// the supervisor call (R5-R7).
+    fn revalidate(&mut self, name: &str) {
+        if self.managed && self.store.db_service(name).is_none() {
+            self.db_lock.take();
+        }
+    }
+}
+
+/// Classify a service name for `services.start` / `services.stop`
+/// (R6-C1): refuse an unregistered name at classification (R5-C2),
+/// then take `state.db` only for a managed database service, with
+/// the classification guard released first (lock order
+/// db -> store -> supervisor, R5-R7). A plain service never waits
+/// behind a database lifecycle operation holding `state.db`
+/// (R4-R7), and the returned guard is held through the supervisor
+/// call, so `db.install` cannot register and start a service with
+/// this name in between and have the call run without `state.db`.
+/// `services.remove` needs the store write lock, so it cannot
+/// interleave either.
+async fn classify_service<'a>(
+    state: &'a DaemonState,
+    name: &str,
+) -> Result<ClassifiedService<'a>, String> {
+    let store = state.store.read().await;
+    let managed = match store.service(name) {
+        Some(_) => store.db_service(name).is_some(),
+        None => return Err(format!("service {name:?} does not exist")),
+    };
+    let (store, db_lock) = if managed {
+        drop(store);
+        let db_lock = state.db.lock().await;
+        (state.store.read().await, Some(db_lock))
+    } else {
+        (store, None)
+    };
+    Ok(ClassifiedService { store, db_lock, managed })
+}
+
 #[allow(clippy::too_many_lines)]
 async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
     if request.jsonrpc != "2.0" {
@@ -1278,6 +1647,11 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Err(response) => return response,
             };
             let path = path_string(&path);
+            // R7-C1: take the wire lock before the store write,
+            // so a `db.wire_env` revalidation cannot slip
+            // between this mutation and the write (see the
+            // `wire` field docs). Held only across the apply.
+            let _wire_guard = state.wire.lock().await;
             let mut store = state.store.write().await;
             match store.apply(|s| s.park(&path)) {
                 Ok(()) => Response::success(request.id, json!({"path": path, "parked": true})),
@@ -1289,6 +1663,9 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(raw) => path_string(&stored_dir(Path::new(raw))),
                 Err(response) => return response,
             };
+            // R7-C1: take the wire lock before the store write
+            // (see the `wire` field docs and `projects.park`).
+            let _wire_guard = state.wire.lock().await;
             let mut store = state.store.write().await;
             match store.apply(|s| s.unpark(&path)) {
                 Ok(()) => Response::success(request.id, json!({"path": path, "parked": false})),
@@ -1307,6 +1684,9 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Err(response) => return response,
             };
             let path = path_string(&path);
+            // R7-C1: take the wire lock before the store write
+            // (see the `wire` field docs and `projects.park`).
+            let _wire_guard = state.wire.lock().await;
             let mut store = state.store.write().await;
             match store.apply(|s| s.link(&path, domain.clone())) {
                 Ok(()) => Response::success(request.id, json!({"path": path, "domain": domain})),
@@ -1318,6 +1698,9 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(raw) => path_string(&stored_dir(Path::new(raw))),
                 Err(response) => return response,
             };
+            // R7-C1: take the wire lock before the store write
+            // (see the `wire` field docs and `projects.park`).
+            let _wire_guard = state.wire.lock().await;
             let mut store = state.store.write().await;
             match store.apply(|s| s.unlink(&path)) {
                 Ok(()) => Response::success(request.id, json!({"path": path, "linked": false})),
@@ -2779,18 +3162,23 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(name) => name.to_string(),
                 Err(response) => return response,
             };
-            // Hold the store read guard across the supervisor lock and
-            // the spawn: `services.remove` needs the write lock to
-            // delete a definition, so it cannot interleave between this
-            // lookup and the spawn. Lock order everywhere is
-            // store-then-supervisor; never the reverse.
-            let store = state.store.read().await;
-            let def = match store.service(&name) {
+            // R6-C1: classify + lock + revalidate live in one
+            // helper (`classify_service`): classify first
+            // (R4-R7), the guard held through the supervisor
+            // call on the plain path, released before `state.db`
+            // and retaken on the managed path (R5-R7), ghost
+            // refused at classification (R5-C2).
+            let mut classified = match classify_service(&state, &name).await {
+                Ok(classified) => classified,
+                Err(message) => return invalid_params(request.id, message),
+            };
+            let def = match classified.store.service(&name) {
                 Some(def) => def.clone(),
                 None => {
                     return invalid_params(request.id, format!("service {name:?} does not exist"));
                 }
             };
+            classified.revalidate(&name);
             let mut supervisor = state.supervisor.lock().await;
             match supervisor.start(&def).await {
                 Ok(pid) => Response::success(
@@ -2808,6 +3196,17 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(name) => name.to_string(),
                 Err(response) => return response,
             };
+            // R6-C1: same helper as `services.start`. A name
+            // that is not registered is refused at classification
+            // (R5-C2). If the service vanished entirely between
+            // classification and here, only possible on the
+            // managed path where the guard was released, the
+            // supervisor reports the unknown service itself.
+            let mut classified = match classify_service(&state, &name).await {
+                Ok(classified) => classified,
+                Err(message) => return invalid_params(request.id, message),
+            };
+            classified.revalidate(&name);
             let mut supervisor = state.supervisor.lock().await;
             match supervisor.stop(&name).await {
                 Ok(code) => Response::success(
@@ -3214,21 +3613,38 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(version) => version,
                 Err(response) => return response,
             };
-            let version = match version {
-                Some(requested) => {
-                    if Some(requested.as_str()) != pinned_version(&db_type) {
-                        return invalid_params(
-                            request.id,
-                            format!(
-                                "only version {} is supported for {db_type} in v1; refusing {requested:?}",
-                                pinned_version(&db_type).expect("known type has a pinned version")
-                            ),
-                        );
-                    }
-                    requested
+            // Redis has no pinned version: the detected system
+            // version is recorded, and `--version` is refused
+            // (there is nothing to install a different version
+            // of). PostgreSQL and MySQL keep the pinned version.
+            let version = if db_type == "redis" {
+                if let Some(requested) = version {
+                    return invalid_params(
+                        request.id,
+                        format!(
+                            "Redis has no pinned version; do not pass --version ({requested:?}), the detected system version is recorded instead"
+                        ),
+                    );
                 }
-                None => {
-                    pinned_version(&db_type).expect("known type has a pinned version").to_string()
+                String::new()
+            } else {
+                match version {
+                    Some(requested) => {
+                        if Some(requested.as_str()) != pinned_version(&db_type) {
+                            return invalid_params(
+                                request.id,
+                                format!(
+                                    "only version {} is supported for {db_type} in v1; refusing {requested:?}",
+                                    pinned_version(&db_type)
+                                        .expect("known type has a pinned version")
+                                ),
+                            );
+                        }
+                        requested
+                    }
+                    None => pinned_version(&db_type)
+                        .expect("known type has a pinned version")
+                        .to_string(),
                 }
             };
             let autostart = match request.params.get("autostart") {
@@ -3290,7 +3706,15 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                             "database type {other:?} has no archive install in this build"
                         )),
                     },
-                    DbInstallAction::ViaSystemManager => install_postgres_system(&config_dir),
+                    DbInstallAction::ViaSystemManager => match db_type_for_install.as_str() {
+                        "postgres" => install_postgres_system(&config_dir),
+                        "redis" => install_redis_system(&config_dir),
+                        // The `install_plan` gate above keeps any
+                        // other type from reaching here.
+                        other => Err(format!(
+                            "database type {other:?} has no system install in this build"
+                        )),
+                    },
                 }
             })
             .await
@@ -3620,7 +4044,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 let data_dir = PathBuf::from(&service.data_dir);
                 let source = service.source.clone();
                 let delete_result = tokio::task::spawn_blocking(move || {
-                    if source != SOURCE_SYSTEM_MANAGER {
+                    if !db::is_system_source(&source) {
                         remove_dir_if_exists(&binary_dir)?;
                     }
                     if delete_data {
@@ -3672,6 +4096,14 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(service) => service,
                 Err(message) => return invalid_params(request.id, message),
             };
+            // Redis has no named databases: a caller error
+            // (-32602), not a failed client command.
+            if service.db_type == "redis" {
+                return invalid_params(
+                    request.id,
+                    "Redis has no named databases; `db.create` does not apply to redis",
+                );
+            }
             let bin_dir = db_tools_dir(&service.source, &PathBuf::from(&service.binary_dir));
             let port = service.port;
             let db_type_for_task = service.db_type.clone();
@@ -3709,6 +4141,14 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(service) => service,
                 Err(message) => return invalid_params(request.id, message),
             };
+            // Redis has no named databases: a caller error
+            // (-32602), not a failed client command.
+            if service.db_type == "redis" {
+                return invalid_params(
+                    request.id,
+                    "Redis has no named databases; `db.drop` does not apply to redis",
+                );
+            }
             let bin_dir = db_tools_dir(&service.source, &PathBuf::from(&service.binary_dir));
             let port = service.port;
             let db_type_for_task = service.db_type.clone();
@@ -3780,17 +4220,21 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(name) => name.to_string(),
                 Err(response) => return response,
             };
-            let database = match required_str(&request, "database") {
-                Ok(database) => database.to_string(),
-                Err(response) => return response,
+            // `database` is required for PostgreSQL and MySQL
+            // but forbidden for Redis (the whole instance is
+            // backed up), so it is parsed optional here and the
+            // type decides below, once the service is known.
+            let database = match request.params.get("database") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(database)) => Some(database.clone()),
+                Some(_) => {
+                    return invalid_params(request.id, "params.database must be a string");
+                }
             };
             let file = match required_str(&request, "file") {
                 Ok(file) => file.to_string(),
                 Err(response) => return response,
             };
-            if let Err(message) = db::validate_database_name(&database) {
-                return invalid_params(request.id, message);
-            }
             let file_path = PathBuf::from(&file);
             if !file_path.is_absolute() {
                 return invalid_params(
@@ -3806,19 +4250,53 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(service) => service,
                 Err(message) => return invalid_params(request.id, message),
             };
+            if service.db_type == "redis" && database.is_some() {
+                return invalid_params(
+                    request.id,
+                    "Redis backup covers the whole instance; do not pass params.database",
+                );
+            }
+            let database = match database {
+                Some(database) => {
+                    if let Err(message) = db::validate_database_name(&database) {
+                        return invalid_params(request.id, message);
+                    }
+                    database
+                }
+                None => {
+                    if service.db_type != "redis" {
+                        return invalid_params(request.id, "params.database is required");
+                    }
+                    String::new()
+                }
+            };
             let bin_dir = db_tools_dir(&service.source, &PathBuf::from(&service.binary_dir));
+            let data_dir = PathBuf::from(&service.data_dir);
             let port = service.port;
             let db_type_for_task = service.db_type.clone();
             let database_for_task = database.clone();
             let result = tokio::task::spawn_blocking(move || {
-                db_backup(&db_type_for_task, &bin_dir, port, &database_for_task, &file_path)
+                db_backup(
+                    &db_type_for_task,
+                    &bin_dir,
+                    &data_dir,
+                    port,
+                    &database_for_task,
+                    &file_path,
+                )
             })
             .await;
             match result {
-                Ok(Ok(())) => Response::success(
-                    request.id,
-                    json!({"name": name, "database": database, "file": file, "backed_up": true}),
-                ),
+                Ok(Ok(())) => {
+                    // Redis has no database: the result carries
+                    // no `database` field, instead of an empty
+                    // string that would look like a name.
+                    let mut result = json!({"name": name, "file": file, "backed_up": true});
+                    if service.db_type != "redis" {
+                        result["database"] = json!(database);
+                    }
+                    Response::success(request.id, result)
+                }
                 Ok(Err(message)) => internal_error(request.id, message),
                 Err(error) => internal_error(request.id, format!("backup task failed: {error}")),
             }
@@ -3828,17 +4306,21 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(name) => name.to_string(),
                 Err(response) => return response,
             };
-            let database = match required_str(&request, "database") {
-                Ok(database) => database.to_string(),
-                Err(response) => return response,
+            // `database` is required for PostgreSQL and MySQL
+            // but forbidden for Redis (the whole instance is
+            // restored), so it is parsed optional here and the
+            // type decides below, once the service is known.
+            let database = match request.params.get("database") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(database)) => Some(database.clone()),
+                Some(_) => {
+                    return invalid_params(request.id, "params.database must be a string");
+                }
             };
             let file = match required_str(&request, "file") {
                 Ok(file) => file.to_string(),
                 Err(response) => return response,
             };
-            if let Err(message) = db::validate_database_name(&database) {
-                return invalid_params(request.id, message);
-            }
             let file_path = PathBuf::from(&file);
             if !file_path.is_absolute() {
                 return invalid_params(
@@ -3854,12 +4336,45 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(service) => service,
                 Err(message) => return invalid_params(request.id, message),
             };
+            // Redis restore is stop-replace-start with a rollback
+            // to the previous dump.rdb, orchestrated in
+            // `restore_redis`; PostgreSQL and MySQL replay a dump
+            // file into an existing database.
+            if service.db_type == "redis" {
+                return restore_redis(
+                    &state,
+                    request.id.clone(),
+                    &name,
+                    &service,
+                    database,
+                    &file_path,
+                    &file,
+                )
+                .await;
+            }
+            let database = match database {
+                Some(database) => {
+                    if let Err(message) = db::validate_database_name(&database) {
+                        return invalid_params(request.id, message);
+                    }
+                    database
+                }
+                None => return invalid_params(request.id, "params.database is required"),
+            };
             let bin_dir = db_tools_dir(&service.source, &PathBuf::from(&service.binary_dir));
+            let data_dir = PathBuf::from(&service.data_dir);
             let port = service.port;
             let db_type_for_task = service.db_type.clone();
             let database_for_task = database.clone();
             let result = tokio::task::spawn_blocking(move || {
-                db_restore(&db_type_for_task, &bin_dir, port, &database_for_task, &file_path)
+                db_restore(
+                    &db_type_for_task,
+                    &bin_dir,
+                    &data_dir,
+                    port,
+                    &database_for_task,
+                    &file_path,
+                )
             })
             .await;
             match result {
@@ -3870,6 +4385,325 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(Err(message)) => internal_error(request.id, message),
                 Err(error) => internal_error(request.id, format!("restore task failed: {error}")),
             }
+        }
+        "db.wire_env" => {
+            let path = match canonical_dir(&request, "path") {
+                Ok(path) => path,
+                Err(response) => return response,
+            };
+            let name = match required_str(&request, "name") {
+                Ok(name) => name.to_string(),
+                Err(response) => return response,
+            };
+            let category = match required_str(&request, "category") {
+                Ok(category) => category.to_string(),
+                Err(response) => return response,
+            };
+            if !matches!(category.as_str(), "database" | "queue" | "cache" | "session") {
+                return invalid_params(
+                    request.id,
+                    "params.category must be one of: database, queue, cache, session",
+                );
+            }
+            // `database` is meaningful only for the database
+            // category (which database DB_DATABASE points at,
+            // auto-created when the service runs); the Redis
+            // categories have no named database.
+            let database = match request.params.get("database") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(database)) => Some(database.clone()),
+                Some(_) => {
+                    return invalid_params(request.id, "params.database must be a string");
+                }
+            };
+            if category != "database" && database.is_some() {
+                return invalid_params(
+                    request.id,
+                    "params.database only applies to the database category",
+                );
+            }
+            if let Some(database) = &database
+                && let Err(message) = db::validate_database_name(database)
+            {
+                return invalid_params(request.id, message);
+            }
+            // One database-lifecycle lock for the whole handler
+            // (see the `db` field): the operation cannot
+            // interleave with an uninstall removing this service.
+            let _db_lock = state.db.lock().await;
+            let service = {
+                let store = state.store.read().await;
+                match store.db_service(&name) {
+                    Some(service) => service.clone(),
+                    None => {
+                        return invalid_params(
+                            request.id,
+                            format!("database service {name:?} is not installed by Herd"),
+                        );
+                    }
+                }
+            };
+            // Category versus service type: the database category
+            // needs a SQL service, the Redis categories need
+            // Redis. A mismatch is a caller error, not a failed
+            // write.
+            let is_redis = service.db_type == "redis";
+            if category == "database" && is_redis || category != "database" && !is_redis {
+                return invalid_params(
+                    request.id,
+                    format!(
+                        "category {category:?} does not apply to a {} service",
+                        service.db_type
+                    ),
+                );
+            }
+            let running = {
+                let mut supervisor = state.supervisor.lock().await;
+                supervisor.is_running(&name)
+            };
+            // The scope check runs before any side effect: a
+            // failed wire on an unknown or non-Laravel project
+            // must not create a database first. The
+            // known-project scan walks the filesystem, so it
+            // runs on a blocking thread; the daemon-known
+            // snapshot is cloned under the store read lock
+            // first, so no lock is held across the walk.
+            let state_snapshot = {
+                let store = state.store.read().await;
+                store.state.clone()
+            };
+            let path_for_task = path.clone();
+            let scoped = tokio::task::spawn_blocking(move || {
+                let known = known_projects_in(&state_snapshot, KNOWN_SCAN_DEPTH);
+                if !known.iter().any(|(project, _, _)| same_project(&project.path, &path_for_task))
+                {
+                    return Err(format!(
+                        "project at {} is not known to the daemon; park its parent with projects.park or link it with projects.link first",
+                        path_for_task.display()
+                    ));
+                }
+                if !env::looks_like_laravel(&path_for_task) {
+                    return Err(format!(
+                        "project at {} does not look like Laravel (no artisan file and no laravel/framework in composer.json); db.wire_env only wires Laravel projects",
+                        path_for_task.display()
+                    ));
+                }
+                Ok(())
+            })
+            .await;
+            match scoped {
+                Ok(Ok(())) => {}
+                Ok(Err(message)) => return invalid_params(request.id, message),
+                Err(error) => {
+                    return internal_error(request.id, format!("scope check task failed: {error}"));
+                }
+            }
+            // Keys come from `connection_info`, except
+            // DB_DATABASE: `connection_info` defaults it to
+            // `postgres` (or empty for MySQL) when the caller
+            // did not name a database, and writing that default
+            // would wipe the user's own setting. The database
+            // key is written only when the caller specified one.
+            // The writes are built before the auto-create below
+            // so the `.env` can be validated first.
+            let info = match connection_info(&service.db_type, service.port, None) {
+                Ok(info) => info,
+                Err(message) => return invalid_params(request.id, message),
+            };
+            let mut writes: Vec<(String, String)> = match category.as_str() {
+                "database" => {
+                    info.env.into_iter().filter(|(key, _)| key != "DB_DATABASE").collect()
+                }
+                _ => {
+                    // Queue, cache, and session all use the
+                    // Redis keys from `connection_info`, plus
+                    // one driver key each.
+                    let mut writes = info.env;
+                    match category.as_str() {
+                        "queue" => {
+                            writes.push(("QUEUE_CONNECTION".to_string(), "redis".to_string()))
+                        }
+                        "cache" => {
+                            writes.push(("CACHE_STORE".to_string(), "redis".to_string()));
+                            writes.push(("CACHE_DRIVER".to_string(), "redis".to_string()));
+                        }
+                        "session" => {
+                            writes.push(("SESSION_DRIVER".to_string(), "redis".to_string()));
+                        }
+                        _ => unreachable!(),
+                    }
+                    writes
+                }
+            };
+            if category == "database"
+                && let Some(database) = &database
+            {
+                writes.push(("DB_DATABASE".to_string(), database.clone()));
+            }
+            // Validate the `.env` file before any side effect:
+            // a missing file, a duplicate target key, a
+            // malformed file, or a non-empty `DB_URL` /
+            // `REDIS_URL` (which Laravel lets override the
+            // host and port this wire writes) fails the wire
+            // here, before the auto-create below can leave an
+            // orphan database behind. The writer re-validates
+            // at write time, so a concurrent edit in between
+            // is still caught. (The scope check already ran
+            // above, before the auto-create.)
+            let url_key = if category == "database" { "DB_URL" } else { "REDIS_URL" };
+            let path_for_task = path.clone();
+            let writes_for_task = writes.clone();
+            let validated = tokio::task::spawn_blocking(move || {
+                env::validate_env_writes(
+                    &path_for_task.join(".env"),
+                    &writes_for_task,
+                    Some(url_key),
+                )
+            })
+            .await;
+            match validated {
+                Ok(Ok(())) => {}
+                Ok(Err(message)) => return invalid_params(request.id, message),
+                Err(error) => {
+                    return internal_error(
+                        request.id,
+                        format!("wire validation task failed: {error}"),
+                    );
+                }
+            }
+            // R7-C1/R7-C2/R7-R6/R7-R7: revalidate the
+            // registration by re-running the same scan the scope
+            // check used, instead of the round-6 lexical check
+            // (`project_still_registered`, deleted). The lexical
+            // check was wrong in both directions: a symlinked
+            // parked project (`<parked>/myapp -> /elsewhere/myapp`)
+            // passes the scope check (which resolves symlinks)
+            // but fails a lexical prefix test on the canonical
+            // path, and a path under a skipped directory
+            // (`/sites/vendor/myapp` after its link is removed)
+            // passes prefix + depth while the scanner never
+            // finds it. The re-scan is the definition of "the
+            // daemon still knows this project": it finds
+            // symlinked projects and never finds skipped dirs.
+            // The scan runs lock-free in `spawn_blocking` (the
+            // same call as the scope check), on a snapshot
+            // cloned under a brief store read, and the store
+            // read guard is NOT held across the subprocess and
+            // the `.env` write: holding it there stalls every
+            // new store reader behind a queued writer (R7-C1).
+            // The race the guard closed is closed differently:
+            // the wire holds the `wire` lock from here through
+            // the side effects, and the four `projects.*`
+            // mutators take the same lock before `store.write()`,
+            // so no registration change can slip between this
+            // revalidation and the effects. Lock order is
+            // db -> wire -> store -> supervisor: this handler
+            // already holds `_db_lock`, and no supervisor lock
+            // is taken while the guard is held.
+            #[cfg(test)]
+            run_test_wire_env_hook();
+            let _wire_guard = state.wire.lock().await;
+            let still_known = {
+                let store = state.store.read().await;
+                let snapshot = store.state.clone();
+                drop(store);
+                let path_for_scan = path.clone();
+                tokio::task::spawn_blocking(move || {
+                    known_projects_in(&snapshot, KNOWN_SCAN_DEPTH)
+                        .iter()
+                        .any(|(candidate, _, _)| same_project(&candidate.path, &path_for_scan))
+                })
+                .await
+            };
+            let still_known = match still_known {
+                Ok(known) => known,
+                Err(error) => {
+                    return internal_error(
+                        request.id,
+                        format!("wire revalidation task failed: {error}"),
+                    );
+                }
+            };
+            if !still_known {
+                return invalid_params(
+                    request.id,
+                    format!(
+                        "project at {} is no longer known to the daemon (its registration was removed during the wire); park its parent with projects.park or link it with projects.link first",
+                        path.display()
+                    ),
+                );
+            }
+            // Auto-create the database first when the service
+            // runs and the caller named one: wiring then points
+            // at a database that exists. An already-existing
+            // database is fine; any other create error fails
+            // the wire (a .env pointing at a database that
+            // cannot be created would be a lie). No auto-install
+            // and no auto-start: a stopped service is wired
+            // anyway, and the result says so.
+            if category == "database"
+                && running
+                && let Some(database) = &database
+            {
+                let bin_dir = db_tools_dir(&service.source, &PathBuf::from(&service.binary_dir));
+                let port = service.port;
+                let db_type_for_task = service.db_type.clone();
+                let database_for_task = database.clone();
+                let created = tokio::task::spawn_blocking(move || {
+                    db_create(&db_type_for_task, &bin_dir, port, &database_for_task)
+                })
+                .await;
+                match created {
+                    Ok(Ok(())) => {}
+                    Ok(Err(message)) => {
+                        let lower = message.to_lowercase();
+                        if !lower.contains("already exists") && !lower.contains("database exists") {
+                            return internal_error(request.id, message);
+                        }
+                    }
+                    Err(error) => {
+                        return internal_error(request.id, format!("create task failed: {error}"));
+                    }
+                }
+            }
+            // The file edit runs on a blocking thread: it
+            // does file I/O. The `.env` was already validated
+            // above, so a failure here is the write itself
+            // (backup, temp file, rename) or a concurrent edit:
+            // server-side, not bad caller input.
+            let path_for_task = path.clone();
+            let edited = tokio::task::spawn_blocking(move || {
+                env::apply_env_writes(&path_for_task.join(".env"), &writes, Some(url_key))
+            })
+            .await;
+            let result = match edited {
+                Ok(Ok(result)) => result,
+                Ok(Err(message)) => return internal_error(request.id, message),
+                Err(error) => {
+                    return internal_error(request.id, format!("wire task failed: {error}"));
+                }
+            };
+            let backup = result.backup.map(|path| path.to_string_lossy().into_owned());
+            let mut note = String::from(
+                "run `php artisan config:clear` in the project so Laravel picks up the new values (cached config ignores .env changes)",
+            );
+            if !running {
+                note.push_str(&format!(
+                    "; the {name} service is not running, start it with services.start"
+                ));
+            }
+            Response::success(
+                request.id,
+                json!({
+                    "path": path.display().to_string(),
+                    "name": name,
+                    "category": category,
+                    "keys": result.keys,
+                    "backup": backup,
+                    "running": running,
+                    "note": note,
+                }),
+            )
         }
         _ => Response::error(request.id, -32601, "method not found"),
     }
@@ -3921,6 +4755,42 @@ pub(crate) fn known_projects_in(
     }
     enriched.sort_by(|a, b| a.0.path.cmp(&b.0.path));
     enriched
+}
+
+/// Test-only hook that runs in `db.wire_env` after the `.env`
+/// validation and before the registration revalidation (R6-R4,
+/// re-scan in R7), so a test can unlink the project
+/// deterministically in that window and prove the revalidation
+/// catches it. Production code never sets it. Precedent:
+/// `TEST_PUBLISH_HOOK` in env.rs (R4-R6).
+#[cfg(test)]
+static TEST_WIRE_ENV_HOOK: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn run_test_wire_env_hook() {
+    let guard = TEST_WIRE_ENV_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hook) = guard.as_ref() {
+        hook();
+    }
+}
+
+/// Test-only hook that runs in `db.restore` (Redis) just before
+/// the service is stopped (R7-R4), so a test can change what the
+/// fake redis-cli answers between the preflight checks and the
+/// post-start verification and prove the restore rolls back.
+/// Production code never sets it. Precedent:
+/// `TEST_WIRE_ENV_HOOK` above.
+#[cfg(test)]
+static TEST_RESTORE_HOOK: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn run_test_restore_hook() {
+    let guard = TEST_RESTORE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hook) = guard.as_ref() {
+        hook();
+    }
 }
 
 fn known_projects(
@@ -4483,6 +5353,548 @@ mod tests {
         assert!(known_domains_in(&state, KNOWN_SCAN_DEPTH).is_empty());
     }
 
+    /// Serializes the tests that use `TEST_WIRE_ENV_HOOK`: the
+    /// hook is one process-global slot, so two such tests
+    /// running concurrently would overwrite each other's hook
+    /// (the round-6 race test was the only user, so it never
+    /// showed). Held for the whole test; the hook closure and
+    /// the wire task never take it, so it cannot deadlock.
+    static WIRE_HOOK_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Register a test-only wire hook that signals when the wire
+    /// reaches it and waits until released; unregisters on drop,
+    /// so a panic cannot leak it into another test. (Same pattern
+    /// as `PublishHookGuard` in env.rs, R4-R6.) R7-C4/R7-R9: the
+    /// round-6 `sleep(400)` + fixed 100 ms delay in the test did
+    /// not prove the wire had reached the hook before the unlink,
+    /// so under load the test could see the earlier scope error
+    /// instead of the revalidation error, or miss the race
+    /// entirely. The hook now signals on entry and waits for the
+    /// test to release it; the test waits for the signal (10 s
+    /// timeout, failing the test instead of hanging), issues the
+    /// unlink, then releases.
+    struct WireHookGuard {
+        shared: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+    impl WireHookGuard {
+        fn signalled() -> Self {
+            let shared =
+                std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+            let entered = std::sync::Arc::clone(&shared);
+            let mut guard = TEST_WIRE_ENV_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(Box::new(move || {
+                let (entered_lock, entered_cvar) = &*entered;
+                let mut entered_guard = entered_lock.lock().unwrap_or_else(|e| e.into_inner());
+                *entered_guard = true;
+                entered_cvar.notify_one();
+                // Wait until the test releases us (or the guard
+                // drops, which releases too). A spurious wakeup
+                // re-checks the flag, so we only leave when the
+                // test says so.
+                while *entered_guard {
+                    entered_guard =
+                        entered_cvar.wait(entered_guard).unwrap_or_else(|e| e.into_inner());
+                }
+            }));
+            WireHookGuard { shared }
+        }
+        /// Wait for the wire to enter the hook, then return.
+        /// Fails the test (instead of hanging) when the wire
+        /// does not arrive within 10 s.
+        fn wait_for_entry(&self) {
+            let (lock, cvar) = &*self.shared;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (guard, _timed_out) = cvar
+                .wait_timeout_while(guard, std::time::Duration::from_secs(10), |entered| !*entered)
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(*guard, "wire did not reach the hook within 10 s");
+        }
+        /// Release the wire from the hook.
+        fn release(&self) {
+            let (lock, cvar) = &*self.shared;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = false;
+            cvar.notify_one();
+        }
+    }
+    impl Drop for WireHookGuard {
+        fn drop(&mut self) {
+            // Release first, so a wire still waiting in the hook
+            // does not block the test teardown, then unregister.
+            self.release();
+            let mut guard = TEST_WIRE_ENV_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+        }
+    }
+
+    // Multi-thread: the hook blocks its worker thread with a
+    // plain sleep, so the unlink issued by this task needs a
+    // second worker to run while the wire is in the hook.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wire_env_refuses_a_project_unlinked_mid_wire() {
+        // R6-R4: an unlink landing after the scope scan but
+        // before the side effects must fail the wire, not let
+        // it create a database and edit .env for a project the
+        // daemon no longer knows. R7-C4/R7-R9: the hook signals
+        // on entry and waits, so the unlink provably lands in
+        // that window (no fixed sleep).
+        let _hook_serial = WIRE_HOOK_TEST_LOCK.lock().await;
+        let guard = TempDirGuard::new("herd-wire-unlink-race");
+        let config_dir = guard.path().join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let state = DaemonState::load(&config_dir).unwrap();
+        let project = guard.path().join("myapp");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("artisan"), "#!/usr/bin/env php\n").unwrap();
+        fs::write(project.join("composer.json"), r#"{"require": {"laravel/framework": "^12.0"}}"#)
+            .unwrap();
+        let original_env = "DB_HOST=x\n";
+        fs::write(project.join(".env"), original_env).unwrap();
+        dispatch_result(&state, "projects.link", json!({"path": project, "domain": "myapp"}))
+            .await
+            .unwrap();
+        // A postgres service definition, not running: the wire
+        // still edits .env for it, but creates no database.
+        {
+            let mut store = state.store.write().await;
+            store.state.db_services.push(DbService {
+                name: "postgres".into(),
+                db_type: "postgres".into(),
+                version: "17.12".into(),
+                binary_dir: guard.path().join("bin").to_string_lossy().into_owned(),
+                data_dir: guard.path().join("data").to_string_lossy().into_owned(),
+                port: 5432,
+                source: "postgres-archive".into(),
+                autostart: false,
+                installed_at: 0,
+            });
+        }
+        let hook = WireHookGuard::signalled();
+        let wire_state = Arc::clone(&state);
+        let wire_project = project.clone();
+        let wire = tokio::spawn(async move {
+            dispatch(
+                rpc_request(
+                    "db.wire_env",
+                    json!({"path": wire_project, "name": "postgres", "category": "database", "database": "myapp"}),
+                ),
+                wire_state,
+            )
+            .await
+        });
+        // R7-C4/R7-R9: wait until the wire is inside the hook
+        // (10 s timeout inside `wait_for_entry`), so the unlink
+        // provably lands in the revalidation window instead of
+        // before the scope check; then release the hook so the
+        // wire can run the revalidation against the unlinked
+        // registration.
+        hook.wait_for_entry();
+        let unlinked = dispatch_result(&state, "projects.unlink", json!({"path": project})).await;
+        assert!(unlinked.is_ok(), "{unlinked:?}");
+        hook.release();
+        let response = wire.await.unwrap();
+        let error = response.error.expect("the raced wire must fail");
+        assert_eq!(error.code, -32602);
+        assert!(error.message.contains("no longer known"), "{}", error.message);
+        assert_eq!(fs::read_to_string(project.join(".env")).unwrap(), original_env);
+        assert!(
+            !project.join(".env.universal-herd.bak").exists(),
+            "no backup may be taken by a failed wire"
+        );
+    }
+
+    // R7-C2/R7-R6: a symlinked parked project wires fine. The
+    // scope scan finds `<parked>/myapp -> /elsewhere/myapp`
+    // (it follows symlinks); the round-6 lexical revalidation
+    // rejected the canonical path because no parked root is a
+    // lexical prefix of it. The re-scan revalidation accepts
+    // whatever the scan finds.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn wire_env_accepts_a_symlinked_parked_project() {
+        let guard = TempDirGuard::new("herd-wire-symlink-parked");
+        let config_dir = guard.path().join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let state = DaemonState::load(&config_dir).unwrap();
+        let real = guard.path().join("real").join("myapp");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("artisan"), "#!/usr/bin/env php\n").unwrap();
+        fs::write(real.join("composer.json"), r#"{"require": {"laravel/framework": "^12.0"}}"#)
+            .unwrap();
+        fs::write(real.join(".env"), "DB_HOST=x\n").unwrap();
+        let parked = guard.path().join("park");
+        fs::create_dir_all(&parked).unwrap();
+        std::os::unix::fs::symlink(&real, parked.join("myapp")).unwrap();
+        dispatch_result(&state, "projects.park", json!({"path": parked})).await.unwrap();
+        {
+            let mut store = state.store.write().await;
+            store.state.db_services.push(DbService {
+                name: "postgres".into(),
+                db_type: "postgres".into(),
+                version: "17.12".into(),
+                binary_dir: guard.path().join("bin").to_string_lossy().into_owned(),
+                data_dir: guard.path().join("data").to_string_lossy().into_owned(),
+                port: 5432,
+                source: "postgres-archive".into(),
+                autostart: false,
+                installed_at: 0,
+            });
+        }
+        let wired = dispatch(
+            rpc_request(
+                "db.wire_env",
+                json!({"path": real, "name": "postgres", "category": "database", "database": "myapp"}),
+            ),
+            Arc::clone(&state),
+        )
+        .await;
+        assert!(wired.error.is_none(), "{wired:?}");
+        assert!(
+            fs::read_to_string(real.join(".env")).unwrap().contains("DB_DATABASE=myapp\n"),
+            "the wire edits .env for a symlinked parked project"
+        );
+    }
+
+    // R7-R7: a project under a skipped directory (`vendor`)
+    // that is known ONLY through its link must fail the wire
+    // when the link is removed mid-wire. The round-6 lexical
+    // revalidation accepted it (prefix + depth), even though
+    // the scanner never finds it; the re-scan revalidation
+    // does not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wire_env_refuses_a_project_unlinked_from_a_skipped_dir_mid_wire() {
+        let _hook_serial = WIRE_HOOK_TEST_LOCK.lock().await;
+        let guard = TempDirGuard::new("herd-wire-vendor-unlink");
+        let config_dir = guard.path().join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let state = DaemonState::load(&config_dir).unwrap();
+        let sites = guard.path().join("sites");
+        let project = sites.join("vendor").join("myapp");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("artisan"), "#!/usr/bin/env php\n").unwrap();
+        fs::write(project.join("composer.json"), r#"{"require": {"laravel/framework": "^12.0"}}"#)
+            .unwrap();
+        let original_env = "DB_HOST=x\n";
+        fs::write(project.join(".env"), original_env).unwrap();
+        dispatch_result(&state, "projects.park", json!({"path": sites})).await.unwrap();
+        dispatch_result(&state, "projects.link", json!({"path": project, "domain": "myapp"}))
+            .await
+            .unwrap();
+        {
+            let mut store = state.store.write().await;
+            store.state.db_services.push(DbService {
+                name: "postgres".into(),
+                db_type: "postgres".into(),
+                version: "17.12".into(),
+                binary_dir: guard.path().join("bin").to_string_lossy().into_owned(),
+                data_dir: guard.path().join("data").to_string_lossy().into_owned(),
+                port: 5432,
+                source: "postgres-archive".into(),
+                autostart: false,
+                installed_at: 0,
+            });
+        }
+        let hook = WireHookGuard::signalled();
+        let wire_state = Arc::clone(&state);
+        let wire_project = project.clone();
+        let wire = tokio::spawn(async move {
+            dispatch(
+                rpc_request(
+                    "db.wire_env",
+                    json!({"path": wire_project, "name": "postgres", "category": "database", "database": "myapp"}),
+                ),
+                wire_state,
+            )
+            .await
+        });
+        hook.wait_for_entry();
+        let unlinked = dispatch_result(&state, "projects.unlink", json!({"path": project})).await;
+        assert!(unlinked.is_ok(), "{unlinked:?}");
+        hook.release();
+        let response = wire.await.unwrap();
+        let error = response.error.expect("the raced wire must fail");
+        assert_eq!(error.code, -32602);
+        assert!(error.message.contains("no longer known"), "{}", error.message);
+        assert_eq!(fs::read_to_string(project.join(".env")).unwrap(), original_env);
+    }
+
+    // R7-R7 (positive control): removing a link must NOT fail
+    // the wire when a parked registration still covers the
+    // project. The project sits directly under the parked root,
+    // so the re-scan still finds it after the unlink.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wire_env_still_wires_a_parked_project_after_its_link_is_removed() {
+        let _hook_serial = WIRE_HOOK_TEST_LOCK.lock().await;
+        let guard = TempDirGuard::new("herd-wire-parked-unlink");
+        let config_dir = guard.path().join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let state = DaemonState::load(&config_dir).unwrap();
+        let sites = guard.path().join("sites");
+        let project = sites.join("myapp");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("artisan"), "#!/usr/bin/env php\n").unwrap();
+        fs::write(project.join("composer.json"), r#"{"require": {"laravel/framework": "^12.0"}}"#)
+            .unwrap();
+        fs::write(project.join(".env"), "DB_HOST=x\n").unwrap();
+        dispatch_result(&state, "projects.park", json!({"path": sites})).await.unwrap();
+        dispatch_result(&state, "projects.link", json!({"path": project, "domain": "myapp"}))
+            .await
+            .unwrap();
+        {
+            let mut store = state.store.write().await;
+            store.state.db_services.push(DbService {
+                name: "postgres".into(),
+                db_type: "postgres".into(),
+                version: "17.12".into(),
+                binary_dir: guard.path().join("bin").to_string_lossy().into_owned(),
+                data_dir: guard.path().join("data").to_string_lossy().into_owned(),
+                port: 5432,
+                source: "postgres-archive".into(),
+                autostart: false,
+                installed_at: 0,
+            });
+        }
+        let hook = WireHookGuard::signalled();
+        let wire_state = Arc::clone(&state);
+        let wire_project = project.clone();
+        let wire = tokio::spawn(async move {
+            dispatch(
+                rpc_request(
+                    "db.wire_env",
+                    json!({"path": wire_project, "name": "postgres", "category": "database", "database": "myapp"}),
+                ),
+                wire_state,
+            )
+            .await
+        });
+        hook.wait_for_entry();
+        let unlinked = dispatch_result(&state, "projects.unlink", json!({"path": project})).await;
+        assert!(unlinked.is_ok(), "{unlinked:?}");
+        hook.release();
+        let response = wire.await.unwrap();
+        assert!(response.error.is_none(), "{response:?}");
+        assert!(
+            fs::read_to_string(project.join(".env")).unwrap().contains("DB_DATABASE=myapp\n"),
+            "the wire edits .env when the parked registration survives the unlink"
+        );
+    }
+
+    /// Fake `redis-server` (a python TCP listener on `--port`)
+    /// and `redis-cli` (`ping` via TCP connect, `dbfilename`
+    /// from a `$DATA_DIR/.fake-dbfilename` file, default
+    /// `dump.rdb`) for the R7-R4 restore test. Same shape as
+    /// the `install_redis_shims` fakes in the db_v1 integration
+    /// test, trimmed to the commands the restore path uses.
+    /// The cli derives the data dir from its own path
+    /// (`<guard>/bin/redis-cli` -> `<guard>/data`), so the
+    /// bin and data dirs must be siblings.
+    // R8-W1: the scripts are only used by the `#[cfg(unix)]`
+    // restore tests below; without the gate they are dead code
+    // on Windows and clippy `-D warnings` fails the build.
+    #[cfg(unix)]
+    const FAKE_REDIS_SERVER_SCRIPT: &str = r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "Redis server v=7.2.0 sha=00000000:0 malloc=libc bits=64"
+  exit 0
+fi
+PORT=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --port) PORT="$2"; shift 2;;
+    *) shift;;
+  esac
+done
+exec python3 -c 'import socket,sys,time
+s=socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1])))
+s.listen(16)
+while True:
+    conn, _ = s.accept()
+    conn.close()' "$PORT"
+"#;
+
+    #[cfg(unix)]
+    const FAKE_REDIS_CLI_SCRIPT: &str = r#"#!/bin/sh
+DATA_DIR="$(dirname "$0")/../data"
+PORT=""
+CMD=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -p) PORT="$2"; shift 2;;
+    -h) shift 2;;
+    *) CMD="$1"; shift;;
+  esac
+done
+case "$CMD" in
+  ping)
+    python3 -c 'import socket,sys
+s=socket.socket()
+s.settimeout(2)
+try:
+    s.connect(("127.0.0.1", int(sys.argv[1])))
+    sys.exit(0)
+except OSError:
+    sys.exit(1)' "$PORT"
+    if [ $? -eq 0 ]; then echo PONG; else exit 1; fi
+    ;;
+  dbfilename)
+    echo "dbfilename"
+    cat "$DATA_DIR/.fake-dbfilename" 2>/dev/null || echo "dump.rdb"
+    ;;
+  *) echo "redis-cli: unsupported command in test shim: $CMD" >&2; exit 1;;
+esac
+"#;
+
+    #[cfg(unix)]
+    fn write_fake_redis_shims(bin: &Path) {
+        write_executable(bin, "redis-server", FAKE_REDIS_SERVER_SCRIPT);
+        write_executable(bin, "redis-cli", FAKE_REDIS_CLI_SCRIPT);
+    }
+
+    /// Register a test-only restore hook that flips the fake
+    /// redis-cli's `dbfilename` answer; unregisters on drop, so
+    /// a panic cannot leak it into another test. (Same pattern
+    /// as `WireHookGuard` above.)
+    // R8-W1: only used by the `#[cfg(unix)]` restore tests
+    // below; without the gate the struct and its impls are dead
+    // code on Windows and clippy `-D warnings` fails the build.
+    #[cfg(unix)]
+    struct RestoreHookGuard;
+    #[cfg(unix)]
+    impl RestoreHookGuard {
+        fn flip_dbfilename_to(data_dir: &Path, name: &str) -> Self {
+            let file = data_dir.join(".fake-dbfilename");
+            let name = name.to_string();
+            let mut guard = TEST_RESTORE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(Box::new(move || {
+                fs::write(&file, &name).unwrap();
+            }));
+            RestoreHookGuard
+        }
+    }
+    #[cfg(unix)]
+    impl Drop for RestoreHookGuard {
+        fn drop(&mut self) {
+            let mut guard = TEST_RESTORE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+        }
+    }
+
+    // R7-R4: a `dbfilename` change between the preflight and
+    // the restart must not report success. The hook flips the
+    // fake redis-cli's answer after the preflight checks, so
+    // the post-start verification sees `custom.rdb`, rolls
+    // back, and reports an error naming the mismatch; the
+    // previous dump is back and the service runs again.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn db_restore_rolls_back_when_the_live_dbfilename_changes_before_restart() {
+        let guard = TempDirGuard::new("herd-restore-dbfilename");
+        let config_dir = guard.path().join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let state = DaemonState::load(&config_dir).unwrap();
+        let bin = guard.path().join("bin");
+        let data = guard.path().join("data");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("redis.conf"), "appendonly no\ndbfilename dump.rdb\n").unwrap();
+        fs::write(data.join("dump.rdb"), "REDIS0012previous-data").unwrap();
+        write_fake_redis_shims(&bin);
+        let port = free_loopback_port().await.unwrap();
+        {
+            let mut store = state.store.write().await;
+            store.state.db_services.push(DbService {
+                name: "redis".into(),
+                db_type: "redis".into(),
+                version: "7.2.0".into(),
+                binary_dir: bin.to_string_lossy().into_owned(),
+                data_dir: data.to_string_lossy().into_owned(),
+                port,
+                source: "system-manager".into(),
+                autostart: false,
+                installed_at: 0,
+            });
+            store.state.services.push(db::redis_service_def(&bin, &data, port));
+        }
+        dispatch_result(&state, "services.start", json!({"name": "redis"})).await.unwrap();
+        let restore_file = guard.path().join("restore.rdb");
+        fs::write(&restore_file, "REDIS0012restored-data").unwrap();
+        let _hook = RestoreHookGuard::flip_dbfilename_to(&data, "custom.rdb");
+        let response = dispatch(
+            rpc_request("db.restore", json!({"name": "redis", "file": restore_file})),
+            Arc::clone(&state),
+        )
+        .await;
+        let error = response.error.expect("the restore must fail on the dbfilename mismatch");
+        assert!(error.message.contains("custom.rdb"), "{}", error.message);
+        assert_eq!(
+            fs::read_to_string(data.join("dump.rdb")).unwrap(),
+            "REDIS0012previous-data",
+            "the rollback puts the previous dump back"
+        );
+        let listed = dispatch_result(&state, "db.list", json!({})).await.unwrap();
+        assert_eq!(listed["databases"][0]["status"], "running", "the service runs again");
+    }
+
+    // R8-C1: the service is already gone — the usual "did not
+    // start" case, where the process exited and was reaped — so
+    // there is nothing to stop and the rollback must proceed.
+    // This pins the R8-C1 analysis: `supervisor.stop`'s only
+    // reachable error is "not running" (already gone, benign),
+    // so a future change that propagates every stop error would
+    // refuse this safe rollback. Calls the helper directly: no
+    // dispatch path reaches it with a service that was never
+    // started.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn rollback_redis_restore_proceeds_when_the_service_is_already_gone() {
+        let guard = TempDirGuard::new("herd-restore-already-gone");
+        let config_dir = guard.path().join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let state = DaemonState::load(&config_dir).unwrap();
+        let bin = guard.path().join("bin");
+        let data = guard.path().join("data");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("redis.conf"), "appendonly no\ndbfilename dump.rdb\n").unwrap();
+        fs::write(data.join("dump.rdb"), "REDIS0012replacement-data").unwrap();
+        fs::write(data.join(".herd-restore-prev.rdb"), "REDIS0012previous-data").unwrap();
+        write_fake_redis_shims(&bin);
+        let port = free_loopback_port().await.unwrap();
+        let def = db::redis_service_def(&bin, &data, port);
+        {
+            let mut store = state.store.write().await;
+            store.state.db_services.push(DbService {
+                name: "redis".into(),
+                db_type: "redis".into(),
+                version: "7.2.0".into(),
+                binary_dir: bin.to_string_lossy().into_owned(),
+                data_dir: data.to_string_lossy().into_owned(),
+                port,
+                source: "system-manager".into(),
+                autostart: false,
+                installed_at: 0,
+            });
+            store.state.services.push(def.clone());
+        }
+        let log_path = { state.supervisor.lock().await.log_path("redis") };
+        rollback_redis_restore(&state, "redis", &def, &bin, port, &data, &log_path, "test reason")
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(data.join("dump.rdb")).unwrap(),
+            "REDIS0012previous-data",
+            "the rollback puts the previous dump back"
+        );
+        assert!(
+            !data.join(".herd-restore-prev.rdb").exists(),
+            "the rollback consumes the safety copy"
+        );
+        let listed = dispatch_result(&state, "db.list", json!({})).await.unwrap();
+        assert_eq!(listed["databases"][0]["status"], "running", "the service runs again");
+    }
+
     #[test]
     #[cfg(unix)]
     fn known_projects_in_link_wins_for_symlinked_parked_project() {
@@ -4887,10 +6299,12 @@ mod tests {
     /// One dispatch call, unwrapped to either the result value or
     /// the (code, message) error. The serve tests use this instead
     /// of repeating the match on `Response`.
-    // Round 1 PR #35: the only callers are the `cfg(unix)` serve
-    // tests, so on Windows this was never used and clippy failed
-    // the build.
-    #[cfg(unix)]
+    // R7-R8: this helper is plain dispatch + JSON matching, no
+    // Unix API, so it is available on every platform. It used to
+    // be `#[cfg(unix)]` (round 1 PR #35, when its only callers
+    // were the cfg(unix) serve tests); the round-6 race test is
+    // the first all-platform caller, and the gate broke the
+    // Windows build (E0425).
     async fn dispatch_result(
         state: &Arc<DaemonState>,
         method: &str,

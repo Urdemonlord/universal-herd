@@ -13,10 +13,13 @@ use serde_json::Value;
 /// 1.9 for the PR-C `projects.serve`/`projects.unserve` methods
 /// and the `projects.list` `serving` field, and 1.9 -> 1.10 for
 /// the managed database methods (`db.*`) and the `db_services`
-/// table; see BSD:
+/// table, and 1.10 -> 1.11 for the Redis database service
+/// (`db.install redis`, Redis backup/restore without a
+/// `database` parameter, `db.connection` for redis), and
+/// 1.11 -> 1.12 for the `db.wire_env` method; see BSD:
 /// method or field changes must raise the protocol version, not
 /// just the app version.
-pub const PROTOCOL_VERSION: &str = "1.10";
+pub const PROTOCOL_VERSION: &str = "1.12";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
