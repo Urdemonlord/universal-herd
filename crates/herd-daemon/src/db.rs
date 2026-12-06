@@ -1927,10 +1927,20 @@ pub fn redis_backup(bin_dir: &Path, data_dir: &Path, port: u16, file: &Path) -> 
         // report success. The migration saves the live snapshot
         // first (BGSAVE is not a protected command), then
         // copies it over `dump.rdb` while stopped.
+        // R10-R1: BGSAVE is async (it forks and replies at once),
+        // so the message must say to wait for it: without the
+        // wait the copy can read a stale file (the shutdown save
+        // is cut by the 3 s SIGKILL on a slow save, and a failed
+        // BGSAVE is invisible otherwise). The check is the one
+        // the backup poll itself uses (`INFO persistence`,
+        // `redis_info_persistence`). Note the BGSAVE-first step
+        // is kept for its checkability, not because stop alone
+        // would lose memory: the SIGTERM shutdown already saves
+        // when save points are configured.
         let live = data_dir.join(&active);
         let dump = data_dir.join("dump.rdb");
         return Err(format!(
-            "the running instance saves under dbfilename {active:?}, not dump.rdb; a backup would copy a stale dump.rdb. Save the live snapshot first (BGSAVE), then stop the instance, copy {} to {}, set dbfilename dump.rdb in the configuration, start the instance, then back up again",
+            "the running instance saves under dbfilename {active:?}, not dump.rdb; a backup would copy a stale dump.rdb. Save the live snapshot first (BGSAVE), wait until INFO persistence shows rdb_bgsave_in_progress:0 and rdb_last_bgsave_status:ok, then stop the instance, copy {} to {}, set dbfilename dump.rdb in the configuration, start the instance, then back up again",
             live.display(),
             dump.display()
         ));
@@ -2788,14 +2798,37 @@ pub fn redis_restore_active_matches_conf(
     if active != conf {
         // R9-R2 (BUG-1): no `CONFIG SET dbfilename` here —
         // since Redis 7.0 it is a protected config and the set
-        // is refused on the daemon's default. A restart is
-        // safe for a restore (the data is replaced from the
-        // backup file), so editing the conf and restarting is
-        // the migration.
+        // is refused on the daemon's default.
         let conf_path = data_dir.join("redis.conf");
+        if active == "dump.rdb" {
+            // The live snapshot already is `dump.rdb`: the
+            // restart loads it, so no copy is needed and a
+            // failed start has no "set back" fallback to give
+            // (the conf already names the live file).
+            return Err(format!(
+                "the running instance saves under dbfilename {active:?}, but the configuration it would restart from names {conf:?}; restoring dump.rdb would not touch the live snapshot, and a rollback would put back a stale file. Stop the instance, set dbfilename dump.rdb in {}, start the instance, then restore again",
+                conf_path.display()
+            ));
+        }
+        // R10-R2/R10-CU3: the live snapshot lives in another
+        // file. A restart alone would orphan it: the preflight
+        // then passes, but a rollback puts back a stale
+        // `dump.rdb` while the RPC claims the previous data was
+        // restored (the hole R7-R5 already named). Copy it over
+        // `dump.rdb` while stopped, so the rollback baseline is
+        // the live snapshot. And if the existing `dump.rdb`
+        // cannot be loaded, the restart fails and `db restore`
+        // refuses a stopped service, so name the live file and
+        // the way back so the operator is not stranded.
+        let live = data_dir.join(&active);
+        let dump = data_dir.join("dump.rdb");
         return Err(format!(
-            "the running instance saves under dbfilename {active:?}, but the configuration it would restart from names {conf:?}; restoring dump.rdb would not touch the live snapshot, and a rollback would put back a stale file. Stop the instance, set dbfilename dump.rdb in {}, start the instance, then restore again",
-            conf_path.display()
+            "the running instance saves under dbfilename {active:?}, but the configuration it would restart from names {conf:?}; restoring dump.rdb would not touch the live snapshot, and a rollback would put back a stale file. Stop the instance, copy {} to {}, set dbfilename dump.rdb in {}, start the instance, then restore again. If the instance does not start after the restart, set dbfilename back to {active:?} in {} and start it again; the live snapshot is still in {}",
+            live.display(),
+            dump.display(),
+            conf_path.display(),
+            conf_path.display(),
+            live.display()
         ));
     }
     Ok(())
@@ -2810,12 +2843,20 @@ pub fn redis_restore_aof_check(data_dir: &Path) -> Result<(), String> {
         // R9-R3 (BUG-1): no `CONFIG SET dbfilename` here —
         // since Redis 7.0 it is a protected config and the set
         // is refused on the daemon's default. The live file's
-        // path is not named: this check only reads the conf
-        // and does not know the running instance's name, and
-        // the migration does not need it.
+        // name is not known here (this check only reads the
+        // conf), so the copy step names it through `CONFIG GET
+        // dbfilename` instead of a path. R10-CU3: the copy IS
+        // needed. Without it a rollback after a failed restore
+        // puts back a stale `dump.rdb` (the hole R7-R5 named).
+        // R10-CR2: a restart that fails on an unloadable
+        // `dump.rdb` strands the operator, so the message gives
+        // the way back.
+        let dump = data_dir.join("dump.rdb");
         return Err(format!(
-            "{} sets dbfilename to {name}; a restore only replaces dump.rdb, and Redis would load {name} instead. The live snapshot lives in the file the instance was started with. Editing the conf alone does not move it. Stop the instance, set dbfilename dump.rdb in the configuration, start the instance, then restore again",
-            conf.display()
+            "{} sets dbfilename to {name}; a restore only replaces dump.rdb, and Redis would load {name} instead. The live snapshot lives in the file the instance was started with. Editing the conf alone does not move it. Stop the instance, copy the live snapshot file (in {}, named by the running instance's dbfilename, see CONFIG GET dbfilename) to {} unless it already is dump.rdb, set dbfilename dump.rdb in the configuration, start the instance, then restore again. If the instance does not start after the restart, set dbfilename back to its previous value in the configuration and start it again",
+            conf.display(),
+            data_dir.display(),
+            dump.display()
         ));
     }
     if enabled {
@@ -4068,6 +4109,11 @@ DROP DATABASE appdb; --",
         let err = redis_backup(&bin, &data, 6379, &target).unwrap_err();
         assert!(!err.contains("CONFIG SET"), "{err}");
         assert!(err.contains("BGSAVE"), "{err}");
+        // R10-R1: BGSAVE is async, so the message must say to
+        // wait for it to finish (the INFO persistence check the
+        // backup poll itself uses) before stopping.
+        assert!(err.contains("rdb_bgsave_in_progress:0"), "{err}");
+        assert!(err.contains("rdb_last_bgsave_status:ok"), "{err}");
         assert!(err.contains("copy"), "{err}");
         let live = data.join("custom.rdb").display().to_string();
         assert!(err.contains(live.as_str()), "{err}");
@@ -4113,6 +4159,10 @@ DROP DATABASE appdb; --",
         // prescribe `CONFIG SET dbfilename` (refused since
         // Redis 7.0 on the daemon's default); it must name
         // the conf to edit and the stop/edit/start migration.
+        // R10-R2: this is branch 1 (live name already
+        // `dump.rdb`), so the message has no copy step and no
+        // set-back fallback: the live snapshot already is the
+        // managed dump.
         let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
         let bin = base.join("bin");
         let data = base.join("data");
@@ -4126,6 +4176,44 @@ DROP DATABASE appdb; --",
         assert!(err.contains("Stop the instance"), "{err}");
         assert!(err.contains("set dbfilename dump.rdb"), "{err}");
         assert!(err.contains("start the instance"), "{err}");
+        assert!(!err.contains("copy"), "{err}");
+        let conf = data.join("redis.conf").display().to_string();
+        assert!(err.contains(conf.as_str()), "{err}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn redis_restore_active_matches_conf_refusal_copies_live_snapshot_when_not_dump_rdb() {
+        // R10-R2/R10-CU3: branch 2 (live name `custom.rdb`,
+        // conf `dump.rdb`). A restart alone would orphan the
+        // live snapshot and a rollback would put back a stale
+        // `dump.rdb`, so the message must prescribe copying the
+        // live snapshot over `dump.rdb` while stopped. And if
+        // the existing `dump.rdb` cannot be loaded, the restart
+        // fails and `db restore` refuses a stopped service, so
+        // the message must name the live file and the way back.
+        let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        let bin = base.join("bin");
+        let data = base.join("data");
+        let state = base.join("state");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        write_fake_redis_cli(&bin, &state, &data);
+        fs::write(state.join("dbfilename"), "custom.rdb").unwrap();
+        fs::write(data.join("redis.conf"), "dbfilename dump.rdb\n").unwrap();
+        let err = redis_restore_active_matches_conf(&bin, 6379, &data).unwrap_err();
+        assert!(!err.contains("CONFIG SET"), "{err}");
+        assert!(err.contains("Stop the instance"), "{err}");
+        assert!(err.contains("set dbfilename dump.rdb"), "{err}");
+        assert!(err.contains("start the instance"), "{err}");
+        assert!(err.contains("copy"), "{err}");
+        let live = data.join("custom.rdb").display().to_string();
+        assert!(err.contains(live.as_str()), "{err}");
+        let dump = data.join("dump.rdb").display().to_string();
+        assert!(err.contains(dump.as_str()), "{err}");
+        assert!(err.contains("does not start after the restart"), "{err}");
+        assert!(err.contains("set dbfilename back to"), "{err}");
         let conf = data.join("redis.conf").display().to_string();
         assert!(err.contains(conf.as_str()), "{err}");
         let _ = fs::remove_dir_all(&base);
@@ -4781,6 +4869,13 @@ DROP DATABASE appdb; --",
         // prescribe `CONFIG SET dbfilename` (refused since
         // Redis 7.0 on the daemon's default); it must name
         // the stop/edit/start migration.
+        // R10-CU3: it must also prescribe copying the live
+        // snapshot over `dump.rdb` (found via CONFIG GET
+        // dbfilename: this check does not know the live name),
+        // so a rollback after a failed restore puts back the
+        // live snapshot instead of a stale dump. R10-CR2: it
+        // must give the way back when the restart fails on an
+        // unloadable `dump.rdb`.
         let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
         let data = base.join("data");
         fs::create_dir_all(&data).unwrap();
@@ -4790,6 +4885,12 @@ DROP DATABASE appdb; --",
         assert!(err.contains("Stop the instance"), "{err}");
         assert!(err.contains("set dbfilename dump.rdb"), "{err}");
         assert!(err.contains("start the instance"), "{err}");
+        assert!(err.contains("copy"), "{err}");
+        assert!(err.contains("CONFIG GET dbfilename"), "{err}");
+        let dump = data.join("dump.rdb").display().to_string();
+        assert!(err.contains(dump.as_str()), "{err}");
+        assert!(err.contains("does not start after the restart"), "{err}");
+        assert!(err.contains("previous value"), "{err}");
         let _ = fs::remove_dir_all(&base);
     }
 
