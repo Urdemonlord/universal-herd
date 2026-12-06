@@ -1887,7 +1887,16 @@ DROP DATABASE appdb; --",
         let target = dir.join("dump.sql");
         fs::create_dir(&tmp).unwrap();
         let err = finalize_backup_by_copy(&tmp, &target).unwrap_err();
-        assert!(err.contains("failed to copy"), "unexpected error: {err}");
+        // On Unix opening a directory succeeds and the read fails
+        // with EISDIR during the copy; on Windows opening a
+        // directory fails outright (Access denied), so the failure
+        // surfaces at the open instead of the copy. Either way the
+        // contract is the same: an error is returned and the
+        // partial target is removed.
+        assert!(
+            err.contains("failed to copy") || err.contains("failed to read backup temp file"),
+            "unexpected error: {err}"
+        );
         assert!(!target.exists(), "failed copy left a partial target behind");
         let _ = fs::remove_dir_all(&dir);
     }

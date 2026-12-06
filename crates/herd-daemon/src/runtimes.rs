@@ -2369,8 +2369,21 @@ mod tests {
             if self.reads <= 120 && self.reads.is_multiple_of(2) {
                 return Err(io::Error::new(io::ErrorKind::WouldBlock, "idle"));
             }
-            // Phase 2: flood without gaps.
-            let n = buf.len().min(7);
+            if self.reads <= 120 {
+                // Phase 1 data read: a short write that stages as
+                // a partial, flushed on the following idle gap.
+                // (The size matters here: a full-buffer read would
+                // send a full chunk at once and leave nothing
+                // staged to flush.)
+                let n = buf.len().min(7);
+                buf[..n].fill(b'x');
+                return Ok(n);
+            }
+            // Phase 2: flood without gaps, a full buffer per read,
+            // so the 8 full chunks land in 8 reads. (Short 7-byte
+            // reads here made the test timing-bound: ~9500 reads
+            // to fill the cap, too slow on a loaded runner.)
+            let n = buf.len();
             buf[..n].fill(b'x');
             Ok(n)
         }
@@ -2395,9 +2408,11 @@ mod tests {
                 Arc::new(Mutex::new(Vec::new())),
             )
         });
-        // Phase 1 needs 60 x 10 ms WouldBlock sleeps; give it
-        // room, then cancel and require a prompt exit.
-        std::thread::sleep(Duration::from_millis(1500));
+        // Phase 1 needs 60 x 10 ms WouldBlock sleeps; on a loaded
+        // runner the sleeps overshoot, so give it room (a 1500 ms
+        // wait was too short on macOS CI). Phase 2 lands its 8 full
+        // chunks in 8 reads, so the wait is all phase 1.
+        std::thread::sleep(Duration::from_millis(4000));
         cancel.store(true, Ordering::Relaxed);
         assert!(
             thread_finishes(handle, Duration::from_secs(2)),
