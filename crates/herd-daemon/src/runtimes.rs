@@ -2356,11 +2356,18 @@ mod tests {
     /// the drain sends with a blocking send.
     struct BurstyFloodReader {
         reads: usize,
+        /// Set once phase 2 has produced all 8 full chunks (reads
+        /// past 128), so the test can wait for the work instead of
+        /// a fixed sleep.
+        done: Arc<AtomicBool>,
     }
 
     impl io::Read for BurstyFloodReader {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             self.reads += 1;
+            if self.reads > 128 {
+                self.done.store(true, Ordering::Relaxed);
+            }
             // Phase 1 (first 120 reads): one short write, then an
             // idle gap. 60 gaps is far past the 23-chunk reserve
             // for idle flushes: without the reserve the 32-slot
@@ -2400,19 +2407,34 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(DRAIN_CHANNEL_BOUND);
         let cancel = Arc::new(AtomicBool::new(false));
         let drain_cancel = Arc::clone(&cancel);
+        let flood_done = Arc::new(AtomicBool::new(false));
+        let reader_done = Arc::clone(&flood_done);
         let handle = std::thread::spawn(move || {
             drain_pipe(
-                BurstyFloodReader { reads: 0 },
+                BurstyFloodReader { reads: 0, done: reader_done },
                 tx,
                 drain_cancel,
                 Arc::new(Mutex::new(Vec::new())),
             )
         });
-        // Phase 1 needs 60 x 10 ms WouldBlock sleeps; on a loaded
-        // runner the sleeps overshoot, so give it room (a 1500 ms
-        // wait was too short on macOS CI). Phase 2 lands its 8 full
-        // chunks in 8 reads, so the wait is all phase 1.
-        std::thread::sleep(Duration::from_millis(4000));
+        // Wait for the reader to signal that phase 2 has produced
+        // all 8 full chunks, instead of a fixed sleep: the 60 x
+        // 10 ms WouldBlock sleeps in phase 1 overshoot on a loaded
+        // runner, so a fixed wait can cancel before phase 2 (a
+        // 1500 ms wait was already too short on macOS CI, and
+        // 4000 ms is only a bigger guess). The short grace is for
+        // the drain to settle after the last send, not a timing
+        // dependency: the 8 full chunks are already queued when
+        // the flag is set.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !flood_done.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            flood_done.load(Ordering::Relaxed),
+            "bursty reader did not finish phase 2 within 30 s"
+        );
+        std::thread::sleep(Duration::from_millis(200));
         cancel.store(true, Ordering::Relaxed);
         assert!(
             thread_finishes(handle, Duration::from_secs(2)),
