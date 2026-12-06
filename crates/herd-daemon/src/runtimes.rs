@@ -206,10 +206,13 @@ pub fn set_test_path_override(dirs: Option<Vec<PathBuf>>) {
 ///
 /// Handles the usual shapes: `v24.22.1`, `Python 3.12.3`,
 /// `rustc 1.100.0 (...)`, `go version go1.22.5 linux/amd64`,
-/// `Composer version 2.7.1 ...`. Returns `None` when nothing parses.
+/// `Composer version 2.7.1 ...`, and the `v=` shape Redis and
+/// Valkey print: `Redis server v=8.12.1 sha=...`. Returns `None`
+/// when nothing parses.
 pub fn extract_version(output: &str) -> Option<String> {
     for raw in output.split_whitespace() {
         let token = raw.trim_matches(|c: char| c == ',' || c == ';' || c == ')' || c == '(');
+        let token = token.strip_prefix("v=").unwrap_or(token);
         let token = token.strip_prefix('v').unwrap_or(token);
         let token = token.strip_prefix("go").unwrap_or(token);
         let parts: Vec<&str> = token.split('.').collect();
@@ -1497,6 +1500,16 @@ mod tests {
         assert_eq!(extract_version("nothing here").as_deref(), None);
         assert_eq!(extract_version("").as_deref(), None);
         assert_eq!(extract_version("version 1.2").as_deref(), Some("1.2"));
+        // Redis and Valkey print `v=`: `Redis server v=8.12.1
+        // sha=...`, `Valkey server v=8.0.2 sha=...`.
+        assert_eq!(
+            extract_version("Redis server v=8.12.1 sha=00000000:0 malloc=libc bits=64").as_deref(),
+            Some("8.12.1")
+        );
+        assert_eq!(
+            extract_version("Valkey server v=8.0.2 sha=00000000:0 malloc=libc bits=64").as_deref(),
+            Some("8.0.2")
+        );
     }
 
     #[test]

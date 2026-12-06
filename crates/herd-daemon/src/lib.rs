@@ -9,7 +9,7 @@ use db::{
     DB_READY_TIMEOUT, DbInstallAction, DbInstalled, autostart_services, connection_info, db_backup,
     db_create, db_drop, db_ready, db_restore, db_service_def, db_tools_dir, default_port,
     install_mysql_archive, install_plan as db_install_plan, install_postgres_archive,
-    install_postgres_system, pinned_version, wait_ready,
+    install_postgres_system, install_redis_system, pinned_version, wait_ready,
 };
 use directories::ProjectDirs;
 use dns::DnsHandle;
@@ -53,6 +53,7 @@ use tracing::{info, warn};
 pub mod certs;
 pub mod db;
 pub mod dns;
+pub mod env;
 pub mod gpg;
 pub mod install;
 pub mod proxy;
@@ -1132,6 +1133,176 @@ async fn rollback_db_registration(state: &DaemonState, name: &str) -> Result<(),
     deregister_db_service(&mut store, name)
 }
 
+/// Start a Redis service definition and wait until it answers
+/// its readiness probe. Used by the `db.restore` paths, so a
+/// failed restore can put the previous data back and prove the
+/// service runs again before reporting.
+async fn start_redis_and_wait(
+    state: &DaemonState,
+    def: &ServiceDef,
+    bin_dir: &Path,
+    port: u16,
+) -> Result<u32, String> {
+    let pid = {
+        let mut supervisor = state.supervisor.lock().await;
+        supervisor.start(def).await?
+    };
+    let ready_bin = bin_dir.to_path_buf();
+    let ready = tokio::task::spawn_blocking(move || {
+        wait_ready("redis", DB_READY_TIMEOUT, move || db_ready("redis", &ready_bin, port))
+    })
+    .await;
+    match ready {
+        Ok(Ok(())) => Ok(pid),
+        Ok(Err(message)) => Err(message),
+        Err(error) => Err(format!("readiness check task failed: {error}")),
+    }
+}
+
+/// Restore a Redis instance (design doc Q7): the service is
+/// stopped, `dump.rdb` is replaced (the previous file kept as
+/// a safety copy), the service is started again, and readiness
+/// is polled. When the restart fails, the previous `dump.rdb`
+/// is put back and the service is started again, so a failed
+/// restore never leaves the instance with a dump it cannot
+/// load. The handler already checked that the service is
+/// installed and running; this function checks the file and
+/// the absent `database` before stopping anything.
+#[allow(clippy::too_many_arguments)]
+async fn restore_redis(
+    state: &DaemonState,
+    id: Value,
+    name: &str,
+    service: &DbService,
+    database: Option<String>,
+    file_path: &Path,
+    file: &str,
+) -> Response {
+    if database.is_some() {
+        return invalid_params(
+            id,
+            "Redis restore covers the whole instance; do not pass params.database",
+        );
+    }
+    let bin_dir = db_tools_dir(&service.source, &PathBuf::from(&service.binary_dir));
+    let data_dir = PathBuf::from(&service.data_dir);
+    let port = service.port;
+    let def = {
+        let store = state.store.read().await;
+        store.service(name).cloned()
+    };
+    let Some(def) = def else {
+        return internal_error(
+            id,
+            format!("database service {name:?} has no service definition; refusing to restore"),
+        );
+    };
+    let log_path = {
+        let supervisor = state.supervisor.lock().await;
+        supervisor.log_path(name)
+    };
+    // Check the file before stopping anything: a bad file is
+    // refused while the instance is still up.
+    let checked: Result<(), String> = match tokio::task::spawn_blocking({
+        let file_path = file_path.to_path_buf();
+        move || db::redis_restore_check(&file_path)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => Err(format!("restore check task failed: {error}")),
+    };
+    if let Err(message) = checked {
+        return invalid_params(id, message);
+    }
+    // Stop, replace, start. A failure at any step reports with
+    // the service running again on its previous data whenever
+    // that is still possible.
+    if let Err(message) = {
+        let mut supervisor = state.supervisor.lock().await;
+        supervisor.stop(name).await
+    } {
+        return internal_error(id, message);
+    }
+    let replaced: Result<(), String> = match tokio::task::spawn_blocking({
+        let data_dir = data_dir.clone();
+        let file_path = file_path.to_path_buf();
+        move || db::redis_restore_replace(&data_dir, &file_path)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => Err(format!("restore task failed: {error}")),
+    };
+    if let Err(message) = replaced {
+        return match start_redis_and_wait(state, &def, &bin_dir, port).await {
+            Ok(_) => internal_error(
+                id,
+                format!("{message}; the service was started again with its previous data"),
+            ),
+            Err(restart_error) => internal_error(
+                id,
+                format!(
+                    "{message}; the service could not be started again: {restart_error}; check {}",
+                    log_path.display()
+                ),
+            ),
+        };
+    }
+    match start_redis_and_wait(state, &def, &bin_dir, port).await {
+        Ok(_) => {
+            // Success: the safety copy is no longer needed.
+            let data_dir = data_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = fs::remove_file(db::redis_restore_safety_path(&data_dir));
+            })
+            .await;
+            Response::success(id, json!({"name": name, "file": file, "restored": true}))
+        }
+        Err(message) => {
+            // The new dump did not come up: stop, put the
+            // previous dump back, start again.
+            {
+                let mut supervisor = state.supervisor.lock().await;
+                let _ = supervisor.stop(name).await;
+            }
+            let rolled_back: Result<(), String> = match tokio::task::spawn_blocking({
+                let data_dir = data_dir.clone();
+                move || db::redis_restore_rollback(&data_dir)
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => Err(format!("rollback task failed: {error}")),
+            };
+            if let Err(rollback_error) = rolled_back {
+                return internal_error(
+                    id,
+                    format!(
+                        "restored dump did not start ({message}); rolling back to the previous dump also failed: {rollback_error}; check {}",
+                        log_path.display()
+                    ),
+                );
+            }
+            match start_redis_and_wait(state, &def, &bin_dir, port).await {
+                Ok(_) => internal_error(
+                    id,
+                    format!(
+                        "restored dump did not start: {message}; the previous data was restored and the service is running again"
+                    ),
+                ),
+                Err(restart_error) => internal_error(
+                    id,
+                    format!(
+                        "restored dump did not start ({message}); the previous data was restored but the service could not be started again: {restart_error}; check {}",
+                        log_path.display()
+                    ),
+                ),
+            }
+        }
+    }
+}
+
 /// Remove a directory, treating a missing directory as success:
 /// a retried uninstall after a partial cleanup must not fail on
 /// what is already gone. Any other error fails the caller.
@@ -1168,7 +1339,7 @@ async fn remove_db_install_dirs(
     let data_dir = data_dir.to_path_buf();
     let source = source.to_string();
     tokio::task::spawn_blocking(move || {
-        if source != SOURCE_SYSTEM_MANAGER {
+        if !db::is_system_source(&source) {
             remove_dir_if_exists(&binary_dir)?;
         }
         if !keep_data_dir {
@@ -3214,21 +3385,38 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(version) => version,
                 Err(response) => return response,
             };
-            let version = match version {
-                Some(requested) => {
-                    if Some(requested.as_str()) != pinned_version(&db_type) {
-                        return invalid_params(
-                            request.id,
-                            format!(
-                                "only version {} is supported for {db_type} in v1; refusing {requested:?}",
-                                pinned_version(&db_type).expect("known type has a pinned version")
-                            ),
-                        );
-                    }
-                    requested
+            // Redis has no pinned version: the detected system
+            // version is recorded, and `--version` is refused
+            // (there is nothing to install a different version
+            // of). PostgreSQL and MySQL keep the pinned version.
+            let version = if db_type == "redis" {
+                if let Some(requested) = version {
+                    return invalid_params(
+                        request.id,
+                        format!(
+                            "Redis has no pinned version; do not pass --version ({requested:?}), the detected system version is recorded instead"
+                        ),
+                    );
                 }
-                None => {
-                    pinned_version(&db_type).expect("known type has a pinned version").to_string()
+                String::new()
+            } else {
+                match version {
+                    Some(requested) => {
+                        if Some(requested.as_str()) != pinned_version(&db_type) {
+                            return invalid_params(
+                                request.id,
+                                format!(
+                                    "only version {} is supported for {db_type} in v1; refusing {requested:?}",
+                                    pinned_version(&db_type)
+                                        .expect("known type has a pinned version")
+                                ),
+                            );
+                        }
+                        requested
+                    }
+                    None => pinned_version(&db_type)
+                        .expect("known type has a pinned version")
+                        .to_string(),
                 }
             };
             let autostart = match request.params.get("autostart") {
@@ -3290,7 +3478,15 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                             "database type {other:?} has no archive install in this build"
                         )),
                     },
-                    DbInstallAction::ViaSystemManager => install_postgres_system(&config_dir),
+                    DbInstallAction::ViaSystemManager => match db_type_for_install.as_str() {
+                        "postgres" => install_postgres_system(&config_dir),
+                        "redis" => install_redis_system(&config_dir),
+                        // The `install_plan` gate above keeps any
+                        // other type from reaching here.
+                        other => Err(format!(
+                            "database type {other:?} has no system install in this build"
+                        )),
+                    },
                 }
             })
             .await
@@ -3620,7 +3816,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 let data_dir = PathBuf::from(&service.data_dir);
                 let source = service.source.clone();
                 let delete_result = tokio::task::spawn_blocking(move || {
-                    if source != SOURCE_SYSTEM_MANAGER {
+                    if !db::is_system_source(&source) {
                         remove_dir_if_exists(&binary_dir)?;
                     }
                     if delete_data {
@@ -3672,6 +3868,14 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(service) => service,
                 Err(message) => return invalid_params(request.id, message),
             };
+            // Redis has no named databases: a caller error
+            // (-32602), not a failed client command.
+            if service.db_type == "redis" {
+                return invalid_params(
+                    request.id,
+                    "Redis has no named databases; `db.create` does not apply to redis",
+                );
+            }
             let bin_dir = db_tools_dir(&service.source, &PathBuf::from(&service.binary_dir));
             let port = service.port;
             let db_type_for_task = service.db_type.clone();
@@ -3709,6 +3913,14 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(service) => service,
                 Err(message) => return invalid_params(request.id, message),
             };
+            // Redis has no named databases: a caller error
+            // (-32602), not a failed client command.
+            if service.db_type == "redis" {
+                return invalid_params(
+                    request.id,
+                    "Redis has no named databases; `db.drop` does not apply to redis",
+                );
+            }
             let bin_dir = db_tools_dir(&service.source, &PathBuf::from(&service.binary_dir));
             let port = service.port;
             let db_type_for_task = service.db_type.clone();
@@ -3780,17 +3992,21 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(name) => name.to_string(),
                 Err(response) => return response,
             };
-            let database = match required_str(&request, "database") {
-                Ok(database) => database.to_string(),
-                Err(response) => return response,
+            // `database` is required for PostgreSQL and MySQL
+            // but forbidden for Redis (the whole instance is
+            // backed up), so it is parsed optional here and the
+            // type decides below, once the service is known.
+            let database = match request.params.get("database") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(database)) => Some(database.clone()),
+                Some(_) => {
+                    return invalid_params(request.id, "params.database must be a string");
+                }
             };
             let file = match required_str(&request, "file") {
                 Ok(file) => file.to_string(),
                 Err(response) => return response,
             };
-            if let Err(message) = db::validate_database_name(&database) {
-                return invalid_params(request.id, message);
-            }
             let file_path = PathBuf::from(&file);
             if !file_path.is_absolute() {
                 return invalid_params(
@@ -3806,19 +4022,53 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(service) => service,
                 Err(message) => return invalid_params(request.id, message),
             };
+            if service.db_type == "redis" && database.is_some() {
+                return invalid_params(
+                    request.id,
+                    "Redis backup covers the whole instance; do not pass params.database",
+                );
+            }
+            let database = match database {
+                Some(database) => {
+                    if let Err(message) = db::validate_database_name(&database) {
+                        return invalid_params(request.id, message);
+                    }
+                    database
+                }
+                None => {
+                    if service.db_type != "redis" {
+                        return invalid_params(request.id, "params.database is required");
+                    }
+                    String::new()
+                }
+            };
             let bin_dir = db_tools_dir(&service.source, &PathBuf::from(&service.binary_dir));
+            let data_dir = PathBuf::from(&service.data_dir);
             let port = service.port;
             let db_type_for_task = service.db_type.clone();
             let database_for_task = database.clone();
             let result = tokio::task::spawn_blocking(move || {
-                db_backup(&db_type_for_task, &bin_dir, port, &database_for_task, &file_path)
+                db_backup(
+                    &db_type_for_task,
+                    &bin_dir,
+                    &data_dir,
+                    port,
+                    &database_for_task,
+                    &file_path,
+                )
             })
             .await;
             match result {
-                Ok(Ok(())) => Response::success(
-                    request.id,
-                    json!({"name": name, "database": database, "file": file, "backed_up": true}),
-                ),
+                Ok(Ok(())) => {
+                    // Redis has no database: the result carries
+                    // no `database` field, instead of an empty
+                    // string that would look like a name.
+                    let mut result = json!({"name": name, "file": file, "backed_up": true});
+                    if service.db_type != "redis" {
+                        result["database"] = json!(database);
+                    }
+                    Response::success(request.id, result)
+                }
                 Ok(Err(message)) => internal_error(request.id, message),
                 Err(error) => internal_error(request.id, format!("backup task failed: {error}")),
             }
@@ -3828,17 +4078,21 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(name) => name.to_string(),
                 Err(response) => return response,
             };
-            let database = match required_str(&request, "database") {
-                Ok(database) => database.to_string(),
-                Err(response) => return response,
+            // `database` is required for PostgreSQL and MySQL
+            // but forbidden for Redis (the whole instance is
+            // restored), so it is parsed optional here and the
+            // type decides below, once the service is known.
+            let database = match request.params.get("database") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(database)) => Some(database.clone()),
+                Some(_) => {
+                    return invalid_params(request.id, "params.database must be a string");
+                }
             };
             let file = match required_str(&request, "file") {
                 Ok(file) => file.to_string(),
                 Err(response) => return response,
             };
-            if let Err(message) = db::validate_database_name(&database) {
-                return invalid_params(request.id, message);
-            }
             let file_path = PathBuf::from(&file);
             if !file_path.is_absolute() {
                 return invalid_params(
@@ -3854,12 +4108,45 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(service) => service,
                 Err(message) => return invalid_params(request.id, message),
             };
+            // Redis restore is stop-replace-start with a rollback
+            // to the previous dump.rdb, orchestrated in
+            // `restore_redis`; PostgreSQL and MySQL replay a dump
+            // file into an existing database.
+            if service.db_type == "redis" {
+                return restore_redis(
+                    &state,
+                    request.id.clone(),
+                    &name,
+                    &service,
+                    database,
+                    &file_path,
+                    &file,
+                )
+                .await;
+            }
+            let database = match database {
+                Some(database) => {
+                    if let Err(message) = db::validate_database_name(&database) {
+                        return invalid_params(request.id, message);
+                    }
+                    database
+                }
+                None => return invalid_params(request.id, "params.database is required"),
+            };
             let bin_dir = db_tools_dir(&service.source, &PathBuf::from(&service.binary_dir));
+            let data_dir = PathBuf::from(&service.data_dir);
             let port = service.port;
             let db_type_for_task = service.db_type.clone();
             let database_for_task = database.clone();
             let result = tokio::task::spawn_blocking(move || {
-                db_restore(&db_type_for_task, &bin_dir, port, &database_for_task, &file_path)
+                db_restore(
+                    &db_type_for_task,
+                    &bin_dir,
+                    &data_dir,
+                    port,
+                    &database_for_task,
+                    &file_path,
+                )
             })
             .await;
             match result {
@@ -3870,6 +4157,228 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(Err(message)) => internal_error(request.id, message),
                 Err(error) => internal_error(request.id, format!("restore task failed: {error}")),
             }
+        }
+        "db.wire_env" => {
+            let path = match canonical_dir(&request, "path") {
+                Ok(path) => path,
+                Err(response) => return response,
+            };
+            let name = match required_str(&request, "name") {
+                Ok(name) => name.to_string(),
+                Err(response) => return response,
+            };
+            let category = match required_str(&request, "category") {
+                Ok(category) => category.to_string(),
+                Err(response) => return response,
+            };
+            if !matches!(category.as_str(), "database" | "queue" | "cache" | "session") {
+                return invalid_params(
+                    request.id,
+                    "params.category must be one of: database, queue, cache, session",
+                );
+            }
+            // `database` is meaningful only for the database
+            // category (which database DB_DATABASE points at,
+            // auto-created when the service runs); the Redis
+            // categories have no named database.
+            let database = match request.params.get("database") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(database)) => Some(database.clone()),
+                Some(_) => {
+                    return invalid_params(request.id, "params.database must be a string");
+                }
+            };
+            if category != "database" && database.is_some() {
+                return invalid_params(
+                    request.id,
+                    "params.database only applies to the database category",
+                );
+            }
+            if let Some(database) = &database
+                && let Err(message) = db::validate_database_name(database)
+            {
+                return invalid_params(request.id, message);
+            }
+            // One database-lifecycle lock for the whole handler
+            // (see the `db` field): the operation cannot
+            // interleave with an uninstall removing this service.
+            let _db_lock = state.db.lock().await;
+            let service = {
+                let store = state.store.read().await;
+                match store.db_service(&name) {
+                    Some(service) => service.clone(),
+                    None => {
+                        return invalid_params(
+                            request.id,
+                            format!("database service {name:?} is not installed by Herd"),
+                        );
+                    }
+                }
+            };
+            // Category versus service type: the database category
+            // needs a SQL service, the Redis categories need
+            // Redis. A mismatch is a caller error, not a failed
+            // write.
+            let is_redis = service.db_type == "redis";
+            if category == "database" && is_redis || category != "database" && !is_redis {
+                return invalid_params(
+                    request.id,
+                    format!(
+                        "category {category:?} does not apply to a {} service",
+                        service.db_type
+                    ),
+                );
+            }
+            let running = {
+                let mut supervisor = state.supervisor.lock().await;
+                supervisor.is_running(&name)
+            };
+            // The scope check runs before any side effect: a
+            // failed wire on an unknown or non-Laravel project
+            // must not create a database first. The
+            // known-project scan walks the filesystem, so it
+            // runs on a blocking thread; the daemon-known
+            // snapshot is cloned under the store read lock
+            // first, so no lock is held across the walk.
+            let state_snapshot = {
+                let store = state.store.read().await;
+                store.state.clone()
+            };
+            let path_for_task = path.clone();
+            let scoped = tokio::task::spawn_blocking(move || {
+                let known = known_projects_in(&state_snapshot, KNOWN_SCAN_DEPTH);
+                if !known.iter().any(|(project, _, _)| same_project(&project.path, &path_for_task))
+                {
+                    return Err(format!(
+                        "project at {} is not known to the daemon; park its parent with projects.park or link it with projects.link first",
+                        path_for_task.display()
+                    ));
+                }
+                if !env::looks_like_laravel(&path_for_task) {
+                    return Err(format!(
+                        "project at {} does not look like Laravel (no artisan file and no laravel/framework in composer.json); db.wire_env only wires Laravel projects",
+                        path_for_task.display()
+                    ));
+                }
+                Ok(())
+            })
+            .await;
+            match scoped {
+                Ok(Ok(())) => {}
+                Ok(Err(message)) => return invalid_params(request.id, message),
+                Err(error) => {
+                    return internal_error(request.id, format!("scope check task failed: {error}"));
+                }
+            }
+            // Auto-create the database first when the service
+            // runs and the caller named one: wiring then points
+            // at a database that exists. An already-existing
+            // database is fine; any other create error fails
+            // the wire (a .env pointing at a database that
+            // cannot be created would be a lie). No auto-install
+            // and no auto-start: a stopped service is wired
+            // anyway, and the result says so.
+            if category == "database"
+                && running
+                && let Some(database) = &database
+            {
+                let bin_dir = db_tools_dir(&service.source, &PathBuf::from(&service.binary_dir));
+                let port = service.port;
+                let db_type_for_task = service.db_type.clone();
+                let database_for_task = database.clone();
+                let created = tokio::task::spawn_blocking(move || {
+                    db_create(&db_type_for_task, &bin_dir, port, &database_for_task)
+                })
+                .await;
+                match created {
+                    Ok(Ok(())) => {}
+                    Ok(Err(message)) => {
+                        let lower = message.to_lowercase();
+                        if !lower.contains("already exists") && !lower.contains("database exists") {
+                            return internal_error(request.id, message);
+                        }
+                    }
+                    Err(error) => {
+                        return internal_error(request.id, format!("create task failed: {error}"));
+                    }
+                }
+            }
+            // Keys come from `connection_info`, except
+            // DB_DATABASE: `connection_info` defaults it to
+            // `postgres` (or empty for MySQL) when the caller
+            // did not name a database, and writing that default
+            // would wipe the user's own setting. The database
+            // key is written only when the caller specified one.
+            let info = match connection_info(&service.db_type, service.port, None) {
+                Ok(info) => info,
+                Err(message) => return invalid_params(request.id, message),
+            };
+            let mut writes: Vec<(String, String)> = match category.as_str() {
+                "database" => {
+                    info.env.into_iter().filter(|(key, _)| key != "DB_DATABASE").collect()
+                }
+                _ => {
+                    // Queue, cache, and session all use the
+                    // Redis keys from `connection_info`, plus
+                    // one driver key each.
+                    let mut writes = info.env;
+                    match category.as_str() {
+                        "queue" => {
+                            writes.push(("QUEUE_CONNECTION".to_string(), "redis".to_string()))
+                        }
+                        "cache" => {
+                            writes.push(("CACHE_STORE".to_string(), "redis".to_string()));
+                            writes.push(("CACHE_DRIVER".to_string(), "redis".to_string()));
+                        }
+                        "session" => {
+                            writes.push(("SESSION_DRIVER".to_string(), "redis".to_string()));
+                        }
+                        _ => unreachable!(),
+                    }
+                    writes
+                }
+            };
+            if category == "database"
+                && let Some(database) = &database
+            {
+                writes.push(("DB_DATABASE".to_string(), database.clone()));
+            }
+            // The file edit runs on a blocking thread: it
+            // does file I/O. (The scope check already ran
+            // above, before the auto-create.)
+            let path_for_task = path.clone();
+            let edited = tokio::task::spawn_blocking(move || {
+                env::apply_env_writes(&path_for_task.join(".env"), &writes)
+            })
+            .await;
+            let result = match edited {
+                Ok(Ok(result)) => result,
+                Ok(Err(message)) => return invalid_params(request.id, message),
+                Err(error) => {
+                    return internal_error(request.id, format!("wire task failed: {error}"));
+                }
+            };
+            let backup = result.backup.map(|path| path.to_string_lossy().into_owned());
+            let mut note = String::from(
+                "run `php artisan config:clear` in the project so Laravel picks up the new values (cached config ignores .env changes)",
+            );
+            if !running {
+                note.push_str(&format!(
+                    "; the {name} service is not running, start it with services.start"
+                ));
+            }
+            Response::success(
+                request.id,
+                json!({
+                    "path": path.display().to_string(),
+                    "name": name,
+                    "category": category,
+                    "keys": result.keys,
+                    "backup": backup,
+                    "running": running,
+                    "note": note,
+                }),
+            )
         }
         _ => Response::error(request.id, -32601, "method not found"),
     }

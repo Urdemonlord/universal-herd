@@ -138,9 +138,12 @@ enum DbCommand {
     List,
     /// Install a database service: `herd db install postgres`.
     /// The version is pinned in v1 (PostgreSQL 17.12, MySQL
-    /// 8.0.46); passing anything else is an error.
+    /// 8.0.46); passing anything else is an error. Redis has no
+    /// pinned version (the detected system version is recorded)
+    /// and refuses `--version`; on Windows `redis` is refused
+    /// outright (no official Windows build).
     Install {
-        /// Database type: `postgres` or `mysql`.
+        /// Database type: `postgres`, `mysql`, or `redis`.
         db_type: String,
         /// Version to install; defaults to the pinned version.
         #[arg(long)]
@@ -153,20 +156,22 @@ enum DbCommand {
     /// Uninstall a database service. The data directory is kept
     /// unless `--delete-data` is given.
     Uninstall {
-        /// Service name: `postgres` or `mysql`.
+        /// Service name: `postgres`, `mysql`, or `redis`.
         name: String,
         /// Also remove the data directory.
         #[arg(long)]
         delete_data: bool,
     },
-    /// Create a database in an installed service.
+    /// Create a database in an installed service. Redis has no
+    /// named databases, so this is refused for `redis`.
     Create {
         /// Service name: `postgres` or `mysql`.
         name: String,
         /// Database name (a SQL identifier, at most 63 characters).
         database: String,
     },
-    /// Drop a database. System databases are refused.
+    /// Drop a database. System databases are refused. Redis has
+    /// no named databases, so this is refused for `redis`.
     Drop {
         /// Service name: `postgres` or `mysql`.
         name: String,
@@ -176,29 +181,54 @@ enum DbCommand {
     /// Show the connection URL and environment for a service,
     /// optionally for one database.
     Connection {
-        /// Service name: `postgres` or `mysql`.
+        /// Service name: `postgres`, `mysql`, or `redis`.
         name: String,
         /// Database name; defaults to `postgres` for PostgreSQL.
+        /// Ignored for Redis (numbered databases, not named ones).
         database: Option<String>,
     },
     /// Dump one database to a file. The target must not exist yet.
+    /// For Redis the whole instance is backed up (`dump.rdb`
+    /// after `BGSAVE`); omit the database.
     Backup {
-        /// Service name: `postgres` or `mysql`.
+        /// Service name: `postgres`, `mysql`, or `redis`.
         name: String,
-        /// Database name.
-        database: String,
+        /// Database name. Omit for Redis.
+        database: Option<String>,
         /// Output file (resolved to an absolute path).
         file: PathBuf,
     },
     /// Restore one database from a dump file. The database must
-    /// already exist (`herd db create` first).
+    /// already exist (`herd db create` first). For Redis the
+    /// whole instance is restored (stop, replace `dump.rdb`,
+    /// start); omit the database.
     Restore {
-        /// Service name: `postgres` or `mysql`.
+        /// Service name: `postgres`, `mysql`, or `redis`.
         name: String,
-        /// Database name.
-        database: String,
+        /// Database name. Omit for Redis.
+        database: Option<String>,
         /// Dump file to replay.
         file: PathBuf,
+    },
+    /// Write a service's connection settings into a Laravel
+    /// project's `.env`: `herd db wire-env <path> postgres
+    /// --category database [--database myapp]`,
+    /// `herd db wire-env <path> redis --category cache`.
+    /// Only the category's keys are touched; a backup is taken
+    /// before the first change. No auto-install, no auto-start.
+    WireEnv {
+        /// Project path (must be known to the daemon and look
+        /// like Laravel).
+        path: PathBuf,
+        /// Service name: `postgres`, `mysql`, or `redis`.
+        name: String,
+        /// Category: `database`, `queue`, `cache`, or `session`.
+        #[arg(long)]
+        category: String,
+        /// Database name (database category only); auto-created
+        /// when the service runs.
+        #[arg(long)]
+        database: Option<String>,
     },
 }
 
@@ -462,14 +492,29 @@ async fn main() -> Result<()> {
         Command::Db { command: DbCommand::Backup { name, database, file } } => {
             let absolute = std::path::absolute(&file)
                 .with_context(|| format!("cannot resolve {}", file.display()))?;
-            print_call("db.backup", json!({"name": name, "database": database, "file": absolute}))
-                .await
+            let mut params = json!({"name": name, "file": absolute});
+            if let Some(database) = database {
+                params["database"] = json!(database);
+            }
+            print_call("db.backup", params).await
         }
         Command::Db { command: DbCommand::Restore { name, database, file } } => {
             let absolute = std::fs::canonicalize(&file)
                 .with_context(|| format!("cannot access {}", file.display()))?;
-            print_call("db.restore", json!({"name": name, "database": database, "file": absolute}))
-                .await
+            let mut params = json!({"name": name, "file": absolute});
+            if let Some(database) = database {
+                params["database"] = json!(database);
+            }
+            print_call("db.restore", params).await
+        }
+        Command::Db { command: DbCommand::WireEnv { path, name, category, database } } => {
+            let absolute = std::fs::canonicalize(&path)
+                .with_context(|| format!("cannot access {}", path.display()))?;
+            let mut params = json!({"path": absolute, "name": name, "category": category});
+            if let Some(database) = database {
+                params["database"] = json!(database);
+            }
+            print_call("db.wire_env", params).await
         }
         Command::Runtimes { command: RuntimeCommand::List } => {
             print_call("runtimes.list", json!({})).await

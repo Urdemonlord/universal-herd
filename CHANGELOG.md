@@ -5,6 +5,49 @@ in spirit: one section per release, grouped by area.
 
 ## [Unreleased]
 
+### Managed database services (v2: Redis)
+
+- Redis joins `db.*` (protocol 1.10 to 1.11, schema stays 3):
+  detect-only on macOS/Linux, no pinned version (the exact
+  detected version, >= 7.0, is recorded), Windows refused
+  with the manual routes (WSL2 + apt, or Memurai). The daemon
+  writes a minimal `redis.conf` into the data dir
+  (`<config>/databases/data/redis/`) and starts
+  `redis-server` with it plus `--port`/`--dir` overrides;
+  readiness is `redis-cli ping` to `PONG`. A Valkey compat
+  binary (`valkey-compat-redis`) is accepted with source
+  `system-manager-valkey`, shown in `db.list`.
+- Redis backup/restore: `BGSAVE`, wait for `LASTSAVE` to
+  advance, copy `dump.rdb` (temp + rename); restore is
+  stop, replace `dump.rdb` (checked for the `REDIS` magic
+  first), start, with a rollback to the previous dump when
+  the restart fails. Both take no `database` parameter.
+  `db.create`/`db.drop` refuse Redis (no named databases);
+  `db.connection` returns `redis://127.0.0.1:<port>` with
+  `REDIS_HOST`/`REDIS_PORT`/`REDIS_PASSWORD=` (empty).
+- `db.wire_env` (protocol 1.11 to 1.12): write one service's
+  connection settings into a Laravel project's `.env`
+  (`herd db wire-env <path> postgres --category database
+  [--database myapp]`, `herd db wire-env <path> redis
+  --category cache|queue|session`). Only the category's keys
+  are touched, comments/order/quotes preserved, a backup
+  (`.env.universal-herd.bak`) taken before the first change
+  and never overwritten, atomic write (temp + rename). The
+  project must be known to the daemon (parked depth 3 or
+  linked) and look like Laravel (`laravel/framework` in
+  `composer.json`, or an `artisan` file). No auto-install, no
+  auto-start: an uninstalled service is -32602, a stopped one
+  is wired anyway with `running: false` and a note naming
+  `services.start`. The database category auto-creates the
+  named database when the service runs (already-exists
+  tolerated); without a `database` parameter `DB_DATABASE` is
+  left untouched. Duplicate target keys, a missing `.env`,
+  and malformed lines are refused. The result always notes
+  `php artisan config:clear`.
+- Not in v2: multi-instance or custom names, direct port change,
+  PostgreSQL extensions, desktop DB UI, Docker,
+  `db.versions`, Windows ARM.
+
 ### Managed database services (v1)
 
 - New `db.list/install/uninstall/create/drop/connection/backup/restore`

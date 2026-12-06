@@ -325,7 +325,7 @@ async fn serve_routes_through_proxy_and_unserve_falls_back() {
     let mut client = Client::connect(port).await;
 
     let status = client.ok("system.status", json!({})).await;
-    assert_eq!(status["protocol"], "1.10");
+    assert_eq!(status["protocol"], "1.12");
 
     client.ok("projects.link", json!({"path": web, "domain": "myapp"})).await;
 

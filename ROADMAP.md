@@ -78,8 +78,10 @@ laptop. The project stays open source (MIT) and follows Pakem
 - Managed database services: download + manage MySQL, PostgreSQL, Redis
   as named services (Herd Pro parity). **Usulan**, implemented in
   part (v1: PostgreSQL 17 + MySQL 8.0, one instance each, protocol
-  1.10, schema 3): `db.*` methods and `herd db ...`; Redis, `.env`
-  wiring per site, and multi-instance stay open for v2.
+  1.10, schema 3; v2: Redis detect-only plus `db.wire_env`
+  (`.env` wiring per Laravel site), protocol 1.12, schema
+  stays 3): `db.*` methods and `herd db ...`; multi-instance
+  stays open.
 
 ## v0.4.0 (usulan: the remaining G-features)
 
