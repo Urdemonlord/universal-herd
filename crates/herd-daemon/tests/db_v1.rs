@@ -6,19 +6,23 @@
 //! flow sequentially.
 //!
 //! PostgreSQL is faked with shell-script shims (`initdb`,
-//! `postgres`, `pg_isready`, `psql`, `pg_dump`) on PATH, the same
-//! pattern as the `php` shims in PR-C: `postgres` is a real TCP
-//! listener (python3) on the requested port, so the readiness
-//! probe and the port-collision retry are real; `psql`/`pg_dump`
-//! persist one marker file per database in the data dir (via
-//! `HERD_FAKE_PG_DATA`), so create/drop/backup/restore and
-//! stop/start persistence are real file effects. No test here
-//! touches the network: the archive download path is covered by
-//! the `db.rs` unit tests (fixture bytes), and the real MySQL
-//! archive install is covered by the env-gated live test below.
+//! `postgres`, `pg_isready`, `psql`, `pg_dump`) on the test-only
+//! `PATH` prepend, the same pattern as the `php` shims in PR-C:
+//! `postgres` is a real TCP listener (python3) on the requested
+//! port, so the readiness probe and the port-collision retry are
+//! real; `psql`/`pg_dump` persist one marker file per database
+//! in the data dir (derived from the shim's own path, `$0`), so
+//! create/drop/backup/restore and stop/start persistence are
+//! real file effects. No test here touches the network: the
+//! archive download path is covered by the `db.rs` unit tests
+//! (fixture bytes), and the real MySQL archive install is
+//! covered by the env-gated live test below. No test here
+//! mutates the process environment: the bin dirs are
+//! mutex-guarded overrides in `db`, the `PATH` prepend is
+//! `TEST_PATH_PREPEND`, and the shims derive their data dir
+//! from `$0`.
 //!
-//! Unix only: the shims are shell scripts, and the daemon's
-//! `PATH` is the test process's `PATH`.
+//! Unix only: the shims are shell scripts.
 
 #![cfg(unix)]
 
@@ -137,12 +141,13 @@ fn write_shim(dir: &std::path::Path, name: &str, body: &str) {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// Fake PostgreSQL tools on PATH. `postgres` answers `--version`
-/// with 17.12 and otherwise listens on the `-c port=N` port
-/// (python3); `pg_isready` really connects to that port;
-/// `initdb` creates the data dir; `psql`/`pg_dump` persist one
-/// marker file per database under `$HERD_FAKE_PG_DATA` (the data
-/// dir the test knows in advance).
+/// Fake PostgreSQL tools on the test-only `PATH` prepend.
+/// `postgres` answers `--version` with 17.12 and otherwise
+/// listens on the `-c port=N` port (python3); `pg_isready`
+/// really connects to that port; `initdb` creates the data dir;
+/// `psql`/`pg_dump` persist one marker file per database under
+/// the data dir (derived from the shim's own path:
+/// `$(dirname "$0")/../databases/data/postgres`).
 fn install_postgres_shims(shim_dir: &std::path::Path) {
     fs::create_dir_all(shim_dir).unwrap();
     write_shim(
@@ -211,7 +216,7 @@ echo "fake initdb done"
         shim_dir,
         "psql",
         r#"#!/bin/sh
-DATA_DIR="${HERD_FAKE_PG_DATA:-.}"
+DATA_DIR="$(dirname "$0")/../databases/data/postgres"
 DB=""
 SQL=""
 FILE=""
@@ -252,7 +257,7 @@ esac
         shim_dir,
         "pg_dump",
         r#"#!/bin/sh
-DATA_DIR="${HERD_FAKE_PG_DATA:-.}"
+DATA_DIR="$(dirname "$0")/../databases/data/postgres"
 DB=""
 FILE=""
 while [ $# -gt 0 ]; do
@@ -274,20 +279,34 @@ fi
     );
 }
 
-/// Restores `PATH` and drops `HERD_FAKE_PG_DATA` and
-/// `HERD_TEST_POSTGRES_BIN_DIR` on drop, so a panic mid-test
-/// does not leak the shims into the next test.
-struct EnvGuard {
-    old_path: String,
+/// Holds `TEST_PATH_LOCK` for the whole test body and clears
+/// the test-only overrides on drop, so a panic mid-test does
+/// not leak the shims into the next test. Replaces the old
+/// `EnvGuard`/`RedisEnvGuard`, which restored the process
+/// environment with `set_var`: no environment is mutated now —
+/// the bin dirs are mutex-guarded overrides in `db`, the `PATH`
+/// prepend is `TEST_PATH_PREPEND`, and the shims derive their
+/// data dir from `$0`. Both integration tests hold this lock
+/// for their whole body, so their fixture setup is serialized.
+struct TestOverridesGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
 }
 
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        unsafe {
-            std::env::set_var("PATH", &self.old_path);
-            std::env::remove_var("HERD_FAKE_PG_DATA");
-            std::env::remove_var("HERD_TEST_POSTGRES_BIN_DIR");
+impl TestOverridesGuard {
+    fn new() -> Self {
+        Self {
+            _lock: herd_daemon::runtimes::TEST_PATH_LOCK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
         }
+    }
+}
+
+impl Drop for TestOverridesGuard {
+    fn drop(&mut self) {
+        herd_daemon::runtimes::clear_test_path_prepend();
+        herd_daemon::db::clear_test_redis_bin_dir();
+        herd_daemon::db::clear_test_postgres_bin_dir();
     }
 }
 
@@ -296,21 +315,15 @@ async fn db_v1_full_flow_with_fake_postgres() {
     let config = TempDirGuard::new("herd-db-v1");
     let shim_dir = config.path().join("shims");
     install_postgres_shims(&shim_dir);
-    // The daemon is this process, so its PATH is ours: prepend
-    // the shims, and point the shims at the data dir this install
-    // will use (known in advance from the layout).
-    let old_path = std::env::var("PATH").unwrap_or_default();
-    let new_path = format!("{}:{}", shim_dir.display(), old_path);
-    unsafe { std::env::set_var("PATH", &new_path) };
+    let _overrides = TestOverridesGuard::new();
+    // The daemon is this process, so the test-only `PATH`
+    // prepend is its `PATH`: point it at the shims, and point
+    // system detection at them too (even on a host with a real
+    // PostgreSQL 17 installed). The shims derive the data dir
+    // from their own path, so no data-dir variable is needed.
+    herd_daemon::runtimes::set_test_path_prepend(vec![shim_dir.clone()]);
+    herd_daemon::db::set_test_postgres_bin_dir(&shim_dir);
     let data_dir = config.path().join("databases").join("data").join("postgres");
-    unsafe { std::env::set_var("HERD_FAKE_PG_DATA", &data_dir) };
-    // Point system detection at the shims even on a host with a
-    // real PostgreSQL 17 installed (C13).
-    unsafe { std::env::set_var("HERD_TEST_POSTGRES_BIN_DIR", &shim_dir) };
-    // Restore the process environment on drop, even if the test
-    // panics mid-flow: the next test in this binary must not see
-    // the shims on PATH.
-    let _env_guard = EnvGuard { old_path };
     let (mut client, _port) = start_daemon(config.path()).await;
 
     // Empty list, unknown types, wrong versions, and client calls
@@ -649,8 +662,13 @@ async fn db_v1_full_flow_with_fake_postgres() {
 /// given line and otherwise listens on the `--port` port
 /// (python3); `redis-cli` answers `ping` with a real TCP
 /// connect, and `LASTSAVE`/`BGSAVE` against a counter file in
-/// the data dir (`$HERD_FAKE_REDIS_DATA`), writing a fake
-/// `dump.rdb` on BGSAVE.
+/// the data dir (derived from the shim's own path:
+/// `$(dirname "$0")/../databases/data/redis`). The save is not
+/// written by `BGSAVE` — a real server saves in the background,
+/// after the call returns — so `BGSAVE` arms a pending save and
+/// the first `LASTSAVE` probe after it writes the fake
+/// `dump.rdb` (same shape as the `write_fake_redis_cli` unit-test
+/// fake in `db.rs`).
 fn install_redis_shims(shim_dir: &std::path::Path, version_line: &str) {
     fs::create_dir_all(shim_dir).unwrap();
     write_shim(
@@ -684,7 +702,7 @@ while True:
         shim_dir,
         "redis-cli",
         r#"#!/bin/sh
-DATA_DIR="${HERD_FAKE_REDIS_DATA:-.}"
+DATA_DIR="$(dirname "$0")/../databases/data/redis"
 PORT=""
 CMD=""
 while [ $# -gt 0 ]; do
@@ -707,56 +725,26 @@ except OSError:
     if [ $? -eq 0 ]; then echo PONG; else exit 1; fi
     ;;
   LASTSAVE)
+    P=$(cat "$DATA_DIR/.fake-pending" 2>/dev/null || echo 0)
+    if [ "$P" -gt 0 ]; then
+      P=$((P - 1))
+      echo "$P" > "$DATA_DIR/.fake-pending"
+      if [ "$P" -eq 0 ]; then
+        N=$(($(cat "$DATA_DIR/.fake-lastsave" 2>/dev/null || echo 0) + 1))
+        echo "$N" > "$DATA_DIR/.fake-lastsave"
+        printf 'REDIS0012herd-fake-rdb' > "$DATA_DIR/dump.rdb"
+      fi
+    fi
     if [ -f "$DATA_DIR/.fake-lastsave" ]; then cat "$DATA_DIR/.fake-lastsave"; else echo 0; fi
     ;;
   BGSAVE)
-    N=$(($(cat "$DATA_DIR/.fake-lastsave" 2>/dev/null || echo 0) + 1))
-    echo "$N" > "$DATA_DIR/.fake-lastsave"
-    printf 'REDIS0012herd-fake-rdb' > "$DATA_DIR/dump.rdb"
+    echo 1 > "$DATA_DIR/.fake-pending"
     echo "Background saving started"
     ;;
   *) echo "redis-cli: unsupported command in test shim: $CMD" >&2; exit 1;;
 esac
 "#,
     );
-}
-
-/// Restores `HERD_TEST_REDIS_BIN_DIR` and
-/// `HERD_FAKE_REDIS_DATA` on drop, so a panic mid-test does
-/// not leak the shims into the next test. The daemon is this
-/// process, so the vars are read live at each install, not at
-/// daemon start: a second guard in the same test can point
-/// detection at different shims.
-struct RedisEnvGuard {
-    old_bin_dir: Option<String>,
-    old_data: Option<String>,
-}
-
-impl RedisEnvGuard {
-    fn set(bin_dir: &std::path::Path, data_dir: &std::path::Path) -> Self {
-        let old_bin_dir = std::env::var("HERD_TEST_REDIS_BIN_DIR").ok();
-        let old_data = std::env::var("HERD_FAKE_REDIS_DATA").ok();
-        unsafe {
-            std::env::set_var("HERD_TEST_REDIS_BIN_DIR", bin_dir);
-            std::env::set_var("HERD_FAKE_REDIS_DATA", data_dir);
-        }
-        Self { old_bin_dir, old_data }
-    }
-}
-
-impl Drop for RedisEnvGuard {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.old_bin_dir {
-                Some(value) => std::env::set_var("HERD_TEST_REDIS_BIN_DIR", value),
-                None => std::env::remove_var("HERD_TEST_REDIS_BIN_DIR"),
-            }
-            match &self.old_data {
-                Some(value) => std::env::set_var("HERD_FAKE_REDIS_DATA", value),
-                None => std::env::remove_var("HERD_FAKE_REDIS_DATA"),
-            }
-        }
-    }
 }
 
 /// Poll `db.list` until the named service reports healthy, or
@@ -782,7 +770,11 @@ async fn db_v2_full_flow_with_fake_redis() {
     let shim_dir = config.path().join("shims");
     install_redis_shims(&shim_dir, "Redis server v=8.12.1 sha=00000000:0 malloc=libc bits=64");
     let data_dir = config.path().join("databases").join("data").join("redis");
-    let _env_guard = RedisEnvGuard::set(&shim_dir, &data_dir);
+    let _overrides = TestOverridesGuard::new();
+    // The daemon is this process, so the override is read live
+    // at each install, not at daemon start: the Valkey section
+    // below can point detection at different shims.
+    herd_daemon::db::set_test_redis_bin_dir(&shim_dir);
     let (mut client, _port) = start_daemon(config.path()).await;
 
     // Empty list, wrong versions, and client calls before install.
@@ -941,6 +933,27 @@ async fn db_v2_full_flow_with_fake_redis() {
         "a refused restore leaves the service up"
     );
 
+    // R2-R12: AOF on refuses the restore before anything is
+    // stopped; the service stays up and the dump is untouched.
+    // The backup file from above is a valid restore file (RDB
+    // magic), so the refusal must come from the AOF check.
+    let conf_text = fs::read_to_string(&conf).unwrap();
+    fs::write(&conf, format!("{conf_text}appendonly yes\n")).unwrap();
+    let message = client.err_message("db.restore", json!({"name": "redis", "file": dump})).await;
+    assert!(message.contains("AOF"), "{message}");
+    assert!(message.contains("redis.conf"), "{message}");
+    let listed = client.ok("db.list", json!({})).await;
+    assert_eq!(
+        listed["databases"][0]["status"], "running",
+        "an AOF-refused restore leaves the service up"
+    );
+    assert_eq!(
+        fs::read_to_string(data_dir.join("dump.rdb")).unwrap(),
+        "REDIS0012herd-fake-rdb",
+        "an AOF-refused restore leaves the dump alone"
+    );
+    fs::write(&conf, conf_text).unwrap();
+
     // Restore round-trip: a different dump replaces the live
     // one (stop, replace, start), and the service answers
     // again afterwards.
@@ -1024,7 +1037,7 @@ async fn db_v2_full_flow_with_fake_redis() {
     // line and install again; the source records the fallback.
     let valkey_shims = config.path().join("valkey-shims");
     install_redis_shims(&valkey_shims, "Valkey server v=8.0.2 sha=00000000:0 malloc=libc bits=64");
-    let _valkey_guard = RedisEnvGuard::set(&valkey_shims, &data_dir);
+    herd_daemon::db::set_test_redis_bin_dir(&valkey_shims);
     let installed = client.ok("db.install", json!({"type": "redis"})).await;
     assert_eq!(installed["version"], "8.0.2");
     let listed = client.ok("db.list", json!({})).await;
@@ -1033,6 +1046,65 @@ async fn db_v2_full_flow_with_fake_redis() {
         client.ok("db.uninstall", json!({"name": "redis", "delete_data": true})).await;
     assert_eq!(uninstalled["uninstalled"], true);
     assert!(!data_dir.exists());
+}
+
+#[tokio::test]
+async fn db_v2_restore_serialized_with_services_start() {
+    // R2-R11: a `services.start` issued while a restore is in
+    // flight must not restart Redis mid-restore. The restore
+    // holds the database lock for the whole handler and the
+    // start takes it first, so the start waits; the restore
+    // succeeds and the service ends healthy. The lock-order
+    // audit (round-3 triage) is the proof; this test is a smoke —
+    // the race window is small, so the start is issued in a loop
+    // for the whole restore, and its RED is probabilistic.
+    let config = TempDirGuard::new("herd-db-v2-restore-race");
+    let shim_dir = config.path().join("shims");
+    install_redis_shims(&shim_dir, "Redis server v=8.12.1 sha=00000000:0 malloc=libc bits=64");
+    let _overrides = TestOverridesGuard::new();
+    herd_daemon::db::set_test_redis_bin_dir(&shim_dir);
+    let (mut client, port) = start_daemon(config.path()).await;
+    let installed = client.ok("db.install", json!({"type": "redis"})).await;
+    assert_eq!(installed["status"], "running");
+    // Seed a dump with a backup, then restore a different one
+    // while hammering `services.start` from a second client.
+    let dump = config.path().join("dump.rdb");
+    client.ok("db.backup", json!({"name": "redis", "file": dump})).await;
+    let restore_file = config.path().join("restore.rdb");
+    fs::write(&restore_file, "REDIS0012race-restored").unwrap();
+    let restoring = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let restoring_for_start = Arc::clone(&restoring);
+    let start_task = tokio::spawn(async move {
+        let mut start_client = Client::connect(port).await;
+        let mut attempts = 0;
+        while restoring_for_start.load(std::sync::atomic::Ordering::Relaxed) && attempts < 500 {
+            attempts += 1;
+            let response = start_client.call("services.start", json!({"name": "redis"})).await;
+            match response.error {
+                None => assert_eq!(response.result.unwrap()["status"], "running"),
+                Some(error) => assert!(
+                    error.message.contains("already running"),
+                    "concurrent start must only fail as already running: {error:?}"
+                ),
+            }
+        }
+        attempts
+    });
+    let restored = client.ok("db.restore", json!({"name": "redis", "file": restore_file})).await;
+    restoring.store(false, std::sync::atomic::Ordering::Relaxed);
+    let attempts = start_task.await.unwrap();
+    assert!(attempts > 0, "the start loop never ran during the restore");
+    assert_eq!(restored["restored"], true);
+    let data_dir = config.path().join("databases").join("data").join("redis");
+    assert_eq!(
+        fs::read_to_string(data_dir.join("dump.rdb")).unwrap(),
+        "REDIS0012race-restored",
+        "a concurrent start must not corrupt the restored dump"
+    );
+    wait_healthy(&mut client, "redis").await;
+    let uninstalled =
+        client.ok("db.uninstall", json!({"name": "redis", "delete_data": true})).await;
+    assert_eq!(uninstalled["uninstalled"], true);
 }
 
 /// The MySQL Linux archive is ~851 MB; downloading and installing

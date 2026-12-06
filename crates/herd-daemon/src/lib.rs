@@ -1215,6 +1215,24 @@ async fn restore_redis(
     if let Err(message) = checked {
         return invalid_params(id, message);
     }
+    // R2-R12: refuse a restore while AOF is on, before the
+    // service is stopped: with AOF enabled Redis loads the AOF
+    // at startup and ignores the replaced dump.rdb, so the
+    // restore would report success while the old data is
+    // served. The conf check runs on a blocking thread (file
+    // I/O) like the file check above.
+    let aof_checked: Result<(), String> = match tokio::task::spawn_blocking({
+        let data_dir = data_dir.clone();
+        move || db::redis_restore_aof_check(&data_dir)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => Err(format!("restore AOF check task failed: {error}")),
+    };
+    if let Err(message) = aof_checked {
+        return invalid_params(id, message);
+    }
     // Stop, replace, start. A failure at any step reports with
     // the service running again on its previous data whenever
     // that is still possible.
@@ -2950,6 +2968,18 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(name) => name.to_string(),
                 Err(response) => return response,
             };
+            // R2-R11: take the database lock FIRST, before the
+            // store lookup, and hold it across the supervisor
+            // work when the target is a managed database
+            // service. `db.restore` holds it for the whole
+            // handler, so without this a concurrent start could
+            // restart Redis mid-restore (`restore_redis` releases
+            // the supervisor lock between stop and replace).
+            // Lock order stays db -> store -> supervisor
+            // everywhere; a non-database service drops the
+            // database guard right after the lookup, so plain
+            // services never serialize on database work.
+            let db_lock = state.db.lock().await;
             // Hold the store read guard across the supervisor lock and
             // the spawn: `services.remove` needs the write lock to
             // delete a definition, so it cannot interleave between this
@@ -2962,6 +2992,9 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     return invalid_params(request.id, format!("service {name:?} does not exist"));
                 }
             };
+            if store.db_service(&name).is_none() {
+                drop(db_lock);
+            }
             let mut supervisor = state.supervisor.lock().await;
             match supervisor.start(&def).await {
                 Ok(pid) => Response::success(
@@ -2979,6 +3012,16 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(name) => name.to_string(),
                 Err(response) => return response,
             };
+            // R2-R11: same as `services.start` — take the
+            // database lock first, hold it across the supervisor
+            // stop only for a managed database service.
+            let db_lock = state.db.lock().await;
+            {
+                let store = state.store.read().await;
+                if store.db_service(&name).is_none() {
+                    drop(db_lock);
+                }
+            }
             let mut supervisor = state.supervisor.lock().await;
             match supervisor.stop(&name).await {
                 Ok(code) => Response::success(

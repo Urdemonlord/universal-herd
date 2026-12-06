@@ -33,7 +33,11 @@
 //! edited through its target (or refused when the target sits
 //! outside the project), and the write is atomic (temp file in
 //! the same dir + rename, re-reading the target just before the
-//! rename so a concurrent edit is never silently overwritten)
+//! rename, so a concurrent edit that landed before the re-read
+//! is refused instead of silently overwritten — an edit in the
+//! instant between the re-read and the rename can still be
+//! lost, since no publication mechanism can synchronize with a
+//! writer that does not cooperate)
 //! with a backup (`.env.universal-herd.bak`) taken once, before
 //! the first change, and never overwritten (published through a
 //! staging file, so a failed backup copy can never leave a
@@ -602,7 +606,9 @@ fn resolve_env_path(path: &Path) -> Result<PathBuf, String> {
 /// changing it. The writer re-validates at write time; this is
 /// only a fail-fast check so the caller can refuse before any
 /// side effect. A concurrent external edit between this check
-/// and the write is still caught by the writer.
+/// and the write is still caught by the writer's re-read
+/// (except one landing in the instant between the re-read and
+/// the rename; see R3-C3).
 /// When `url_key` is set, a non-empty value for it refuses the
 /// check too: Laravel lets `DB_URL` / `REDIS_URL` override the
 /// individual host and port fields, so wiring a file that sets
@@ -755,17 +761,34 @@ pub fn apply_env_writes(
         }
     }
     // R2-R10: re-read before the rename, so a concurrent edit
-    // is refused instead of silently overwritten.
-    publish_env_write(&path, &tmp_path, &text)?;
+    // that landed before the re-read is refused instead of
+    // silently overwritten (an edit in the instant between the
+    // re-read and the rename can still be lost; see R3-C3).
+    if let Err(error) = publish_env_write(&path, &tmp_path, &text) {
+        // R3-C4: the wire failed after the backup was
+        // published, so the backup holds bytes an external edit
+        // has since replaced. It must not stand as "the
+        // original" for a retry, which would overwrite the edit
+        // with no backup of it. Only remove a backup this call
+        // made (`backup` is `Some`); a backup from an earlier
+        // wire is never touched. Removing it is safe on every
+        // publish failure: the target is untouched on all of
+        // them (the rename only happens on success), so the
+        // retry backs up whatever is current then.
+        if let Some(backup_path) = &backup {
+            let _ = fs::remove_file(backup_path);
+        }
+        return Err(error);
+    }
     Ok(EnvWriteResult { keys: written, backup, changed: true })
 }
 
 /// Publish `tmp` as `file` without overwriting an existing
 /// file: hard link first (fails EEXIST when the target
-/// exists), falling back to an exclusive create + copy on
-/// filesystems without hard links. Returns whether the file was
-/// published (`false` when it already existed). The temp file
-/// is removed on every path.
+/// exists), falling back to a rename of the complete staging
+/// file on filesystems without hard links. Returns whether the
+/// file was published (`false` when it already existed). The
+/// temp file is removed on every path.
 fn publish_no_overwrite(tmp: &Path, file: &Path) -> Result<bool, String> {
     match fs::hard_link(tmp, file) {
         Ok(()) => {
@@ -776,45 +799,43 @@ fn publish_no_overwrite(tmp: &Path, file: &Path) -> Result<bool, String> {
             let _ = fs::remove_file(tmp);
             Ok(false)
         }
-        Err(_) => {
-            // No hard links (exFAT/FAT32) or a cross-device
-            // target: exclusive create + copy, same
-            // no-overwrite contract; a failed copy removes the
-            // partial target.
-            match fs::OpenOptions::new().write(true).create_new(true).open(file) {
-                Ok(mut dest) => {
-                    match fs::File::open(tmp).and_then(|mut src| std::io::copy(&mut src, &mut dest))
-                    {
-                        Ok(_) => {
-                            let _ = fs::remove_file(tmp);
-                            Ok(true)
-                        }
-                        Err(error) => {
-                            drop(dest);
-                            let _ = fs::remove_file(file);
-                            let _ = fs::remove_file(tmp);
-                            Err(format!("failed to copy backup into {}: {error}", file.display()))
-                        }
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let _ = fs::remove_file(tmp);
-                    Ok(false)
-                }
-                Err(error) => {
-                    let _ = fs::remove_file(tmp);
-                    Err(format!("failed to create backup target {}: {error}", file.display()))
-                }
-            }
-        }
+        // No hard links (exFAT/FAT32): move the complete
+        // staging file into place. A rename is atomic and keeps
+        // the staging file's mode (copied from the original by
+        // `fs::copy`), where creating the target and copying
+        // into it would expose a 0644 window under the process
+        // umask and a partial file a retry would trust as the
+        // backup. The target is re-checked just before the
+        // rename: the only caller runs under the database lock
+        // (single writer), so nothing can appear in between.
+        Err(_) => publish_staging_by_rename(tmp, file),
     }
+}
+
+/// Move the complete staging file `tmp` into place as `file`,
+/// without overwriting an existing file. Returns whether the
+/// file was published (`false` when it already existed). The
+/// staging file is removed on every path.
+fn publish_staging_by_rename(tmp: &Path, file: &Path) -> Result<bool, String> {
+    if file.exists() {
+        let _ = fs::remove_file(tmp);
+        return Ok(false);
+    }
+    if let Err(error) = fs::rename(tmp, file) {
+        let _ = fs::remove_file(tmp);
+        return Err(format!("failed to publish backup into {}: {error}", file.display()));
+    }
+    Ok(true)
 }
 
 /// Move the finished temp file into place as `.env`, but only
 /// when the target still holds the text this write was built
-/// from: an external edit between the read and the rename must
-/// not be silently overwritten. The temp file is removed on
-/// every path.
+/// from: an external edit between the initial read and the
+/// re-read must not be silently overwritten. An edit that lands
+/// after the re-read, in the instant before the rename, can
+/// still be lost: the re-read narrows the window to that
+/// instant, it does not close it (R3-C3). The temp file is
+/// removed on every path.
 fn publish_env_write(path: &Path, tmp_path: &Path, expected: &str) -> Result<(), String> {
     match fs::read(path) {
         Ok(current) if current == expected.as_bytes() => {}
@@ -1105,6 +1126,143 @@ mod tests {
         assert!(err.contains("changed since it was read"), "{err}");
         assert_eq!(fs::read_to_string(&path).unwrap(), "DB_HOST=127.0.0.1\n");
         assert!(!tmp.exists(), "the temp file is removed on refusal");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_staging_by_rename_moves_the_complete_file_with_its_mode() {
+        // R3-C1: the no-hard-link fallback must publish the
+        // complete staging file atomically and keep its mode,
+        // not create the target with default permissions and
+        // fill it in place (a 0600 `.env` would become a 0644
+        // backup, and a crash mid-copy would leave a partial
+        // file a retry trusts).
+        let dir = std::env::temp_dir().join(format!("herd-env-test-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let staging = dir.join("staging");
+        let target = dir.join("backup");
+        fs::write(&staging, "original\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&staging, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(publish_staging_by_rename(&staging, &target).unwrap());
+        assert!(!staging.exists(), "the staging file is consumed by the rename");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "the published backup keeps the staging file's mode"
+            );
+        }
+        // An existing target is never overwritten.
+        fs::write(&staging, "second\n").unwrap();
+        assert!(!publish_staging_by_rename(&staging, &target).unwrap());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original\n");
+        assert!(!staging.exists(), "the staging file is removed even when not published");
+        // A missing staging file is an error, and leaves no
+        // target behind.
+        let missing = dir.join("missing-staging");
+        let fresh = dir.join("fresh-target");
+        assert!(publish_staging_by_rename(&missing, &fresh).is_err());
+        assert!(!fresh.exists(), "a failed publish leaves no target behind");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn backup_keeps_the_original_mode() {
+        // R3-C1 (guard): the backup of a 0600 `.env` is 0600,
+        // not 0644 under the process umask — on filesystems
+        // with hard links the link keeps the mode, and the
+        // rename fallback keeps the staging file's (copied)
+        // mode. This passes on the hard-link path already; it
+        // pins the requirement the fallback must also meet.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("herd-env-test-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".env");
+        fs::write(&path, "DB_HOST=old\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let writes = vec![("DB_HOST".to_string(), "127.0.0.1".to_string())];
+        let result = apply_env_writes(&path, &writes).unwrap();
+        let backup = result.backup.expect("first change takes a backup");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "DB_HOST=old\n");
+        assert_eq!(
+            fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "the backup keeps the original's mode"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_publish_removes_the_backup_this_call_made() {
+        // R3-C4: when the publish fails (here: a concurrent
+        // edit between the read and the re-read), the backup
+        // this call published must go with it — it holds bytes
+        // the edit has since replaced, and a retry would treat
+        // it as permanent and overwrite the edit with no backup
+        // of that state. The editor writes repeatedly through
+        // the whole write, so a write lands inside the window
+        // on the first attempt; the loop retries until the race
+        // triggers anyway. A large file widens the window.
+        let dir = std::env::temp_dir().join(format!("herd-env-test-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".env");
+        let backup_path = dir.join(".env.universal-herd.bak");
+        let mut triggered = false;
+        for _ in 0..10 {
+            let mut v1 = String::new();
+            for i in 0..5000 {
+                v1.push_str(&format!("KEY_{i:04}=value-{i}\n"));
+            }
+            v1.push_str("DB_HOST=old\n");
+            fs::write(&path, &v1).unwrap();
+            let _ = fs::remove_file(&backup_path);
+            let editor_path = path.clone();
+            let editor = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                for _ in 0..40 {
+                    if let Ok(text) = fs::read_to_string(&editor_path) {
+                        let _ = fs::write(
+                            &editor_path,
+                            text.replace("DB_HOST=old\n", "DB_HOST=edited\n"),
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros(500));
+                }
+            });
+            let writes = vec![("DB_HOST".to_string(), "127.0.0.1".to_string())];
+            let result = apply_env_writes(&path, &writes);
+            let _ = editor.join();
+            match result {
+                Err(error) if error.contains("changed since it was read") => {
+                    triggered = true;
+                    assert!(
+                        !backup_path.exists(),
+                        "the backup of a failed wire must not survive it"
+                    );
+                    break;
+                }
+                Err(error) => panic!("unexpected error from the raced write: {error}"),
+                Ok(_) => continue,
+            }
+        }
+        assert!(triggered, "the concurrent-edit race never triggered in 10 attempts");
+        // A retry now backs up the edited bytes, not the
+        // pre-edit ones: the unwinding story is intact.
+        let writes = vec![("DB_HOST".to_string(), "127.0.0.1".to_string())];
+        let result = apply_env_writes(&path, &writes).unwrap();
+        let backup = result.backup.expect("the retry takes a fresh backup");
+        assert!(
+            fs::read_to_string(&backup).unwrap().contains("DB_HOST=edited\n"),
+            "the retry's backup must hold the edited bytes"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

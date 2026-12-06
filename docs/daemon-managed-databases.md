@@ -157,6 +157,10 @@ dengan file conf itu sebagai argumen pertama, ditambah
 override `--port <port> --dir <data>` (argumen menimpa file).
 File conf TIDAK pernah ditimpa saat data dir dipakai ulang:
 pengguna boleh mengeditnya (maxmemory, AOF) lalu restart.
+Mengaktifkan AOF (`appendonly yes`) membuat `db.restore`
+ditolak sampai AOF dimatikan: restore hanya mengganti
+`dump.rdb`, dan dengan AOF aktif Redis memuat AOF saat startup
+dan mengabaikan RDB.
 Reuse data dir mensyaratkan `redis.conf` Herd ada di sana
 (baris pertama penandanya); data dir tanpa penanda ditolak
 seperti cluster PG/MySQL asing.
@@ -176,18 +180,25 @@ di macOS/Linux, dan `dump.rdb` dipakai ulang antar major).
 ## `db.backup` / `db.restore` untuk Redis
 
 Backup: `redis-cli BGSAVE`, tunggu `LASTSAVE` maju melewati
-nilai sebelum BGSAVE (batas 60 detik; `LASTSAVE` bergranular
-detik, jadi sebelum BGSAVE daemon menunggu sisa detik yang
-berjalan, maksimal 2 detik, agar save baru pasti jatuh di
-detik berikutnya), lalu salin
-`dump.rdb` ke target (temp + rename, pola v1). Restore:
-stop service, ganti `dump.rdb` (file restore harus diawali
-magic `REDIS`, diperiksa SEBELUM service dihentikan), start
-lagi, tunggu readiness. Bila start dengan dump baru gagal,
-dump sebelumnya dikembalikan dari salinan pengaman dan
-service dijalankan lagi, lalu error dilaporkan. Keduanya
-tanpa param `database`: caller yang mengisinya mendapat
-error jelas (-32602).
+nilai sebelum BGSAVE DAN mtime `dump.rdb` lebih baru dari
+instant sesudah BGSAVE diterima (batas 60 detik; `LASTSAVE`
+bergranular detik, jadi sebelum BGSAVE daemon menunggu sisa
+detik yang berjalan, maksimal 2 detik, agar save baru pasti
+jatuh di detik berikutnya). Dua syarat itu perlu: `LASTSAVE`
+saja tidak bisa membedakan BGSAVE yang diminta dari save
+otomatis yang selesai sesudah pembacaan pertama dan sebelum
+BGSAVE diterima; begitu BGSAVE diterima Redis menolak save
+latar lain, jadi dump berikutnya yang ditulis pasti dari save
+yang diminta. Lalu salin `dump.rdb` ke target (temp + rename,
+pola v1). Restore: stop service, ganti `dump.rdb` (file restore
+harus diawali magic `REDIS`, diperiksa SEBELUM service
+dihentikan; restore ditolak bila `redis.conf` mengaktifkan AOF
+— dengan AOF aktif Redis memuat AOF saat startup dan
+mengabaikan RDB), start lagi, tunggu readiness. Bila start
+dengan dump baru gagal, dump sebelumnya dikembalikan dari
+salinan pengaman dan service dijalankan lagi, lalu error
+dilaporkan. Keduanya tanpa param `database`: caller yang
+mengisinya mendapat error jelas (-32602).
 
 ## `db.wire_env` (v2)
 

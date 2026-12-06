@@ -877,6 +877,30 @@ pub fn init_mysql(config_dir: &Path, bin_dir: &Path, data_dir: &Path) -> Result<
 // PostgreSQL system install (macOS / Linux)
 // ---------------------------------------------------------------------
 
+/// Test-only bin dir for system PostgreSQL detection, set by
+/// `set_test_postgres_bin_dir`: the `TEST_PATH_PREPEND`
+/// precedent in runtimes.rs, mirrored here — mutex-guarded,
+/// no environment is mutated, empty by default so production
+/// behavior is unchanged. The integration test points it at
+/// its fake-PostgreSQL shims, first, so a host with a real
+/// PostgreSQL 17 cannot hijack the test's tools.
+static TEST_POSTGRES_BIN_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Point system PostgreSQL detection at `dir` for the current
+/// test process. The caller must hold the test lock while it is
+/// set (see `TEST_PATH_LOCK` in runtimes.rs), and clear it when
+/// the test is done, or a later test would keep seeing these
+/// shims.
+pub fn set_test_postgres_bin_dir(dir: &Path) {
+    *TEST_POSTGRES_BIN_DIR.lock().unwrap() = Some(dir.to_path_buf());
+}
+
+/// Clear the test-only PostgreSQL bin dir set by
+/// `set_test_postgres_bin_dir`.
+pub fn clear_test_postgres_bin_dir() {
+    *TEST_POSTGRES_BIN_DIR.lock().unwrap() = None;
+}
+
 /// Candidate bin dirs for a system PostgreSQL 17, in probe
 /// order: Homebrew first on macOS, then the distribution
 /// layouts, then PATH. Each candidate is probed with
@@ -885,12 +909,9 @@ pub fn postgres_system_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     // Test-only override (the integration test points it at its
     // fake-PostgreSQL shims): first, so a host with a real
-    // PostgreSQL 17 cannot hijack the test's tools. Follows the
-    // `HERD_CONFIG_DIR` precedent in lib.rs.
-    if let Ok(dir) = std::env::var("HERD_TEST_POSTGRES_BIN_DIR")
-        && !dir.is_empty()
-    {
-        candidates.push(PathBuf::from(dir));
+    // PostgreSQL 17 cannot hijack the test's tools.
+    if let Some(dir) = TEST_POSTGRES_BIN_DIR.lock().unwrap().clone() {
+        candidates.push(dir);
     }
     #[cfg(target_os = "macos")]
     {
@@ -999,6 +1020,27 @@ pub fn install_postgres_system(config_dir: &Path) -> Result<DbInstalled, String>
 // Redis system install (all Unix platforms; Windows refused)
 // ---------------------------------------------------------------------
 
+/// Test-only bin dir for a system Redis, set by
+/// `set_test_redis_bin_dir` (same shape as the
+/// `TEST_POSTGRES_BIN_DIR` override above and the
+/// `TEST_PATH_PREPEND` precedent in runtimes.rs).
+static TEST_REDIS_BIN_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Point system Redis detection at `dir` for the current test
+/// process. The caller must hold the test lock while it is set
+/// (see `TEST_PATH_LOCK` in runtimes.rs), and clear it when
+/// the test is done, or a later test would keep seeing these
+/// shims.
+pub fn set_test_redis_bin_dir(dir: &Path) {
+    *TEST_REDIS_BIN_DIR.lock().unwrap() = Some(dir.to_path_buf());
+}
+
+/// Clear the test-only Redis bin dir set by
+/// `set_test_redis_bin_dir`.
+pub fn clear_test_redis_bin_dir() {
+    *TEST_REDIS_BIN_DIR.lock().unwrap() = None;
+}
+
 /// Candidate bin dirs for a system Redis, in probe order: the
 /// test override first, then the Homebrew and distribution
 /// layouts, then PATH. Each candidate is probed with
@@ -1009,12 +1051,9 @@ pub fn redis_system_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     // Test-only override (the integration test points it at its
     // fake-Redis shims): first, so a host with a real Redis
-    // cannot hijack the test's tools. Follows the
-    // `HERD_TEST_POSTGRES_BIN_DIR` precedent.
-    if let Ok(dir) = std::env::var("HERD_TEST_REDIS_BIN_DIR")
-        && !dir.is_empty()
-    {
-        candidates.push(PathBuf::from(dir));
+    // cannot hijack the test's tools.
+    if let Some(dir) = TEST_REDIS_BIN_DIR.lock().unwrap().clone() {
+        candidates.push(dir);
     }
     #[cfg(target_os = "macos")]
     {
@@ -1804,10 +1843,35 @@ pub fn redis_backup(bin_dir: &Path, data_dir: &Path, port: u16, file: &Path) -> 
     if !bgsave.contains("Background saving started") {
         return Err(format!("redis-cli BGSAVE did not start a background save: {bgsave:?}"));
     }
+    // R2-R2: the requested save is the first dump written after
+    // this instant, taken AFTER the BGSAVE acceptance — not
+    // before the call. An instant taken before the call leaves
+    // the window the finding names (an automatic save that
+    // completes after that read and before the BGSAVE is
+    // accepted): the race test fails with it. Once the BGSAVE
+    // is accepted, Redis refuses any other background save
+    // (`bgsaveCommand`, src/rdb.c: "Background save already in
+    // progress" / "Another child process is active"), so the
+    // next dump written must be the requested save's.
+    let requested = std::time::SystemTime::now();
+    let dump = data_dir.join("dump.rdb");
     let start = std::time::Instant::now();
     loop {
         let after = redis_lastsave(bin_dir, port)?;
-        if after > before {
+        // Both legs: LASTSAVE advanced AND the dump is newer
+        // than the request instant. LASTSAVE alone cannot tell
+        // the requested save from an automatic one that
+        // completed after the first read (R2-R2); Redis writes a
+        // new dump via temp + rename when a save completes, so
+        // the dump's mtime advances exactly when the requested
+        // save lands. A missing dump is not an error here — the
+        // save has not landed yet — so the loop keeps waiting
+        // for it instead of breaking on the counter alone.
+        let fresh = fs::metadata(&dump)
+            .and_then(|m| m.modified())
+            .map(|mtime| mtime > requested)
+            .unwrap_or(false);
+        if after > before && fresh {
             break;
         }
         if start.elapsed() >= Duration::from_secs(60) {
@@ -1817,7 +1881,6 @@ pub fn redis_backup(bin_dir: &Path, data_dir: &Path, port: u16, file: &Path) -> 
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-    let dump = data_dir.join("dump.rdb");
     if !dump.exists() {
         return Err(format!(
             "BGSAVE finished but {} does not exist; refusing to back up nothing",
@@ -1842,7 +1905,10 @@ pub fn redis_backup(bin_dir: &Path, data_dir: &Path, port: u16, file: &Path) -> 
 /// fixed name per data dir is enough: the runtimes lock
 /// serializes database operations, so two restores can never
 /// interleave, and a leftover from a crashed run is overwritten
-/// by the next replace.
+/// by the next replace — or removed by it when there is no
+/// previous dump (a safety file without a dump is stale, and
+/// the rollback would otherwise install it as this restore's
+/// original).
 pub const REDIS_RESTORE_SAFETY_FILE: &str = ".herd-restore-prev.rdb";
 
 /// Path of the safety copy inside a data dir.
@@ -1868,6 +1934,50 @@ pub fn redis_restore_check(file: &Path) -> Result<(), String> {
         return Err(format!(
             "restore file {} does not start with the RDB magic \"REDIS\"; refusing to restore it",
             file.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse a Redis restore when the data dir's `redis.conf`
+/// enables AOF (`appendonly yes`): a restore only replaces
+/// `dump.rdb`, and with AOF on Redis loads the AOF at startup
+/// and ignores the RDB, so the restore would report success
+/// while the old AOF data is served. The check is last-wins
+/// (a later line overrides an earlier one), like Redis's own
+/// config parsing; comments and blank lines are skipped. A
+/// missing conf is not AOF (Redis defaults to AOF off, and a
+/// running service implies the conf exists); an unreadable
+/// conf fails closed, because proceeding could silently serve
+/// stale data.
+pub fn redis_restore_aof_check(data_dir: &Path) -> Result<(), String> {
+    let conf = data_dir.join("redis.conf");
+    let text = match fs::read_to_string(&conf) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!(
+                "cannot read {} to check for AOF before restoring: {error}",
+                conf.display()
+            ));
+        }
+    };
+    let mut enabled = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        if parts.next() == Some("appendonly") {
+            enabled = parts.next().is_some_and(|value| value.eq_ignore_ascii_case("yes"));
+        }
+    }
+    if enabled {
+        return Err(format!(
+            "{} enables AOF (appendonly yes); a restore only replaces dump.rdb, and Redis would \
+             load the AOF instead. Set appendonly no in the conf, then restore again",
+            conf.display()
         ));
     }
     Ok(())
@@ -1901,14 +2011,27 @@ pub fn redis_restore_replace(data_dir: &Path, file: &Path) -> Result<(), String>
             file.display()
         ));
     }
-    if dump.exists()
-        && let Err(error) = fs::copy(&dump, &safety)
-    {
-        let _ = fs::remove_file(&staging);
-        return Err(format!(
-            "failed to back up {}: {error}; the previous dump.rdb is untouched",
-            dump.display()
-        ));
+    if dump.exists() {
+        if let Err(error) = fs::copy(&dump, &safety) {
+            let _ = fs::remove_file(&staging);
+            return Err(format!(
+                "failed to back up {}: {error}; the previous dump.rdb is untouched",
+                dump.display()
+            ));
+        }
+    } else if safety.exists() {
+        // R3-C2: no previous dump, so a safety file here is a
+        // leftover from a crashed earlier restore, not this
+        // call's original. Leaving it would make
+        // `redis_restore_rollback` install stale data as if it
+        // were this restore's previous dump.
+        if let Err(error) = fs::remove_file(&safety) {
+            let _ = fs::remove_file(&staging);
+            return Err(format!(
+                "failed to remove stale safety copy {}: {error}; refusing to restore over it",
+                safety.display()
+            ));
+        }
     }
     if let Err(error) = fs::rename(&staging, &dump) {
         let _ = fs::remove_file(&staging);
@@ -2746,12 +2869,13 @@ DROP DATABASE appdb; --",
         }
     }
 
-    /// Serializes the unit tests that set
-    /// `HERD_TEST_REDIS_BIN_DIR`: the variable is process-global,
-    /// so two such tests running in parallel would see each
-    /// other's shims. Held for the whole test body. Unix-only:
-    /// both users are `#[cfg(unix)]` tests, and without the gate
-    /// the static is dead code on Windows (clippy `-D warnings`).
+    /// Serializes the unit tests that set the test-only Redis
+    /// bin-dir override (`set_test_redis_bin_dir`): the override
+    /// is process-global, so two such tests running in parallel
+    /// would see each other's shims. Held for the whole test
+    /// body. Unix-only: both users are `#[cfg(unix)]` tests, and
+    /// without the gate the static is dead code on Windows
+    /// (clippy `-D warnings`).
     #[cfg(unix)]
     static REDIS_TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -2915,7 +3039,7 @@ DROP DATABASE appdb; --",
             "#!/bin/sh\necho 'Valkey server v=8.0.2 sha=00000000:0 malloc=libc bits=64'\n",
         );
         write_redis_shim(&bin, "redis-cli", "#!/bin/sh\nexit 0\n");
-        unsafe { std::env::set_var("HERD_TEST_REDIS_BIN_DIR", &bin) };
+        set_test_redis_bin_dir(&bin);
         let config = base.join("config");
         let installed = install_redis_system(&config).unwrap();
         assert_eq!(installed.name, "redis");
@@ -2939,7 +3063,7 @@ DROP DATABASE appdb; --",
             format!("{REDIS_CONF_MARKER}\nport 6380\n"),
             "reuse must not overwrite the conf"
         );
-        unsafe { std::env::remove_var("HERD_TEST_REDIS_BIN_DIR") };
+        clear_test_redis_bin_dir();
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -2961,13 +3085,13 @@ DROP DATABASE appdb; --",
             "#!/bin/sh\necho 'Redis server v=7.2.0 sha=00000000:0 malloc=libc bits=64'\n",
         );
         write_redis_shim(&bin, "redis-cli", "#!/bin/sh\nexit 0\n");
-        unsafe { std::env::set_var("HERD_TEST_REDIS_BIN_DIR", &bin) };
+        set_test_redis_bin_dir(&bin);
         let config = base.join("config");
         let data_dir = config.join("databases").join("data").join("redis");
         fs::create_dir_all(&data_dir).unwrap();
         let err = install_redis_system(&config).unwrap_err();
         assert!(err.contains("already exists and has no Herd redis.conf"), "{err}");
-        unsafe { std::env::remove_var("HERD_TEST_REDIS_BIN_DIR") };
+        clear_test_redis_bin_dir();
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -2976,20 +3100,25 @@ DROP DATABASE appdb; --",
     fn redis_system_candidates_test_override_is_first() {
         let _lock = REDIS_TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
-        unsafe { std::env::set_var("HERD_TEST_REDIS_BIN_DIR", &dir) };
+        set_test_redis_bin_dir(&dir);
         assert_eq!(redis_system_candidates().first(), Some(&dir));
-        unsafe { std::env::remove_var("HERD_TEST_REDIS_BIN_DIR") };
+        clear_test_redis_bin_dir();
     }
 
     /// A fake `redis-cli` for the backup/restore unit tests: the
     /// last argument is the command. `LASTSAVE` reads a counter
-    /// file, `BGSAVE` bumps it and writes a fake `dump.rdb`
-    /// into the data dir, `ping` answers PONG. The counter (not
-    /// a wall clock) makes the BGSAVE poll deterministic.
+    /// file, `BGSAVE` arms the save, `ping` answers PONG. The
+    /// save is NOT written by `BGSAVE`: a real server saves in
+    /// the background, after the call returns, and a background
+    /// task the fake spawns would die with the shim (the runner
+    /// kills the whole process group when the child exits), so
+    /// the dump lands on the first `LASTSAVE` probe after the
+    /// call, when the pending counter hits zero. The counter
+    /// (not a wall clock) makes the BGSAVE poll deterministic.
     #[cfg(unix)]
     fn write_fake_redis_cli(bin: &Path, state_dir: &Path, data_dir: &Path) {
         let body = format!(
-            "#!/bin/sh\nSTATE=\"{}\"\nDATA=\"{}\"\nCMD=\"\"\nfor a in \"$@\"; do CMD=\"$a\"; done\ncase \"$CMD\" in\n  LASTSAVE) cat \"$STATE/lastsave\" 2>/dev/null || echo 0;;\n  BGSAVE) N=$(($(cat \"$STATE/lastsave\" 2>/dev/null || echo 0) + 1)); echo \"$N\" > \"$STATE/lastsave\"; printf 'REDIS0012fake-rdb' > \"$DATA/dump.rdb\"; echo \"Background saving started\";;\n  ping) echo PONG;;\n  *) echo \"unexpected redis-cli command: $CMD\" >&2; exit 1;;\nesac\n",
+            "#!/bin/sh\nSTATE=\"{}\"\nDATA=\"{}\"\nCMD=\"\"\nfor a in \"$@\"; do CMD=\"$a\"; done\ncase \"$CMD\" in\n  LASTSAVE) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then N=$(($(cat \"$STATE/lastsave\" 2>/dev/null || echo 0) + 1)); echo \"$N\" > \"$STATE/lastsave\"; printf 'REDIS0012fake-rdb' > \"$DATA/dump.rdb\"; fi; fi; cat \"$STATE/lastsave\" 2>/dev/null || echo 0;;\n  BGSAVE) echo 1 > \"$STATE/pending\"; echo \"Background saving started\";;\n  ping) echo PONG;;\n  *) echo \"unexpected redis-cli command: $CMD\" >&2; exit 1;;\nesac\n",
             state_dir.display(),
             data_dir.display()
         );
@@ -3031,7 +3160,7 @@ DROP DATABASE appdb; --",
         fs::create_dir_all(&data).unwrap();
         let target = base.join("dump.rdb");
         let body = format!(
-            "#!/bin/sh\nSTATE=\"{}\"\nDATA=\"{}\"\nTARGET=\"{}\"\nCMD=\"\"\nfor a in \"$@\"; do CMD=\"$a\"; done\ncase \"$CMD\" in\n  LASTSAVE) cat \"$STATE/lastsave\" 2>/dev/null || echo 0;;\n  BGSAVE) N=$(($(cat \"$STATE/lastsave\" 2>/dev/null || echo 0) + 1)); echo \"$N\" > \"$STATE/lastsave\"; printf 'REDIS0012fake-rdb' > \"$DATA/dump.rdb\"; printf 'intruder\\n' > \"$TARGET\"; echo \"Background saving started\";;\n  ping) echo PONG;;\n  *) echo \"unexpected redis-cli command: $CMD\" >&2; exit 1;;\nesac\n",
+            "#!/bin/sh\nSTATE=\"{}\"\nDATA=\"{}\"\nTARGET=\"{}\"\nCMD=\"\"\nfor a in \"$@\"; do CMD=\"$a\"; done\ncase \"$CMD\" in\n  LASTSAVE) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then N=$(($(cat \"$STATE/lastsave\" 2>/dev/null || echo 0) + 1)); echo \"$N\" > \"$STATE/lastsave\"; printf 'REDIS0012fake-rdb' > \"$DATA/dump.rdb\"; fi; fi; cat \"$STATE/lastsave\" 2>/dev/null || echo 0;;\n  BGSAVE) echo 1 > \"$STATE/pending\"; printf 'intruder\\n' > \"$TARGET\"; echo \"Background saving started\";;\n  ping) echo PONG;;\n  *) echo \"unexpected redis-cli command: $CMD\" >&2; exit 1;;\nesac\n",
             state.display(),
             data.display(),
             target.display()
@@ -3082,7 +3211,7 @@ DROP DATABASE appdb; --",
             .unwrap();
         fs::write(state.join("lastsave"), now.to_string()).unwrap();
         let body = format!(
-            "#!/bin/sh\nSTATE=\"{}\"\nDATA=\"{}\"\nCMD=\"\"\nfor a in \"$@\"; do CMD=\"$a\"; done\ncase \"$CMD\" in\n  LASTSAVE) cat \"$STATE/lastsave\" 2>/dev/null || echo 0;;\n  BGSAVE) date +%s > \"$STATE/lastsave\"; printf 'REDIS0012fake-rdb' > \"$DATA/dump.rdb\"; echo \"Background saving started\";;\n  ping) echo PONG;;\n  *) echo \"unexpected redis-cli command: $CMD\" >&2; exit 1;;\nesac\n",
+            "#!/bin/sh\nSTATE=\"{}\"\nDATA=\"{}\"\nCMD=\"\"\nfor a in \"$@\"; do CMD=\"$a\"; done\ncase \"$CMD\" in\n  LASTSAVE) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then date +%s > \"$STATE/lastsave\"; printf 'REDIS0012fake-rdb' > \"$DATA/dump.rdb\"; fi; fi; cat \"$STATE/lastsave\" 2>/dev/null || echo 0;;\n  BGSAVE) echo 1 > \"$STATE/pending\"; echo \"Background saving started\";;\n  ping) echo PONG;;\n  *) echo \"unexpected redis-cli command: $CMD\" >&2; exit 1;;\nesac\n",
             state.display(),
             data.display()
         );
@@ -3096,6 +3225,95 @@ DROP DATABASE appdb; --",
             start.elapsed()
         );
         assert_eq!(fs::read_to_string(&target).unwrap(), "REDIS0012fake-rdb");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn redis_backup_rejects_an_automatic_snapshot_that_lands_before_bgsave() {
+        // R2-R2: an automatic save that completes between the
+        // first LASTSAVE read and the BGSAVE acceptance must not
+        // be mistaken for the requested save. The fake writes
+        // the automatic dump synchronously during BGSAVE (its
+        // mtime is after an instant taken just before the call,
+        // but before one taken after the call returns) and arms
+        // the requested save for the second LASTSAVE probe, so
+        // the poll sees the automatic dump first and must keep
+        // waiting for the requested one.
+        let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        let bin = base.join("bin");
+        let data = base.join("data");
+        let state = base.join("state");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        let body = format!(
+            "#!/bin/sh\nSTATE=\"{}\"\nDATA=\"{}\"\nCMD=\"\"\nfor a in \"$@\"; do CMD=\"$a\"; done\ncase \"$CMD\" in\n  LASTSAVE) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then echo 2 > \"$STATE/lastsave\"; printf 'REDIS0012requested-save' > \"$DATA/dump.rdb\"; fi; fi; cat \"$STATE/lastsave\" 2>/dev/null || echo 0;;\n  BGSAVE) echo 1 > \"$STATE/lastsave\"; printf 'REDIS0012auto-snapshot' > \"$DATA/dump.rdb\"; echo 2 > \"$STATE/pending\"; echo \"Background saving started\";;\n  ping) echo PONG;;\n  *) echo \"unexpected redis-cli command: $CMD\" >&2; exit 1;;\nesac\n",
+            state.display(),
+            data.display()
+        );
+        write_redis_shim(&bin, "redis-cli", &body);
+        let target = base.join("dump.rdb");
+        redis_backup(&bin, &data, 6379, &target).unwrap();
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "REDIS0012requested-save",
+            "backup copied the automatic snapshot instead of the requested save"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn redis_restore_aof_check_refuses_appendonly_yes() {
+        // R2-R12: a restore only replaces dump.rdb; with AOF
+        // on Redis loads the AOF at startup and ignores the
+        // RDB, so the check refuses before anything is stopped.
+        let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        let data = base.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let conf = data.join("redis.conf");
+        // Last-wins, comments and case handled: yes then no is
+        // off, no then yes is on, a commented yes is off.
+        fs::write(&conf, "# Generated by Universal Herd\nappendonly yes\nappendonly no\n").unwrap();
+        assert!(redis_restore_aof_check(&data).is_ok());
+        fs::write(&conf, "# Generated by Universal Herd\nappendonly no\nappendonly YES\n").unwrap();
+        let err = redis_restore_aof_check(&data).unwrap_err();
+        assert!(err.contains("appendonly yes"), "{err}");
+        assert!(err.contains("redis.conf"), "{err}");
+        fs::write(&conf, "# appendonly yes\nport 6379\n").unwrap();
+        assert!(redis_restore_aof_check(&data).is_ok(), "a commented appendonly is not AOF");
+        fs::write(&conf, "appendonly no\n").unwrap();
+        assert!(redis_restore_aof_check(&data).is_ok());
+        // A missing conf is not AOF (Redis defaults to off).
+        let _ = fs::remove_file(&conf);
+        assert!(redis_restore_aof_check(&data).is_ok());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn redis_restore_replace_removes_a_stale_safety_copy_without_a_dump() {
+        // R3-C2: a safety file with no dump.rdb is a leftover
+        // from a crashed earlier restore. Leaving it would make
+        // the rollback install stale data as this restore's
+        // previous dump; the replace must remove it, so a
+        // failed start rolls back by removing the new dump.
+        let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        let data = base.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let safety = redis_restore_safety_path(&data);
+        fs::write(&safety, "REDIS0012stale-data").unwrap();
+        let restore = base.join("restore.rdb");
+        fs::write(&restore, "REDIS0012new-data").unwrap();
+        redis_restore_replace(&data, &restore).unwrap();
+        assert_eq!(fs::read_to_string(data.join("dump.rdb")).unwrap(), "REDIS0012new-data");
+        assert!(!safety.exists(), "a stale safety copy must not survive the replace");
+        redis_restore_rollback(&data).unwrap();
+        assert!(
+            !data.join("dump.rdb").exists(),
+            "rollback must remove the new dump, not install stale data"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 
