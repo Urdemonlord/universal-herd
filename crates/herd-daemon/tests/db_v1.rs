@@ -737,6 +737,21 @@ except OSError:
     fi
     if [ -f "$DATA_DIR/.fake-lastsave" ]; then cat "$DATA_DIR/.fake-lastsave"; else echo 0; fi
     ;;
+  persistence)
+    P=$(cat "$DATA_DIR/.fake-pending" 2>/dev/null || echo 0)
+    if [ "$P" -gt 0 ]; then
+      P=$((P - 1))
+      echo "$P" > "$DATA_DIR/.fake-pending"
+      if [ "$P" -eq 0 ]; then
+        N=$(($(cat "$DATA_DIR/.fake-lastsave" 2>/dev/null || echo 0) + 1))
+        echo "$N" > "$DATA_DIR/.fake-lastsave"
+        printf 'REDIS0012herd-fake-rdb' > "$DATA_DIR/dump.rdb"
+      fi
+    fi
+    if [ "$P" -gt 0 ]; then IP=1; else IP=0; fi
+    LS=$(cat "$DATA_DIR/.fake-lastsave" 2>/dev/null || echo 0)
+    printf '# Persistence\nrdb_bgsave_in_progress:%s\nrdb_last_bgsave_status:ok\nrdb_last_save_time:%s\n' "$IP" "$LS"
+    ;;
   BGSAVE)
     echo 1 > "$DATA_DIR/.fake-pending"
     echo "Background saving started"
@@ -1066,6 +1081,19 @@ async fn db_v2_restore_serialized_with_services_start() {
     let (mut client, port) = start_daemon(config.path()).await;
     let installed = client.ok("db.install", json!({"type": "redis"})).await;
     assert_eq!(installed["status"], "running");
+    // R4-R7: a plain service must not wait behind the restore's
+    // database lock. `sleeper` is not a managed database
+    // service, so its start takes the classify-first path and
+    // never touches `state.db`; it must succeed while the
+    // restore is in flight. This is a smoke test for the new
+    // branch (the non-waiting itself is proven by the
+    // lock-order audit in the round-4 triage, not by timing
+    // here), and the sleeper is stopped at the end so no
+    // process is left behind.
+    let sleeper = client
+        .ok("services.create", json!({"name": "sleeper", "command": "sleep", "args": ["300"]}))
+        .await;
+    assert_eq!(sleeper["name"], "sleeper");
     // Seed a dump with a backup, then restore a different one
     // while hammering `services.start` from a second client.
     let dump = config.path().join("dump.rdb");
@@ -1090,10 +1118,20 @@ async fn db_v2_restore_serialized_with_services_start() {
         }
         attempts
     });
+    let plain_task = tokio::spawn(async move {
+        let mut plain_client = Client::connect(port).await;
+        // Give the restore a head start so this start lands
+        // while the restore holds the database lock.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let started = plain_client.call("services.start", json!({"name": "sleeper"})).await;
+        assert!(started.error.is_none(), "plain service start failed: {started:?}");
+        assert_eq!(started.result.unwrap()["status"], "running");
+    });
     let restored = client.ok("db.restore", json!({"name": "redis", "file": restore_file})).await;
     restoring.store(false, std::sync::atomic::Ordering::Relaxed);
     let attempts = start_task.await.unwrap();
     assert!(attempts > 0, "the start loop never ran during the restore");
+    plain_task.await.unwrap();
     assert_eq!(restored["restored"], true);
     let data_dir = config.path().join("databases").join("data").join("redis");
     assert_eq!(
@@ -1102,6 +1140,8 @@ async fn db_v2_restore_serialized_with_services_start() {
         "a concurrent start must not corrupt the restored dump"
     );
     wait_healthy(&mut client, "redis").await;
+    let stopped = client.ok("services.stop", json!({"name": "sleeper"})).await;
+    assert_eq!(stopped["status"], "stopped");
     let uninstalled =
         client.ok("db.uninstall", json!({"name": "redis", "delete_data": true})).await;
     assert_eq!(uninstalled["uninstalled"], true);

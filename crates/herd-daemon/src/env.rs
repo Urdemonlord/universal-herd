@@ -24,12 +24,17 @@
 //!   entry is a malformed file, not something to guess past:
 //!   phpdotenv throws on it too, and silently appending a
 //!   second definition of a key would leave phpdotenv reading
-//!   the first (wrong) one, since `createImmutable` never
-//!   overwrites an existing variable.
+//!   the LAST one: within one load, an instance may overwrite
+//!   a variable it wrote itself, so the appended value would
+//!   silently win over the operator's earlier one.
+//!   `createImmutable` only protects variables already in the
+//!   real environment, not a second assignment in the file
+//!   (R4-R3).
 //!
 //! The writer is fail-closed: a file with a duplicate target
-//! key is refused (phpdotenv would silently ignore the later
-//! one), a missing `.env` is an error, a symlinked `.env` is
+//! key is refused (two definitions of one key leave the
+//! writer guessing which value Laravel reads, so the file is
+//! refused rather than edited), a missing `.env` is an error, a symlinked `.env` is
 //! edited through its target (or refused when the target sits
 //! outside the project), and the write is atomic (temp file in
 //! the same dir + rename, re-reading the target just before the
@@ -615,17 +620,33 @@ fn resolve_env_path(path: &Path) -> Result<PathBuf, String> {
 /// one would report success while the project keeps connecting
 /// to the URL's host. Empty, commented-out, and bare keys do
 /// not trigger it.
-pub(crate) fn validate_env_writes(
-    path: &Path,
-    writes: &[(String, String)],
-    url_key: Option<&str>,
-) -> Result<(), String> {
-    let (_, _, parts) = read_and_validate_env(path, writes)?;
+/// The entry for `key` that Laravel would read: the LAST
+/// one in the file. phpdotenv's immutability only protects
+/// variables already in the real environment; within one
+/// load, an instance may overwrite a variable it wrote
+/// itself, so a later assignment in the same file wins
+/// (R4-R3). The first entry is the wrong one to check: with
+/// `DB_URL=` followed by `DB_URL=postgres://remote/app`, the
+/// first is empty and the second is what Laravel connects
+/// with.
+fn last_url_entry<'a>(parts: &'a [Part], key: &str) -> Option<&'a Entry> {
+    parts.iter().rev().find_map(|p| match p {
+        Part::Entry(e) if e.name == key => Some(e),
+        _ => None,
+    })
+}
+
+/// Refuse when `url_key` holds a non-empty value: Laravel
+/// lets `DB_URL` / `REDIS_URL` override the individual host
+/// and port fields, so wiring a file that sets one would
+/// report success while the project keeps connecting to the
+/// URL's host. Empty, commented-out, and bare keys do not
+/// trigger it. Shared by the preflight (`validate_env_writes`)
+/// and the writer (`apply_env_writes`), so an edit that lands
+/// between the two is still caught (R4-R4).
+fn check_url_key(path: &Path, parts: &[Part], url_key: Option<&str>) -> Result<(), String> {
     if let Some(key) = url_key
-        && let Some(entry) = parts.iter().find_map(|p| match p {
-            Part::Entry(e) if e.name == key => Some(e),
-            _ => None,
-        })
+        && let Some(entry) = last_url_entry(parts, key)
         && let Some(value) = &entry.value
         && !value.trim().is_empty()
     {
@@ -637,16 +658,66 @@ pub(crate) fn validate_env_writes(
     Ok(())
 }
 
+pub(crate) fn validate_env_writes(
+    path: &Path,
+    writes: &[(String, String)],
+    url_key: Option<&str>,
+) -> Result<(), String> {
+    let (_, _, parts) = read_and_validate_env(path, writes)?;
+    check_url_key(path, &parts, url_key)
+}
+
+/// Remove a backup this call made (best effort). Only a
+/// backup this call published (`Some`) is ever removed; a
+/// backup from an earlier wire (`None`) is never touched.
+/// Used on every failure after the backup is published, so a
+/// failed wire never leaves a backup that holds bytes an
+/// external edit has since replaced (R3-C4 for the publish
+/// failure, R4-R5 for the temp-file failures).
+fn remove_own_backup(backup: &Option<PathBuf>) {
+    if let Some(backup_path) = backup {
+        let _ = fs::remove_file(backup_path);
+    }
+}
+
+/// Test-only hook (R4-R6): a test registers a callback that
+/// runs just before `publish_env_write`, so an edit can be
+/// placed deterministically after the writer's snapshot and
+/// before publication. Production code never sets it; the
+/// hook fires only for the registered path, so parallel lib
+/// tests on other paths are unaffected.
+#[cfg(test)]
+type TestPublishHook = Option<(PathBuf, Box<dyn Fn(&Path) + Send>)>;
+
+#[cfg(test)]
+static TEST_PUBLISH_HOOK: std::sync::Mutex<TestPublishHook> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn run_test_publish_hook(path: &Path) {
+    let guard = TEST_PUBLISH_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((registered, hook)) = guard.as_ref()
+        && registered == path
+    {
+        hook(path);
+    }
+}
+
 /// Write `writes` into the `.env` at `path`, preserving
 /// comments, order, and quote styles, and refusing duplicate
 /// target keys. A missing `.env` is an error, not a file to
 /// create: wiring a project without one would invent config
-/// the operator never wrote.
+/// the operator never wrote. When `url_key` is set, the check
+/// for it runs again against the snapshot this call parsed,
+/// so an edit that landed after the preflight (`validate_env_writes`)
+/// is still refused (R4-R4); the preflight's only job is to
+/// fail fast before the auto-create.
 pub fn apply_env_writes(
     path: &Path,
     writes: &[(String, String)],
+    url_key: Option<&str>,
 ) -> Result<EnvWriteResult, String> {
     let (path, text, parts) = read_and_validate_env(path, writes)?;
+    check_url_key(&path, &parts, url_key)?;
     let ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let mut new_text = String::new();
     let mut written: Vec<String> = Vec::new();
@@ -740,15 +811,20 @@ pub fn apply_env_writes(
             match fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp_path) {
                 Ok(file) => file,
                 Err(error) => {
+                    // R4-R5: the backup is already published;
+                    // a failed wire must not leave it behind.
+                    remove_own_backup(&backup);
                     return Err(format!("failed to write {}: {error}", tmp_path.display()));
                 }
             };
         if let Err(error) = tmp_file.write_all(new_text.as_bytes()) {
             let _ = fs::remove_file(&tmp_path);
+            remove_own_backup(&backup);
             return Err(format!("failed to write {}: {error}", tmp_path.display()));
         }
         if let Err(error) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode)) {
             let _ = fs::remove_file(&tmp_path);
+            remove_own_backup(&backup);
             return Err(format!("failed to set permissions on {}: {error}", tmp_path.display()));
         }
         drop(tmp_file);
@@ -757,9 +833,18 @@ pub fn apply_env_writes(
     {
         if let Err(error) = fs::write(&tmp_path, &new_text) {
             let _ = fs::remove_file(&tmp_path);
+            // R4-R5: the backup is already published; a failed
+            // wire must not leave it behind.
+            remove_own_backup(&backup);
             return Err(format!("failed to write {}: {error}", tmp_path.display()));
         }
     }
+    // R4-R6: test-only hook, placed after the snapshot and the
+    // temp write and before the re-read, so a test can edit
+    // the file deterministically in that window. Production
+    // code never sets it.
+    #[cfg(test)]
+    run_test_publish_hook(&path);
     // R2-R10: re-read before the rename, so a concurrent edit
     // that landed before the re-read is refused instead of
     // silently overwritten (an edit in the instant between the
@@ -769,15 +854,11 @@ pub fn apply_env_writes(
         // published, so the backup holds bytes an external edit
         // has since replaced. It must not stand as "the
         // original" for a retry, which would overwrite the edit
-        // with no backup of it. Only remove a backup this call
-        // made (`backup` is `Some`); a backup from an earlier
-        // wire is never touched. Removing it is safe on every
+        // with no backup of it. Removing it is safe on every
         // publish failure: the target is untouched on all of
         // them (the rename only happens on success), so the
         // retry backs up whatever is current then.
-        if let Some(backup_path) = &backup {
-            let _ = fs::remove_file(backup_path);
-        }
+        remove_own_backup(&backup);
         return Err(error);
     }
     Ok(EnvWriteResult { keys: written, backup, changed: true })
@@ -788,7 +869,21 @@ pub fn apply_env_writes(
 /// exists), falling back to a rename of the complete staging
 /// file on filesystems without hard links. Returns whether the
 /// file was published (`false` when it already existed). The
-/// temp file is removed on every path.
+/// temp file is removed on every path. Only the hard-link
+/// path is atomic against a target appearing in between; the
+/// rename fallback re-checks the target just before the
+/// rename, and that check-then-rename is NOT atomic against
+/// an external writer (R4-C2). The never-overwrite guarantee
+/// for the fallback rests on the database lock: the only
+/// daemon writer runs under it (single writer), so no daemon
+/// writer can appear in between — an operator creating the
+/// backup path in that instant would still have it
+/// overwritten, the same class of window as the re-read race
+/// (R3-C3). No portable no-replace rename exists on the
+/// fallback filesystems (`renameat2(RENAME_NOREPLACE)` is
+/// Linux-only, `renameatx_np(RENAME_EXCL)` is macOS-only),
+/// so the guarantee is documented here, not claimed as
+/// atomic.
 fn publish_no_overwrite(tmp: &Path, file: &Path) -> Result<bool, String> {
     match fs::hard_link(tmp, file) {
         Ok(()) => {
@@ -806,16 +901,24 @@ fn publish_no_overwrite(tmp: &Path, file: &Path) -> Result<bool, String> {
         // into it would expose a 0644 window under the process
         // umask and a partial file a retry would trust as the
         // backup. The target is re-checked just before the
-        // rename: the only caller runs under the database lock
-        // (single writer), so nothing can appear in between.
+        // rename (see `publish_staging_by_rename`): the only
+        // caller runs under the database lock (single writer),
+        // so no daemon writer can appear in between.
         Err(_) => publish_staging_by_rename(tmp, file),
     }
 }
 
-/// Move the complete staging file `tmp` into place as `file`,
-/// without overwriting an existing file. Returns whether the
-/// file was published (`false` when it already existed). The
-/// staging file is removed on every path.
+/// Move the complete staging file `tmp` into place as `file`.
+/// The exists-check just before the rename is NOT atomic
+/// against an external writer (R4-C2): an operator creating
+/// `file` in the check-to-rename instant would have it
+/// overwritten, even though this returns `false` when the
+/// file already existed at the check. The caller must run
+/// under the database lock, which serializes the daemon's own
+/// writers; the check only protects against a target that
+/// existed before the call. Returns whether the file was
+/// published (`false` when it already existed at the check).
+/// The staging file is removed on every path.
 fn publish_staging_by_rename(tmp: &Path, file: &Path) -> Result<bool, String> {
     if file.exists() {
         let _ = fs::remove_file(tmp);
@@ -898,7 +1001,7 @@ mod tests {
         fs::write(&path, text).unwrap();
         let owned: Vec<(String, String)> =
             writes.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        let result = apply_env_writes(&path, &owned)?;
+        let result = apply_env_writes(&path, &owned, None)?;
         let after = fs::read_to_string(&path).unwrap();
         let _ = fs::remove_dir_all(&dir);
         Ok((after, result))
@@ -944,11 +1047,11 @@ mod tests {
         let path = dir.join(".env");
         fs::write(&path, "DB_HOST=old\n").unwrap();
         let writes = vec![("DB_HOST".to_string(), "127.0.0.1".to_string())];
-        let first = apply_env_writes(&path, &writes).unwrap();
+        let first = apply_env_writes(&path, &writes, None).unwrap();
         let backup = first.backup.clone().unwrap();
         assert_eq!(fs::read_to_string(&backup).unwrap(), "DB_HOST=old\n");
         fs::write(&path, "DB_HOST=other\n").unwrap();
-        let second = apply_env_writes(&path, &writes).unwrap();
+        let second = apply_env_writes(&path, &writes, None).unwrap();
         assert!(second.backup.is_none(), "existing backup is kept");
         assert_eq!(fs::read_to_string(&backup).unwrap(), "DB_HOST=old\n");
         let _ = fs::remove_dir_all(&dir);
@@ -1018,6 +1121,67 @@ mod tests {
     }
 
     #[test]
+    fn url_check_reads_the_last_assignment_in_the_file() {
+        // R4-R3: phpdotenv reads the LAST assignment in a
+        // file (within one load, an instance may overwrite a
+        // variable it wrote itself), so the check must read
+        // the last entry, not the first. The old first-wins
+        // read passed both cases below the wrong way round.
+        let dir = std::env::temp_dir().join(format!("herd-env-test-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".env");
+        let writes = vec![("DB_HOST".to_string(), "127.0.0.1".to_string())];
+        // Empty first, set last: Laravel connects via the
+        // remote URL, so the wire must be refused.
+        fs::write(&path, "DB_HOST=old\nDB_URL=\nDB_URL=postgres://remote/app\n").unwrap();
+        let err = validate_env_writes(&path, &writes, Some("DB_URL")).unwrap_err();
+        assert!(err.contains("DB_URL"), "{err}");
+        // Set first, empty last: Laravel reads the empty
+        // value, so no override is in effect and the wire
+        // may proceed.
+        fs::write(&path, "DB_HOST=old\nDB_URL=postgres://remote/app\nDB_URL=\n").unwrap();
+        validate_env_writes(&path, &writes, Some("DB_URL")).unwrap();
+        // Same rule for REDIS_URL.
+        fs::write(&path, "DB_HOST=old\nREDIS_URL=\nREDIS_URL=redis://remote:6379\n").unwrap();
+        let err = validate_env_writes(&path, &writes, Some("REDIS_URL")).unwrap_err();
+        assert!(err.contains("REDIS_URL"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writer_rechecks_the_url_key_against_its_own_snapshot() {
+        // R4-R4: an edit that adds a URL key after the
+        // preflight but before the writer's read must be
+        // refused by the writer itself. The preflight passes
+        // here; the editor's addition lands between the two
+        // calls, exactly the window the finding names.
+        let dir = std::env::temp_dir().join(format!("herd-env-test-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".env");
+        let writes = vec![("DB_HOST".to_string(), "127.0.0.1".to_string())];
+        fs::write(&path, "DB_HOST=old\n").unwrap();
+        validate_env_writes(&path, &writes, Some("DB_URL")).unwrap();
+        fs::write(&path, "DB_HOST=old\nDB_URL=postgres://remote/app\n").unwrap();
+        let err = apply_env_writes(&path, &writes, Some("DB_URL")).unwrap_err();
+        assert!(err.contains("DB_URL"), "{err}");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "DB_HOST=old\nDB_URL=postgres://remote/app\n",
+            "a refused writer must leave the file alone"
+        );
+        assert!(
+            !dir.join(".env.universal-herd.bak").exists(),
+            "a writer refused before the backup must not leave one behind"
+        );
+        // Without the URL key the same edit is accepted and
+        // preserved, as before.
+        let result = apply_env_writes(&path, &writes, None).unwrap();
+        assert!(result.changed);
+        assert!(fs::read_to_string(&path).unwrap().contains("DB_URL=postgres://remote/app\n"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     #[cfg(unix)]
     fn symlinked_env_is_edited_through_its_target() {
         use std::os::unix::fs::symlink;
@@ -1028,7 +1192,7 @@ mod tests {
         let link = dir.join(".env");
         symlink(&target, &link).unwrap();
         let writes = vec![("DB_HOST".to_string(), "127.0.0.1".to_string())];
-        let result = apply_env_writes(&link, &writes).unwrap();
+        let result = apply_env_writes(&link, &writes, None).unwrap();
         assert!(result.changed);
         // The link survives; the target holds the new value.
         assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
@@ -1067,13 +1231,13 @@ mod tests {
         let path = dir.join(".env");
         fs::write(&path, "DB_HOST=old\n").unwrap();
         let writes = vec![("DB_HOST".to_string(), "127.0.0.1".to_string())];
-        let first = apply_env_writes(&path, &writes).unwrap();
+        let first = apply_env_writes(&path, &writes, None).unwrap();
         let backup = first.backup.clone().unwrap();
         assert_eq!(fs::read_to_string(&backup).unwrap(), "DB_HOST=old\n");
         // A second wire finds the backup already there and
         // takes no new one; neither wire leaves a staging file.
         fs::write(&path, "DB_HOST=other\n").unwrap();
-        let second = apply_env_writes(&path, &writes).unwrap();
+        let second = apply_env_writes(&path, &writes, None).unwrap();
         assert!(second.backup.is_none(), "existing backup is kept");
         assert_eq!(fs::read_to_string(&backup).unwrap(), "DB_HOST=old\n");
         let staging_left: Vec<_> = fs::read_dir(&dir)
@@ -1097,7 +1261,7 @@ mod tests {
         for mode in [0o600, 0o644] {
             fs::write(&path, "DB_HOST=old\n").unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
-            apply_env_writes(&path, &writes).unwrap();
+            apply_env_writes(&path, &writes, None).unwrap();
             assert_eq!(
                 fs::metadata(&path).unwrap().permissions().mode() & 0o777,
                 mode,
@@ -1189,7 +1353,7 @@ mod tests {
         fs::write(&path, "DB_HOST=old\n").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let writes = vec![("DB_HOST".to_string(), "127.0.0.1".to_string())];
-        let result = apply_env_writes(&path, &writes).unwrap();
+        let result = apply_env_writes(&path, &writes, None).unwrap();
         let backup = result.backup.expect("first change takes a backup");
         assert_eq!(fs::read_to_string(&backup).unwrap(), "DB_HOST=old\n");
         assert_eq!(
@@ -1200,64 +1364,54 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Register a test-only publish hook for `path` that runs
+    /// `edit` just before `publish_env_write`; unregisters on
+    /// drop, so a panic cannot leak it into another test.
+    struct PublishHookGuard;
+    impl PublishHookGuard {
+        fn set(path: &Path, edit: impl Fn(&Path) + Send + 'static) -> Self {
+            let mut guard = TEST_PUBLISH_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some((path.to_path_buf(), Box::new(edit)));
+            PublishHookGuard
+        }
+    }
+    impl Drop for PublishHookGuard {
+        fn drop(&mut self) {
+            let mut guard = TEST_PUBLISH_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+        }
+    }
+
     #[test]
     fn failed_publish_removes_the_backup_this_call_made() {
-        // R3-C4: when the publish fails (here: a concurrent
-        // edit between the read and the re-read), the backup
-        // this call published must go with it — it holds bytes
-        // the edit has since replaced, and a retry would treat
-        // it as permanent and overwrite the edit with no backup
-        // of that state. The editor writes repeatedly through
-        // the whole write, so a write lands inside the window
-        // on the first attempt; the loop retries until the race
-        // triggers anyway. A large file widens the window.
+        // R3-C4 + R4-R6: when the publish fails (here: a
+        // concurrent edit between the snapshot and the
+        // re-read), the backup this call published must go
+        // with it — it holds bytes the edit has since
+        // replaced, and a retry would treat it as permanent
+        // and overwrite the edit with no backup of that
+        // state. The edit is placed deterministically by the
+        // test-only publish hook, so one attempt is enough:
+        // the old ten-attempt timing loop could fail even
+        // when the cleanup was correct, whenever the editor
+        // finished before the writer's read.
         let dir = std::env::temp_dir().join(format!("herd-env-test-{}", unique_suffix()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".env");
         let backup_path = dir.join(".env.universal-herd.bak");
-        let mut triggered = false;
-        for _ in 0..10 {
-            let mut v1 = String::new();
-            for i in 0..5000 {
-                v1.push_str(&format!("KEY_{i:04}=value-{i}\n"));
-            }
-            v1.push_str("DB_HOST=old\n");
-            fs::write(&path, &v1).unwrap();
-            let _ = fs::remove_file(&backup_path);
-            let editor_path = path.clone();
-            let editor = std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-                for _ in 0..40 {
-                    if let Ok(text) = fs::read_to_string(&editor_path) {
-                        let _ = fs::write(
-                            &editor_path,
-                            text.replace("DB_HOST=old\n", "DB_HOST=edited\n"),
-                        );
-                    }
-                    std::thread::sleep(std::time::Duration::from_micros(500));
-                }
-            });
-            let writes = vec![("DB_HOST".to_string(), "127.0.0.1".to_string())];
-            let result = apply_env_writes(&path, &writes);
-            let _ = editor.join();
-            match result {
-                Err(error) if error.contains("changed since it was read") => {
-                    triggered = true;
-                    assert!(
-                        !backup_path.exists(),
-                        "the backup of a failed wire must not survive it"
-                    );
-                    break;
-                }
-                Err(error) => panic!("unexpected error from the raced write: {error}"),
-                Ok(_) => continue,
-            }
-        }
-        assert!(triggered, "the concurrent-edit race never triggered in 10 attempts");
+        fs::write(&path, "DB_HOST=old\n").unwrap();
+        let writes = vec![("DB_HOST".to_string(), "127.0.0.1".to_string())];
+        let hook = PublishHookGuard::set(&path, |p| {
+            let text = fs::read_to_string(p).unwrap();
+            fs::write(p, text.replace("DB_HOST=old\n", "DB_HOST=edited\n")).unwrap();
+        });
+        let err = apply_env_writes(&path, &writes, None).unwrap_err();
+        assert!(err.contains("changed since it was read"), "{err}");
+        assert!(!backup_path.exists(), "the backup of a failed wire must not survive it");
+        drop(hook);
         // A retry now backs up the edited bytes, not the
         // pre-edit ones: the unwinding story is intact.
-        let writes = vec![("DB_HOST".to_string(), "127.0.0.1".to_string())];
-        let result = apply_env_writes(&path, &writes).unwrap();
+        let result = apply_env_writes(&path, &writes, None).unwrap();
         let backup = result.backup.expect("the retry takes a fresh backup");
         assert!(
             fs::read_to_string(&backup).unwrap().contains("DB_HOST=edited\n"),
@@ -1376,8 +1530,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("herd-env-test-{}", unique_suffix()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".env");
-        let err = apply_env_writes(&path, &[("DB_HOST".to_string(), "127.0.0.1".to_string())])
-            .unwrap_err();
+        let err =
+            apply_env_writes(&path, &[("DB_HOST".to_string(), "127.0.0.1".to_string())], None)
+                .unwrap_err();
         assert!(err.contains("no .env file"), "{err}");
         assert!(!path.exists());
         let _ = fs::remove_dir_all(&dir);
@@ -1389,8 +1544,9 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".env");
         fs::write(&path, b"DB_HOST=ok\nBAD=\0\n").unwrap();
-        let err = apply_env_writes(&path, &[("DB_HOST".to_string(), "127.0.0.1".to_string())])
-            .unwrap_err();
+        let err =
+            apply_env_writes(&path, &[("DB_HOST".to_string(), "127.0.0.1".to_string())], None)
+                .unwrap_err();
         assert!(err.contains("NUL"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }

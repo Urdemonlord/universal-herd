@@ -1793,6 +1793,37 @@ fn redis_lastsave(bin_dir: &Path, port: u16) -> Result<u64, String> {
     out.parse::<u64>().map_err(|_| format!("redis-cli LASTSAVE printed unparsable output: {out:?}"))
 }
 
+/// The three `INFO persistence` fields the backup poll needs:
+/// whether a background save is running, whether the last one
+/// succeeded, and the time of the last successful save. A
+/// missing field is an error, not a default: guessing would
+/// let the poll accept a save it never saw complete.
+fn redis_info_persistence(bin_dir: &Path, port: u16) -> Result<(bool, bool, u64), String> {
+    let out = run_redis_cli(bin_dir, port, &["INFO", "persistence"])?;
+    let mut in_progress = None;
+    let mut status_ok = None;
+    let mut last_save = None;
+    for line in out.lines() {
+        let line = line.trim();
+        let Some((key, value)) = line.split_once(':') else { continue };
+        match key {
+            "rdb_bgsave_in_progress" => in_progress = Some(value.trim() == "1"),
+            "rdb_last_bgsave_status" => status_ok = Some(value.trim() == "ok"),
+            "rdb_last_save_time" => last_save = value.trim().parse::<u64>().ok(),
+            _ => {}
+        }
+    }
+    match (in_progress, status_ok, last_save) {
+        (Some(in_progress), Some(status_ok), Some(last_save)) => {
+            Ok((in_progress, status_ok, last_save))
+        }
+        _ => Err(format!(
+            "redis-cli INFO persistence did not report rdb_bgsave_in_progress, \
+             rdb_last_bgsave_status and rdb_last_save_time: {out:?}"
+        )),
+    }
+}
+
 /// Unix time in seconds, for the BGSAVE boundary wait below.
 /// The clock is the server's own (loopback), so it agrees with
 /// `LASTSAVE`; a pre-epoch clock reads as 0, so the wait runs
@@ -1819,9 +1850,11 @@ fn wait_for_next_second(before: u64) {
 }
 
 /// Back up a Redis instance (design doc Q7): `BGSAVE`, wait
-/// until `LASTSAVE` advances past the pre-BGSAVE value, then
-/// copy `dump.rdb` to the target (temp + `finalize_backup`, the
-/// exclusive no-overwrite finalize). The target must not already exist; the parent dir
+/// until `INFO persistence` shows the requested save complete
+/// (no save in progress, last save ok, its time past the
+/// pre-BGSAVE `LASTSAVE`), then copy `dump.rdb` to the target
+/// (temp + `finalize_backup`, the exclusive no-overwrite
+/// finalize). The target must not already exist; the parent dir
 /// must exist. The second-granularity of `LASTSAVE` is handled
 /// by waiting out the rest of `before`'s second before issuing
 /// BGSAVE (see `wait_for_next_second`); without it a BGSAVE
@@ -1843,35 +1876,34 @@ pub fn redis_backup(bin_dir: &Path, data_dir: &Path, port: u16, file: &Path) -> 
     if !bgsave.contains("Background saving started") {
         return Err(format!("redis-cli BGSAVE did not start a background save: {bgsave:?}"));
     }
-    // R2-R2: the requested save is the first dump written after
-    // this instant, taken AFTER the BGSAVE acceptance — not
-    // before the call. An instant taken before the call leaves
-    // the window the finding names (an automatic save that
-    // completes after that read and before the BGSAVE is
-    // accepted): the race test fails with it. Once the BGSAVE
-    // is accepted, Redis refuses any other background save
+    // R2-R2 + R4-R1: the completion evidence is `INFO
+    // persistence`, not the dump's mtime. Once the BGSAVE is
+    // accepted, Redis refuses any other background save
     // (`bgsaveCommand`, src/rdb.c: "Background save already in
-    // progress" / "Another child process is active"), so the
-    // next dump written must be the requested save's.
-    let requested = std::time::SystemTime::now();
+    // progress" / "Another child process is active"), and the
+    // child is forked synchronously before the "Background
+    // saving started" reply, so there is no gap in which
+    // another save could start. The poll therefore accepts
+    // exactly the requested save: no save in progress, the
+    // last save succeeded, and its time is past `before`. The
+    // mtime leg it replaces was wrong in the other direction:
+    // a fast save can finish while `run_redis_cli` waits for
+    // process exit (the runner polls exit every 10 ms), so an
+    // instant taken after the call returns is later than the
+    // completed dump's mtime and the poll waited the full 60 s
+    // cap instead of accepting the save (R4-R1). An automatic
+    // save that completed before the BGSAVE was accepted is
+    // still rejected: the requested save is running at the
+    // first probe (`in_progress` is true), so the poll waits
+    // for it, and only the requested save's completion clears
+    // the flag. A failed requested save leaves
+    // `rdb_last_bgsave_status` at `err`, so the poll never
+    // accepts and fails closed at the cap.
     let dump = data_dir.join("dump.rdb");
     let start = std::time::Instant::now();
     loop {
-        let after = redis_lastsave(bin_dir, port)?;
-        // Both legs: LASTSAVE advanced AND the dump is newer
-        // than the request instant. LASTSAVE alone cannot tell
-        // the requested save from an automatic one that
-        // completed after the first read (R2-R2); Redis writes a
-        // new dump via temp + rename when a save completes, so
-        // the dump's mtime advances exactly when the requested
-        // save lands. A missing dump is not an error here — the
-        // save has not landed yet — so the loop keeps waiting
-        // for it instead of breaking on the counter alone.
-        let fresh = fs::metadata(&dump)
-            .and_then(|m| m.modified())
-            .map(|mtime| mtime > requested)
-            .unwrap_or(false);
-        if after > before && fresh {
+        let (in_progress, status_ok, last_save) = redis_info_persistence(bin_dir, port)?;
+        if !in_progress && status_ok && last_save > before {
             break;
         }
         if start.elapsed() >= Duration::from_secs(60) {
@@ -1939,40 +1971,386 @@ pub fn redis_restore_check(file: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Tokenize one Redis config line the way `sdssplitargs`
+/// (src/sds.c) does: whitespace-separated arguments, with
+/// double-quoted values (quotes stripped, `\n \r \t \b \a
+/// \\ \"` and `\xHH` escapes processed) and single-quoted
+/// values (literal, quotes stripped). A closing quote must
+/// be followed by whitespace or the end of the line, and an
+/// unbalanced quote is an error: Redis itself fails to start
+/// on such a line, so the check fails closed rather than
+/// guessing at the effective config.
+fn split_redis_args(line: &str) -> Result<Vec<String>, String> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut args = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let mut arg = String::new();
+        if chars[i] == '"' {
+            i += 1;
+            let mut closed = false;
+            while i < chars.len() {
+                match chars[i] {
+                    '"' => {
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                    '\\' => {
+                        i += 1;
+                        if i >= chars.len() {
+                            return Err("trailing backslash in quoted config value".to_string());
+                        }
+                        match chars[i] {
+                            'n' => arg.push('\n'),
+                            'r' => arg.push('\r'),
+                            't' => arg.push('\t'),
+                            'b' => arg.push('\u{8}'),
+                            'a' => arg.push('\u{7}'),
+                            'x' => {
+                                if i + 2 >= chars.len() {
+                                    return Err(
+                                        "truncated \\x escape in quoted config value".to_string()
+                                    );
+                                }
+                                let hex: String = chars[i + 1..=i + 2].iter().collect();
+                                let byte = u8::from_str_radix(&hex, 16).map_err(|_| {
+                                    format!("invalid \\x escape {hex:?} in quoted config value")
+                                })?;
+                                arg.push(byte as char);
+                                i += 2;
+                            }
+                            other => arg.push(other),
+                        }
+                        i += 1;
+                    }
+                    c => {
+                        arg.push(c);
+                        i += 1;
+                    }
+                }
+            }
+            if !closed {
+                return Err("unbalanced double quote in config line".to_string());
+            }
+            if i < chars.len() && !chars[i].is_whitespace() {
+                return Err("unexpected character after closing quote in config line".to_string());
+            }
+        } else if chars[i] == '\'' {
+            i += 1;
+            let mut closed = false;
+            while i < chars.len() {
+                if chars[i] == '\'' {
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+                arg.push(chars[i]);
+                i += 1;
+            }
+            if !closed {
+                return Err("unbalanced single quote in config line".to_string());
+            }
+            if i < chars.len() && !chars[i].is_whitespace() {
+                return Err("unexpected character after closing quote in config line".to_string());
+            }
+        } else {
+            while i < chars.len() && !chars[i].is_whitespace() {
+                arg.push(chars[i]);
+                i += 1;
+            }
+        }
+        args.push(arg);
+    }
+    Ok(args)
+}
+
+/// Whether one `include` path (or component) contains a glob
+/// pattern, the way Redis's `loadServerConfig` decides whether
+/// to call `glob()` on it.
+fn redis_include_has_glob(path: &str) -> bool {
+    path.chars().any(|c| c == '*' || c == '?' || c == '[')
+}
+
+/// Match one path component against a glob component (`*`
+/// any run, `?` one character, `[...]` a class), the way
+/// `glob()`/`fnmatch()` do it. A leading `.` in the name
+/// only matches a pattern that also starts with `.` (the
+/// POSIX glob rule for dotfiles).
+fn redis_glob_component_match(pattern: &[char], name: &[char]) -> bool {
+    if name.first() == Some(&'.') && pattern.first() != Some(&'.') {
+        return false;
+    }
+    redis_glob_match_inner(pattern, name)
+}
+
+fn redis_glob_match_inner(pattern: &[char], name: &[char]) -> bool {
+    if pattern.is_empty() {
+        return name.is_empty();
+    }
+    match pattern[0] {
+        '*' => {
+            let mut p = 1;
+            while p < pattern.len() && pattern[p] == '*' {
+                p += 1;
+            }
+            for split in 0..=name.len() {
+                if redis_glob_match_inner(&pattern[p..], &name[split..]) {
+                    return true;
+                }
+            }
+            false
+        }
+        '?' => !name.is_empty() && redis_glob_match_inner(&pattern[1..], &name[1..]),
+        '[' => {
+            let Some((matched, consumed)) = redis_glob_class_match(pattern, name.first()) else {
+                // No closing `]`: a literal `[`.
+                return !name.is_empty()
+                    && name[0] == '['
+                    && redis_glob_match_inner(&pattern[1..], &name[1..]);
+            };
+            matched && redis_glob_match_inner(&pattern[consumed..], &name[1..])
+        }
+        c => !name.is_empty() && name[0] == c && redis_glob_match_inner(&pattern[1..], &name[1..]),
+    }
+}
+
+/// Parse a `[...]` class at the start of `pattern` and test
+/// `ch` against it. Returns (matched, chars consumed
+/// including the brackets), or `None` when there is no
+/// closing `]`. `!` or `^` after `[` negates; `a-z` is a
+/// range; a `]` first is a literal `]`.
+fn redis_glob_class_match(pattern: &[char], ch: Option<&char>) -> Option<(bool, usize)> {
+    let ch = *ch?;
+    let mut i = 1;
+    let negated = if i < pattern.len() && (pattern[i] == '!' || pattern[i] == '^') {
+        i += 1;
+        true
+    } else {
+        false
+    };
+    let mut matched = false;
+    let mut first = true;
+    while i < pattern.len() && (pattern[i] != ']' || first) {
+        first = false;
+        if i + 2 < pattern.len() && pattern[i + 1] == '-' && pattern[i + 2] != ']' {
+            if pattern[i] <= ch && ch <= pattern[i + 2] {
+                matched = true;
+            }
+            i += 3;
+        } else {
+            if pattern[i] == ch {
+                matched = true;
+            }
+            i += 1;
+        }
+    }
+    if i >= pattern.len() {
+        return None;
+    }
+    Some((matched != negated, i + 1))
+}
+
+/// Expand one `include` path the way Redis's `glob()` call
+/// does: components without glob characters descend
+/// literally, components with them match the directory's
+/// entries, sorted. A glob with no matches expands to
+/// nothing (Redis silently skips it).
+fn expand_redis_include(path: &Path) -> Vec<PathBuf> {
+    use std::path::Component;
+    let mut current = vec![PathBuf::new()];
+    for component in path.components() {
+        match component {
+            Component::RootDir => {
+                current = vec![PathBuf::from("/")];
+            }
+            Component::Normal(name) => {
+                let name = name.to_string_lossy().into_owned();
+                if !redis_include_has_glob(&name) {
+                    current = current.into_iter().map(|base| base.join(&name)).collect();
+                } else {
+                    let pattern: Vec<char> = name.chars().collect();
+                    let mut next = Vec::new();
+                    for base in &current {
+                        if let Ok(entries) = fs::read_dir(base) {
+                            let mut matched: Vec<PathBuf> = entries
+                                .filter_map(|entry| entry.ok())
+                                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                                .filter(|entry_name| {
+                                    redis_glob_component_match(
+                                        &pattern,
+                                        &entry_name.chars().collect::<Vec<_>>(),
+                                    )
+                                })
+                                .map(|entry_name| base.join(entry_name))
+                                .collect();
+                            matched.sort();
+                            next.append(&mut matched);
+                        }
+                    }
+                    current = next;
+                }
+            }
+            Component::CurDir => {
+                current = current.into_iter().map(|base| base.join(".")).collect();
+            }
+            Component::ParentDir => {
+                current = current.into_iter().map(|base| base.join("..")).collect();
+            }
+            Component::Prefix(_) => {}
+        }
+    }
+    current.sort();
+    current
+}
+
+/// Maximum include nesting the AOF check follows. Redis
+/// itself has no limit (a cyclic include recurses until the
+/// server crashes), so the check caps the depth and refuses
+/// past it rather than replicating the crash.
+const REDIS_CONF_INCLUDE_MAX_DEPTH: usize = 10;
+
+/// Read one Redis config file for the AOF check, following
+/// its `include` directives in textual order. `enabled` is
+/// last-wins across files, like Redis's own loading
+/// (`loadServerConfig`, src/config.c). `visited` holds the
+/// canonical paths on the current include branch, so the
+/// same file included twice on one branch (a cycle) is
+/// refused, while the same file included from two different
+/// branches is loaded twice, like Redis does.
+fn check_redis_conf_file(
+    path: &Path,
+    data_dir: &Path,
+    depth: usize,
+    visited: &mut Vec<PathBuf>,
+    enabled: &mut bool,
+) -> Result<(), String> {
+    if depth > REDIS_CONF_INCLUDE_MAX_DEPTH {
+        return Err(format!(
+            "redis.conf include nesting exceeds {REDIS_CONF_INCLUDE_MAX_DEPTH} levels at {}; \
+             refusing to restore without knowing the effective config",
+            path.display()
+        ));
+    }
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if visited.contains(&canonical) {
+        return Err(format!(
+            "redis.conf include cycle at {}; refusing to restore without knowing the effective config",
+            path.display()
+        ));
+    }
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => {
+            if error.kind() == std::io::ErrorKind::NotFound && depth == 0 {
+                // A missing main conf is not AOF (Redis
+                // defaults to AOF off); a missing included
+                // file is fatal in Redis, so it fails closed
+                // below.
+                return Ok(());
+            }
+            return Err(format!(
+                "cannot read {} to check for AOF before restoring: {error}",
+                path.display()
+            ));
+        }
+    };
+    visited.push(canonical);
+    let result = check_redis_conf_text(&text, path, data_dir, depth, visited, enabled);
+    visited.pop();
+    result
+}
+
+fn check_redis_conf_text(
+    text: &str,
+    path: &Path,
+    data_dir: &Path,
+    depth: usize,
+    visited: &mut Vec<PathBuf>,
+    enabled: &mut bool,
+) -> Result<(), String> {
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let args = split_redis_args(line).map_err(|error| {
+            format!("cannot parse {} line {}: {error}", path.display(), index + 1)
+        })?;
+        if args.is_empty() {
+            continue;
+        }
+        if args[0].eq_ignore_ascii_case("appendonly") {
+            // Directive names are case-insensitive in Redis
+            // (`strcasecmp`, src/config.c), and the value may
+            // be quoted (`appendonly "yes"` enables AOF,
+            // R4-R2); the tokenizer already stripped the
+            // quotes. A bare `appendonly` is malformed (Redis
+            // fails to start on it), so it fails closed.
+            let Some(value) = args.get(1) else {
+                return Err(format!(
+                    "{} line {} has appendonly without a value; refusing to restore without knowing the effective config",
+                    path.display(),
+                    index + 1
+                ));
+            };
+            *enabled = value.eq_ignore_ascii_case("yes");
+        } else if args[0].eq_ignore_ascii_case("include") {
+            let Some(include) = args.get(1) else {
+                return Err(format!(
+                    "{} line {} has include without a path; refusing to restore without knowing the effective config",
+                    path.display(),
+                    index + 1
+                ));
+            };
+            let include_path = Path::new(include);
+            // Relative include paths resolve against the
+            // redis-server's working directory, which is the
+            // data dir (the service definition sets `workdir`
+            // to it, supervisor.rs); Redis itself opens the
+            // path as-is from the server's cwd.
+            let resolved = if include_path.is_absolute() {
+                include_path.to_path_buf()
+            } else {
+                data_dir.join(include_path)
+            };
+            if redis_include_has_glob(include) {
+                for matched in expand_redis_include(&resolved) {
+                    check_redis_conf_file(&matched, data_dir, depth + 1, visited, enabled)?;
+                }
+            } else {
+                check_redis_conf_file(&resolved, data_dir, depth + 1, visited, enabled)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Refuse a Redis restore when the data dir's `redis.conf`
 /// enables AOF (`appendonly yes`): a restore only replaces
 /// `dump.rdb`, and with AOF on Redis loads the AOF at startup
 /// and ignores the RDB, so the restore would report success
 /// while the old AOF data is served. The check is last-wins
 /// (a later line overrides an earlier one), like Redis's own
-/// config parsing; comments and blank lines are skipped. A
-/// missing conf is not AOF (Redis defaults to AOF off, and a
-/// running service implies the conf exists); an unreadable
-/// conf fails closed, because proceeding could silently serve
-/// stale data.
+/// config parsing; comments and blank lines are skipped. An
+/// `include` directive is followed, so a file included later
+/// can enable AOF (R4-C1); directive names match
+/// case-insensitively (R4-C3) and quoted values are unquoted
+/// before comparing (R4-R2). A missing conf is not AOF
+/// (Redis defaults to AOF off, and a running service implies
+/// the conf exists); an unreadable conf fails closed, because
+/// proceeding could silently serve stale data.
 pub fn redis_restore_aof_check(data_dir: &Path) -> Result<(), String> {
     let conf = data_dir.join("redis.conf");
-    let text = match fs::read_to_string(&conf) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(format!(
-                "cannot read {} to check for AOF before restoring: {error}",
-                conf.display()
-            ));
-        }
-    };
     let mut enabled = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        if parts.next() == Some("appendonly") {
-            enabled = parts.next().is_some_and(|value| value.eq_ignore_ascii_case("yes"));
-        }
-    }
+    let mut visited = Vec::new();
+    check_redis_conf_file(&conf, data_dir, 0, &mut visited, &mut enabled)?;
     if enabled {
         return Err(format!(
             "{} enables AOF (appendonly yes); a restore only replaces dump.rdb, and Redis would \
@@ -3107,18 +3485,21 @@ DROP DATABASE appdb; --",
 
     /// A fake `redis-cli` for the backup/restore unit tests: the
     /// last argument is the command. `LASTSAVE` reads a counter
-    /// file, `BGSAVE` arms the save, `ping` answers PONG. The
+    /// file, `BGSAVE` arms the save, `ping` answers PONG, and
+    /// `INFO persistence` reports the same pending counter as
+    /// `rdb_bgsave_in_progress` / `rdb_last_save_time` (the
+    /// backup poll reads INFO, not LASTSAVE, since R4-R1). The
     /// save is NOT written by `BGSAVE`: a real server saves in
     /// the background, after the call returns, and a background
     /// task the fake spawns would die with the shim (the runner
     /// kills the whole process group when the child exits), so
-    /// the dump lands on the first `LASTSAVE` probe after the
+    /// the dump lands on the first probe after the
     /// call, when the pending counter hits zero. The counter
     /// (not a wall clock) makes the BGSAVE poll deterministic.
     #[cfg(unix)]
     fn write_fake_redis_cli(bin: &Path, state_dir: &Path, data_dir: &Path) {
         let body = format!(
-            "#!/bin/sh\nSTATE=\"{}\"\nDATA=\"{}\"\nCMD=\"\"\nfor a in \"$@\"; do CMD=\"$a\"; done\ncase \"$CMD\" in\n  LASTSAVE) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then N=$(($(cat \"$STATE/lastsave\" 2>/dev/null || echo 0) + 1)); echo \"$N\" > \"$STATE/lastsave\"; printf 'REDIS0012fake-rdb' > \"$DATA/dump.rdb\"; fi; fi; cat \"$STATE/lastsave\" 2>/dev/null || echo 0;;\n  BGSAVE) echo 1 > \"$STATE/pending\"; echo \"Background saving started\";;\n  ping) echo PONG;;\n  *) echo \"unexpected redis-cli command: $CMD\" >&2; exit 1;;\nesac\n",
+            "#!/bin/sh\nSTATE=\"{}\"\nDATA=\"{}\"\nCMD=\"\"\nfor a in \"$@\"; do CMD=\"$a\"; done\ncase \"$CMD\" in\n  LASTSAVE) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then N=$(($(cat \"$STATE/lastsave\" 2>/dev/null || echo 0) + 1)); echo \"$N\" > \"$STATE/lastsave\"; printf 'REDIS0012fake-rdb' > \"$DATA/dump.rdb\"; fi; fi; cat \"$STATE/lastsave\" 2>/dev/null || echo 0;;\n  persistence) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then N=$(($(cat \"$STATE/lastsave\" 2>/dev/null || echo 0) + 1)); echo \"$N\" > \"$STATE/lastsave\"; printf 'REDIS0012fake-rdb' > \"$DATA/dump.rdb\"; fi; fi; LS=$(cat \"$STATE/lastsave\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then IP=1; else IP=0; fi; printf '# Persistence\\nrdb_bgsave_in_progress:%s\\nrdb_last_bgsave_status:ok\\nrdb_last_save_time:%s\\n' \"$IP\" \"$LS\";;\n  BGSAVE) echo 1 > \"$STATE/pending\"; echo \"Background saving started\";;\n  ping) echo PONG;;\n  *) echo \"unexpected redis-cli command: $CMD\" >&2; exit 1;;\nesac\n",
             state_dir.display(),
             data_dir.display()
         );
@@ -3160,7 +3541,7 @@ DROP DATABASE appdb; --",
         fs::create_dir_all(&data).unwrap();
         let target = base.join("dump.rdb");
         let body = format!(
-            "#!/bin/sh\nSTATE=\"{}\"\nDATA=\"{}\"\nTARGET=\"{}\"\nCMD=\"\"\nfor a in \"$@\"; do CMD=\"$a\"; done\ncase \"$CMD\" in\n  LASTSAVE) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then N=$(($(cat \"$STATE/lastsave\" 2>/dev/null || echo 0) + 1)); echo \"$N\" > \"$STATE/lastsave\"; printf 'REDIS0012fake-rdb' > \"$DATA/dump.rdb\"; fi; fi; cat \"$STATE/lastsave\" 2>/dev/null || echo 0;;\n  BGSAVE) echo 1 > \"$STATE/pending\"; printf 'intruder\\n' > \"$TARGET\"; echo \"Background saving started\";;\n  ping) echo PONG;;\n  *) echo \"unexpected redis-cli command: $CMD\" >&2; exit 1;;\nesac\n",
+            "#!/bin/sh\nSTATE=\"{}\"\nDATA=\"{}\"\nTARGET=\"{}\"\nCMD=\"\"\nfor a in \"$@\"; do CMD=\"$a\"; done\ncase \"$CMD\" in\n  LASTSAVE) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then N=$(($(cat \"$STATE/lastsave\" 2>/dev/null || echo 0) + 1)); echo \"$N\" > \"$STATE/lastsave\"; printf 'REDIS0012fake-rdb' > \"$DATA/dump.rdb\"; fi; fi; cat \"$STATE/lastsave\" 2>/dev/null || echo 0;;\n  persistence) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then N=$(($(cat \"$STATE/lastsave\" 2>/dev/null || echo 0) + 1)); echo \"$N\" > \"$STATE/lastsave\"; printf 'REDIS0012fake-rdb' > \"$DATA/dump.rdb\"; fi; fi; LS=$(cat \"$STATE/lastsave\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then IP=1; else IP=0; fi; printf '# Persistence\\nrdb_bgsave_in_progress:%s\\nrdb_last_bgsave_status:ok\\nrdb_last_save_time:%s\\n' \"$IP\" \"$LS\";;\n  BGSAVE) echo 1 > \"$STATE/pending\"; printf 'intruder\\n' > \"$TARGET\"; echo \"Background saving started\";;\n  ping) echo PONG;;\n  *) echo \"unexpected redis-cli command: $CMD\" >&2; exit 1;;\nesac\n",
             state.display(),
             data.display(),
             target.display()
@@ -3211,7 +3592,7 @@ DROP DATABASE appdb; --",
             .unwrap();
         fs::write(state.join("lastsave"), now.to_string()).unwrap();
         let body = format!(
-            "#!/bin/sh\nSTATE=\"{}\"\nDATA=\"{}\"\nCMD=\"\"\nfor a in \"$@\"; do CMD=\"$a\"; done\ncase \"$CMD\" in\n  LASTSAVE) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then date +%s > \"$STATE/lastsave\"; printf 'REDIS0012fake-rdb' > \"$DATA/dump.rdb\"; fi; fi; cat \"$STATE/lastsave\" 2>/dev/null || echo 0;;\n  BGSAVE) echo 1 > \"$STATE/pending\"; echo \"Background saving started\";;\n  ping) echo PONG;;\n  *) echo \"unexpected redis-cli command: $CMD\" >&2; exit 1;;\nesac\n",
+            "#!/bin/sh\nSTATE=\"{}\"\nDATA=\"{}\"\nCMD=\"\"\nfor a in \"$@\"; do CMD=\"$a\"; done\ncase \"$CMD\" in\n  LASTSAVE) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then date +%s > \"$STATE/lastsave\"; printf 'REDIS0012fake-rdb' > \"$DATA/dump.rdb\"; fi; fi; cat \"$STATE/lastsave\" 2>/dev/null || echo 0;;\n  persistence) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then date +%s > \"$STATE/lastsave\"; printf 'REDIS0012fake-rdb' > \"$DATA/dump.rdb\"; fi; fi; LS=$(cat \"$STATE/lastsave\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then IP=1; else IP=0; fi; printf '# Persistence\\nrdb_bgsave_in_progress:%s\\nrdb_last_bgsave_status:ok\\nrdb_last_save_time:%s\\n' \"$IP\" \"$LS\";;\n  BGSAVE) echo 1 > \"$STATE/pending\"; echo \"Background saving started\";;\n  ping) echo PONG;;\n  *) echo \"unexpected redis-cli command: $CMD\" >&2; exit 1;;\nesac\n",
             state.display(),
             data.display()
         );
@@ -3234,12 +3615,10 @@ DROP DATABASE appdb; --",
         // R2-R2: an automatic save that completes between the
         // first LASTSAVE read and the BGSAVE acceptance must not
         // be mistaken for the requested save. The fake writes
-        // the automatic dump synchronously during BGSAVE (its
-        // mtime is after an instant taken just before the call,
-        // but before one taken after the call returns) and arms
-        // the requested save for the second LASTSAVE probe, so
-        // the poll sees the automatic dump first and must keep
-        // waiting for the requested one.
+        // the automatic dump synchronously during BGSAVE and
+        // arms the requested save for the second INFO probe, so
+        // the poll sees the requested save still in progress
+        // at the first probe and must keep waiting for it.
         let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
         let bin = base.join("bin");
         let data = base.join("data");
@@ -3248,7 +3627,7 @@ DROP DATABASE appdb; --",
         fs::create_dir_all(&data).unwrap();
         fs::create_dir_all(&state).unwrap();
         let body = format!(
-            "#!/bin/sh\nSTATE=\"{}\"\nDATA=\"{}\"\nCMD=\"\"\nfor a in \"$@\"; do CMD=\"$a\"; done\ncase \"$CMD\" in\n  LASTSAVE) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then echo 2 > \"$STATE/lastsave\"; printf 'REDIS0012requested-save' > \"$DATA/dump.rdb\"; fi; fi; cat \"$STATE/lastsave\" 2>/dev/null || echo 0;;\n  BGSAVE) echo 1 > \"$STATE/lastsave\"; printf 'REDIS0012auto-snapshot' > \"$DATA/dump.rdb\"; echo 2 > \"$STATE/pending\"; echo \"Background saving started\";;\n  ping) echo PONG;;\n  *) echo \"unexpected redis-cli command: $CMD\" >&2; exit 1;;\nesac\n",
+            "#!/bin/sh\nSTATE=\"{}\"\nDATA=\"{}\"\nCMD=\"\"\nfor a in \"$@\"; do CMD=\"$a\"; done\ncase \"$CMD\" in\n  LASTSAVE) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then echo 2 > \"$STATE/lastsave\"; printf 'REDIS0012requested-save' > \"$DATA/dump.rdb\"; fi; fi; cat \"$STATE/lastsave\" 2>/dev/null || echo 0;;\n  persistence) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then echo 2 > \"$STATE/lastsave\"; printf 'REDIS0012requested-save' > \"$DATA/dump.rdb\"; fi; fi; LS=$(cat \"$STATE/lastsave\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then IP=1; else IP=0; fi; printf '# Persistence\\nrdb_bgsave_in_progress:%s\\nrdb_last_bgsave_status:ok\\nrdb_last_save_time:%s\\n' \"$IP\" \"$LS\";;\n  BGSAVE) echo 1 > \"$STATE/lastsave\"; printf 'REDIS0012auto-snapshot' > \"$DATA/dump.rdb\"; echo 2 > \"$STATE/pending\"; echo \"Background saving started\";;\n  ping) echo PONG;;\n  *) echo \"unexpected redis-cli command: $CMD\" >&2; exit 1;;\nesac\n",
             state.display(),
             data.display()
         );
@@ -3260,6 +3639,43 @@ DROP DATABASE appdb; --",
             "REDIS0012requested-save",
             "backup copied the automatic snapshot instead of the requested save"
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn redis_backup_accepts_a_save_that_finishes_before_bgsave_returns() {
+        // R4-R1: a fast save can finish while `run_redis_cli`
+        // waits for process exit (the runner polls exit every
+        // 10 ms), so an instant taken after the call returns is
+        // later than the completed dump's mtime. The old
+        // mtime-based poll never saw the dump as fresh and
+        // waited the full 60 s cap. The fake completes the
+        // requested save synchronously during BGSAVE (dump
+        // written, lastsave advanced, nothing pending), so the
+        // first INFO probe must accept it at once.
+        let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        let bin = base.join("bin");
+        let data = base.join("data");
+        let state = base.join("state");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        let body = format!(
+            "#!/bin/sh\nSTATE=\"{}\"\nDATA=\"{}\"\nCMD=\"\"\nfor a in \"$@\"; do CMD=\"$a\"; done\ncase \"$CMD\" in\n  LASTSAVE) cat \"$STATE/lastsave\" 2>/dev/null || echo 0;;\n  persistence) LS=$(cat \"$STATE/lastsave\" 2>/dev/null || echo 0); printf '# Persistence\\nrdb_bgsave_in_progress:0\\nrdb_last_bgsave_status:ok\\nrdb_last_save_time:%s\\n' \"$LS\";;\n  BGSAVE) echo 1 > \"$STATE/lastsave\"; printf 'REDIS0012fast-save' > \"$DATA/dump.rdb\"; echo \"Background saving started\";;\n  ping) echo PONG;;\n  *) echo \"unexpected redis-cli command: $CMD\" >&2; exit 1;;\nesac\n",
+            state.display(),
+            data.display()
+        );
+        write_redis_shim(&bin, "redis-cli", &body);
+        let start = std::time::Instant::now();
+        let target = base.join("dump.rdb");
+        redis_backup(&bin, &data, 6379, &target).unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "backup took {:?}; a save that finished before BGSAVE returned must be accepted at once",
+            start.elapsed()
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "REDIS0012fast-save");
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -3281,6 +3697,14 @@ DROP DATABASE appdb; --",
         let err = redis_restore_aof_check(&data).unwrap_err();
         assert!(err.contains("appendonly yes"), "{err}");
         assert!(err.contains("redis.conf"), "{err}");
+        // R4-C3 + R4-R2: directive names are case-insensitive
+        // in Redis, and the value may be quoted; both enable AOF.
+        fs::write(&conf, "APPENDONLY \"yes\"\n").unwrap();
+        assert!(redis_restore_aof_check(&data).is_err(), "APPENDONLY \"yes\" must be refused");
+        fs::write(&conf, "AppendOnly 'yes'\n").unwrap();
+        assert!(redis_restore_aof_check(&data).is_err(), "AppendOnly 'yes' must be refused");
+        fs::write(&conf, "appendonly \"no\"\n").unwrap();
+        assert!(redis_restore_aof_check(&data).is_ok());
         fs::write(&conf, "# appendonly yes\nport 6379\n").unwrap();
         assert!(redis_restore_aof_check(&data).is_ok(), "a commented appendonly is not AOF");
         fs::write(&conf, "appendonly no\n").unwrap();
@@ -3288,6 +3712,82 @@ DROP DATABASE appdb; --",
         // A missing conf is not AOF (Redis defaults to off).
         let _ = fs::remove_file(&conf);
         assert!(redis_restore_aof_check(&data).is_ok());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn redis_restore_aof_check_follows_includes() {
+        // R4-C1: Redis processes `include` directives, so a
+        // file included later can enable AOF; the check follows
+        // includes in textual order, last-wins across files.
+        // Relative includes resolve against the data dir (the
+        // redis-server's working directory).
+        let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        let data = base.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let conf = data.join("redis.conf");
+        // Included file enables AOF after the main conf says no.
+        fs::write(data.join("extra.conf"), "appendonly yes\n").unwrap();
+        fs::write(&conf, "appendonly no\ninclude extra.conf\n").unwrap();
+        assert!(
+            redis_restore_aof_check(&data).is_err(),
+            "an included appendonly yes must be refused"
+        );
+        // Last-wins spans files: a later main-conf line turns it off again.
+        fs::write(&conf, "include extra.conf\nappendonly no\n").unwrap();
+        assert!(redis_restore_aof_check(&data).is_ok());
+        // Nested includes are followed too.
+        fs::write(data.join("nested.conf"), "appendonly yes\n").unwrap();
+        fs::write(data.join("extra.conf"), "include nested.conf\n").unwrap();
+        fs::write(&conf, "appendonly no\ninclude extra.conf\n").unwrap();
+        assert!(
+            redis_restore_aof_check(&data).is_err(),
+            "a nested included appendonly yes must be refused"
+        );
+        // A glob include expands like Redis's glob() call.
+        fs::create_dir_all(data.join("conf.d")).unwrap();
+        fs::write(data.join("conf.d").join("10-a.conf"), "appendonly no\n").unwrap();
+        fs::write(data.join("conf.d").join("20-b.conf"), "appendonly yes\n").unwrap();
+        fs::write(&conf, "appendonly no\ninclude conf.d/*.conf\n").unwrap();
+        assert!(
+            redis_restore_aof_check(&data).is_err(),
+            "a glob-included appendonly yes must be refused"
+        );
+        // A glob with no matches is silently skipped, like Redis.
+        fs::write(&conf, "appendonly no\ninclude conf.d/*.missing\n").unwrap();
+        assert!(redis_restore_aof_check(&data).is_ok());
+        // A missing included file fails closed: Redis itself
+        // exits on it, so the effective config is unknown.
+        fs::write(&conf, "appendonly no\ninclude nope.conf\n").unwrap();
+        assert!(
+            redis_restore_aof_check(&data).is_err(),
+            "a missing included file must fail closed"
+        );
+        // A cyclic include fails closed instead of recursing
+        // until the stack overflows (Redis itself has no
+        // protection against it).
+        fs::write(data.join("a.conf"), "include b.conf\n").unwrap();
+        fs::write(data.join("b.conf"), "include a.conf\n").unwrap();
+        fs::write(&conf, "include a.conf\n").unwrap();
+        let err = redis_restore_aof_check(&data).unwrap_err();
+        assert!(err.contains("cycle"), "{err}");
+        // An unparseable line fails closed (Redis fails to
+        // start on it).
+        fs::write(&conf, "appendonly \"yes\n").unwrap();
+        assert!(redis_restore_aof_check(&data).is_err(), "an unbalanced quote must fail closed");
+        // Eleven levels of nesting exceed the depth cap.
+        for depth in 0..12 {
+            fs::write(
+                data.join(format!("deep{depth}.conf")),
+                format!("include deep{}.conf\n", depth + 1),
+            )
+            .unwrap();
+        }
+        fs::write(data.join("deep12.conf"), "appendonly no\n").unwrap();
+        fs::write(&conf, "include deep0.conf\n").unwrap();
+        let err = redis_restore_aof_check(&data).unwrap_err();
+        assert!(err.contains("nesting"), "{err}");
         let _ = fs::remove_dir_all(&base);
     }
 
