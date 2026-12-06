@@ -5688,6 +5688,10 @@ mod tests {
     /// The cli derives the data dir from its own path
     /// (`<guard>/bin/redis-cli` -> `<guard>/data`), so the
     /// bin and data dirs must be siblings.
+    // R8-W1: the scripts are only used by the `#[cfg(unix)]`
+    // restore tests below; without the gate they are dead code
+    // on Windows and clippy `-D warnings` fails the build.
+    #[cfg(unix)]
     const FAKE_REDIS_SERVER_SCRIPT: &str = r#"#!/bin/sh
 if [ "$1" = "--version" ]; then
   echo "Redis server v=7.2.0 sha=00000000:0 malloc=libc bits=64"
@@ -5710,6 +5714,7 @@ while True:
     conn.close()' "$PORT"
 "#;
 
+    #[cfg(unix)]
     const FAKE_REDIS_CLI_SCRIPT: &str = r#"#!/bin/sh
 DATA_DIR="$(dirname "$0")/../data"
 PORT=""
@@ -5751,7 +5756,12 @@ esac
     /// redis-cli's `dbfilename` answer; unregisters on drop, so
     /// a panic cannot leak it into another test. (Same pattern
     /// as `WireHookGuard` above.)
+    // R8-W1: only used by the `#[cfg(unix)]` restore tests
+    // below; without the gate the struct and its impls are dead
+    // code on Windows and clippy `-D warnings` fails the build.
+    #[cfg(unix)]
     struct RestoreHookGuard;
+    #[cfg(unix)]
     impl RestoreHookGuard {
         fn flip_dbfilename_to(data_dir: &Path, name: &str) -> Self {
             let file = data_dir.join(".fake-dbfilename");
@@ -5763,6 +5773,7 @@ esac
             RestoreHookGuard
         }
     }
+    #[cfg(unix)]
     impl Drop for RestoreHookGuard {
         fn drop(&mut self) {
             let mut guard = TEST_RESTORE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
@@ -5821,6 +5832,64 @@ esac
             fs::read_to_string(data.join("dump.rdb")).unwrap(),
             "REDIS0012previous-data",
             "the rollback puts the previous dump back"
+        );
+        let listed = dispatch_result(&state, "db.list", json!({})).await.unwrap();
+        assert_eq!(listed["databases"][0]["status"], "running", "the service runs again");
+    }
+
+    // R8-C1: the service is already gone — the usual "did not
+    // start" case, where the process exited and was reaped — so
+    // there is nothing to stop and the rollback must proceed.
+    // This pins the R8-C1 analysis: `supervisor.stop`'s only
+    // reachable error is "not running" (already gone, benign),
+    // so a future change that propagates every stop error would
+    // refuse this safe rollback. Calls the helper directly: no
+    // dispatch path reaches it with a service that was never
+    // started.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn rollback_redis_restore_proceeds_when_the_service_is_already_gone() {
+        let guard = TempDirGuard::new("herd-restore-already-gone");
+        let config_dir = guard.path().join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let state = DaemonState::load(&config_dir).unwrap();
+        let bin = guard.path().join("bin");
+        let data = guard.path().join("data");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("redis.conf"), "appendonly no\ndbfilename dump.rdb\n").unwrap();
+        fs::write(data.join("dump.rdb"), "REDIS0012replacement-data").unwrap();
+        fs::write(data.join(".herd-restore-prev.rdb"), "REDIS0012previous-data").unwrap();
+        write_fake_redis_shims(&bin);
+        let port = free_loopback_port().await.unwrap();
+        let def = db::redis_service_def(&bin, &data, port);
+        {
+            let mut store = state.store.write().await;
+            store.state.db_services.push(DbService {
+                name: "redis".into(),
+                db_type: "redis".into(),
+                version: "7.2.0".into(),
+                binary_dir: bin.to_string_lossy().into_owned(),
+                data_dir: data.to_string_lossy().into_owned(),
+                port,
+                source: "system-manager".into(),
+                autostart: false,
+                installed_at: 0,
+            });
+            store.state.services.push(def.clone());
+        }
+        let log_path = { state.supervisor.lock().await.log_path("redis") };
+        rollback_redis_restore(&state, "redis", &def, &bin, port, &data, &log_path, "test reason")
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(data.join("dump.rdb")).unwrap(),
+            "REDIS0012previous-data",
+            "the rollback puts the previous dump back"
+        );
+        assert!(
+            !data.join(".herd-restore-prev.rdb").exists(),
+            "the rollback consumes the safety copy"
         );
         let listed = dispatch_result(&state, "db.list", json!({})).await.unwrap();
         assert_eq!(listed["databases"][0]["status"], "running", "the service runs again");
