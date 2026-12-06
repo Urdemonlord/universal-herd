@@ -423,10 +423,24 @@ fn parse_double_quoted(
                     b'v' => '\u{000B}',
                     _ => {
                         // Not a phpdotenv escape: the backslash
-                        // stays, like the source character.
+                        // stays, like the source character. Copy
+                        // the whole UTF-8 character: `escaped as
+                        // char` would map a multibyte lead byte
+                        // to a Latin-1 code point and split the
+                        // character (the next iteration then
+                        // slices a continuation byte and panics).
+                        // A backslash before a line break still
+                        // ends a physical line, so count it, or
+                        // the caller advances too few lines and
+                        // re-parses the continuation as a new
+                        // entry.
+                        if escaped == b'\n' {
+                            lines += 1;
+                        }
                         value.push('\\');
-                        value.push(escaped as char);
-                        j += 2;
+                        let ch = rest[j + 1..].chars().next().unwrap();
+                        value.push(ch);
+                        j += 1 + ch.len_utf8();
                         continue;
                     }
                 };
@@ -508,10 +522,15 @@ pub struct EnvWriteResult {
 /// target keys. A missing `.env` is an error, not a file to
 /// create: wiring a project without one would invent config
 /// the operator never wrote.
-pub fn apply_env_writes(
+/// Read and validate a `.env` file for the given writes,
+/// without changing it: UTF-8, no NUL, no bare CR, parseable,
+/// no duplicate target key. Shared by `apply_env_writes` and
+/// the pre-write check in `db.wire_env`, so a broken file fails
+/// the wire before any side effect (like creating a database).
+fn read_and_validate_env(
     path: &Path,
     writes: &[(String, String)],
-) -> Result<EnvWriteResult, String> {
+) -> Result<(String, Vec<Part>), String> {
     let bytes = fs::read(path)
         .map_err(|e| format!("no .env file at {}; refusing to create one: {e}", path.display()))?;
     let text = String::from_utf8(bytes)
@@ -533,7 +552,6 @@ pub fn apply_env_writes(
             ));
         }
     }
-    let ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let parts = parse_env(&text)?;
     for (key, _) in writes {
         let count = parts.iter().filter(|p| matches!(p, Part::Entry(e) if e.name == *key)).count();
@@ -544,6 +562,24 @@ pub fn apply_env_writes(
             ));
         }
     }
+    Ok((text, parts))
+}
+
+/// Check a `.env` file can be edited for `writes`, without
+/// changing it. The writer re-validates at write time; this is
+/// only a fail-fast check so the caller can refuse before any
+/// side effect. A concurrent external edit between this check
+/// and the write is still caught by the writer.
+pub(crate) fn validate_env_writes(path: &Path, writes: &[(String, String)]) -> Result<(), String> {
+    read_and_validate_env(path, writes).map(|_| ())
+}
+
+pub fn apply_env_writes(
+    path: &Path,
+    writes: &[(String, String)],
+) -> Result<EnvWriteResult, String> {
+    let (text, parts) = read_and_validate_env(path, writes)?;
+    let ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let mut new_text = String::new();
     let mut written: Vec<String> = Vec::new();
     let mut changed = false;
@@ -723,6 +759,30 @@ mod tests {
     }
 
     #[test]
+    fn validate_env_writes_checks_without_changing_the_file() {
+        let dir = std::env::temp_dir().join(format!("herd-env-test-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".env");
+        // A good file validates and is left byte-for-byte.
+        fs::write(&path, "DB_HOST=old\n").unwrap();
+        let writes = vec![("DB_HOST".to_string(), "127.0.0.1".to_string())];
+        validate_env_writes(&path, &writes).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "DB_HOST=old\n");
+        // A duplicate target key, a missing file, and a bare CR
+        // all fail the check.
+        fs::write(&path, "DB_HOST=one\nDB_HOST=two\n").unwrap();
+        let err = validate_env_writes(&path, &writes).unwrap_err();
+        assert!(err.contains("appears 2 times"), "{err}");
+        fs::write(&path, "DB_HOST=old\rDB_PORT=1\n").unwrap();
+        let err = validate_env_writes(&path, &writes).unwrap_err();
+        assert!(err.contains("bare carriage return"), "{err}");
+        let missing = dir.join("no-such.env");
+        let err = validate_env_writes(&missing, &writes).unwrap_err();
+        assert!(err.contains("no .env file"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn export_prefix_and_bare_key_and_commented_key() {
         let text = "export DB_HOST=old\nDB_PORT\n# DB_PASSWORD=commented-out\n";
         let (after, result) =
@@ -752,6 +812,31 @@ mod tests {
         let (after, result) = apply(text, &[("DB_PASSWORD", "")]).unwrap();
         assert_eq!(after, "DB_PASSWORD=\"\"\nNEXT=1\n");
         assert_eq!(result.keys, vec!["DB_PASSWORD"]);
+    }
+
+    #[test]
+    fn backslash_before_multibyte_char_keeps_the_character() {
+        // A backslash before a multi-byte character is not a
+        // phpdotenv escape: the backslash and the whole
+        // character survive. (The old code mapped the lead byte
+        // to a Latin-1 code point and then sliced a UTF-8
+        // continuation byte, which panics.)
+        let text = "KEY=\"a\\\u{e9}\"\nOTHER=1\n";
+        let (after, result) = apply(text, &[("OTHER", "2")]).unwrap();
+        assert_eq!(after, "KEY=\"a\\\u{e9}\"\nOTHER=2\n");
+        assert_eq!(result.keys, vec!["OTHER"]);
+    }
+
+    #[test]
+    fn backslash_newline_inside_double_quotes_keeps_the_next_entry() {
+        // A backslash before a line break is not a phpdotenv
+        // escape either, but the newline still ends a physical
+        // line: the entry after it must parse as its own entry,
+        // not as a continuation of this one.
+        let text = "KEY=\"a\\\nb\"\nOTHER=1\n";
+        let (after, result) = apply(text, &[("OTHER", "2")]).unwrap();
+        assert_eq!(after, "KEY=\"a\\\nb\"\nOTHER=2\n");
+        assert_eq!(result.keys, vec!["OTHER"]);
     }
 
     #[test]

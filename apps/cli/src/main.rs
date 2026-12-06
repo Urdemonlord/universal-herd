@@ -194,6 +194,7 @@ enum DbCommand {
         /// Service name: `postgres`, `mysql`, or `redis`.
         name: String,
         /// Database name. Omit for Redis.
+        #[arg(long)]
         database: Option<String>,
         /// Output file (resolved to an absolute path).
         file: PathBuf,
@@ -206,6 +207,7 @@ enum DbCommand {
         /// Service name: `postgres`, `mysql`, or `redis`.
         name: String,
         /// Database name. Omit for Redis.
+        #[arg(long)]
         database: Option<String>,
         /// Dump file to replay.
         file: PathBuf,

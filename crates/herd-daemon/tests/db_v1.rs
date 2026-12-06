@@ -553,6 +553,27 @@ async fn db_v1_full_flow_with_fake_postgres() {
         )
         .await;
     assert!(message.contains("no .env file"), "{message}");
+    // A known Laravel project with a broken .env (a duplicate
+    // target key) must fail the wire BEFORE the database is
+    // created: the wire validates the file first, so a failed
+    // wire never leaves an orphan database behind.
+    let broken = parked.join("brokenenv");
+    fs::create_dir_all(&broken).unwrap();
+    fs::write(broken.join("artisan"), "#!/usr/bin/env php\n").unwrap();
+    fs::write(broken.join("composer.json"), r#"{"require": {"laravel/framework": "^12.0"}}"#)
+        .unwrap();
+    fs::write(broken.join(".env"), "DB_HOST=x\nDB_HOST=y\n").unwrap();
+    let message = client
+        .err_message(
+            "db.wire_env",
+            json!({"path": broken, "name": "postgres", "category": "database", "database": "brokendb"}),
+        )
+        .await;
+    assert!(message.contains("appears 2 times"), "{message}");
+    assert!(
+        !data_dir.join("db-brokendb").exists(),
+        "a failed wire on a broken .env must not create the database first"
+    );
     let message = client
         .err_message(
             "db.wire_env",

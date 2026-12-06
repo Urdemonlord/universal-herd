@@ -1118,9 +1118,27 @@ pub fn redis_system_install_hint() -> String {
 /// over the file (Redis docs, "Configuration").
 pub fn redis_conf_content(data_dir: &Path) -> String {
     format!(
-        "{REDIS_CONF_MARKER}\nbind 127.0.0.1 -::1\nprotected-mode yes\nport {REDIS_DEFAULT_PORT}\ndir {}\ndbfilename dump.rdb\nsave 3600 1 300 100 60 10000\nappendonly no\ndaemonize no\n",
-        data_dir.to_string_lossy()
+        "{REDIS_CONF_MARKER}\nbind 127.0.0.1 -::1\nprotected-mode yes\nport {REDIS_DEFAULT_PORT}\ndir \"{}\"\ndbfilename dump.rdb\nsave 3600 1 300 100 60 10000\nappendonly no\ndaemonize no\n",
+        escape_redis_conf_value(&data_dir.to_string_lossy())
     )
+}
+
+/// Escape a value for a double-quoted argument in `redis.conf`:
+/// the config parser splits unquoted arguments on whitespace
+/// (Redis docs, "Configuration": strings containing spaces use
+/// double quotes), so a data dir under a path with spaces (the
+/// default macOS data dir sits under "Application Support")
+/// would split the `dir` directive and the server would fail
+/// to start. Only `\` and `"` need escaping inside the quotes.
+fn escape_redis_conf_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch == '\\' || ch == '"' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Write the Herd `redis.conf` into a fresh data dir. Never
@@ -1170,7 +1188,14 @@ pub fn install_redis_system(config_dir: &Path) -> Result<DbInstalled, String> {
     if !reused_data_dir {
         fs::create_dir_all(&data_dir)
             .map_err(|e| format!("failed to create {}: {e}", data_dir.display()))?;
-        write_redis_conf(&data_dir)?;
+        if let Err(error) = write_redis_conf(&data_dir) {
+            // A failed conf write leaves an empty data dir, and
+            // the next install refuses a dir without the Herd
+            // marker: remove what was just created so the next
+            // install can try again.
+            let _ = fs::remove_dir_all(&data_dir);
+            return Err(error);
+        }
     }
     Ok(DbInstalled {
         name: "redis".to_string(),
@@ -1724,14 +1749,40 @@ fn redis_lastsave(bin_dir: &Path, port: u16) -> Result<u64, String> {
     out.parse::<u64>().map_err(|_| format!("redis-cli LASTSAVE printed unparsable output: {out:?}"))
 }
 
+/// Unix time in seconds, for the BGSAVE boundary wait below.
+/// The clock is the server's own (loopback), so it agrees with
+/// `LASTSAVE`; a pre-epoch clock reads as 0 and the wait is
+/// skipped by its cap.
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Wait out the rest of the second `before` falls in.
+/// `LASTSAVE` is second-granular: a save that completes in the
+/// same second as `before` leaves it unchanged, so the poll in
+/// `redis_backup` would never see it advance and would wait
+/// the full 60 s cap. Waiting (at most ~1 s, capped at 2 s)
+/// before issuing BGSAVE means the new save must land in a
+/// later second.
+fn wait_for_next_second(before: u64) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while unix_now_secs() <= before && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Back up a Redis instance (design doc Q7): `BGSAVE`, wait
 /// until `LASTSAVE` advances past the pre-BGSAVE value, then
 /// copy `dump.rdb` to the target (temp + `finalize_backup`, the
 /// exclusive no-overwrite finalize). The target must not already exist; the parent dir
-/// must exist. `LASTSAVE` is second-granular, so a BGSAVE that
-/// lands in the same second as the previous save is invisible
-/// to the poll: the 60 s cap then fails clearly with no partial
-/// file, instead of copying a stale `dump.rdb`.
+/// must exist. The second-granularity of `LASTSAVE` is handled
+/// by waiting out the rest of `before`'s second before issuing
+/// BGSAVE (see `wait_for_next_second`); without it a BGSAVE
+/// that lands in the same second as the previous save is
+/// invisible to the poll.
 pub fn redis_backup(bin_dir: &Path, data_dir: &Path, port: u16, file: &Path) -> Result<(), String> {
     if file.exists() {
         return Err(format!("backup target {} already exists; remove it first", file.display()));
@@ -1743,6 +1794,7 @@ pub fn redis_backup(bin_dir: &Path, data_dir: &Path, port: u16, file: &Path) -> 
         return Err(format!("backup directory {} does not exist", parent.display()));
     }
     let before = redis_lastsave(bin_dir, port)?;
+    wait_for_next_second(before);
     let bgsave = run_redis_cli(bin_dir, port, &["BGSAVE"])?;
     if !bgsave.contains("Background saving started") {
         return Err(format!("redis-cli BGSAVE did not start a background save: {bgsave:?}"));
@@ -2656,7 +2708,10 @@ DROP DATABASE appdb; --",
     /// Serializes the unit tests that set
     /// `HERD_TEST_REDIS_BIN_DIR`: the variable is process-global,
     /// so two such tests running in parallel would see each
-    /// other's shims. Held for the whole test body.
+    /// other's shims. Held for the whole test body. Unix-only:
+    /// both users are `#[cfg(unix)]` tests, and without the gate
+    /// the static is dead code on Windows (clippy `-D warnings`).
+    #[cfg(unix)]
     static REDIS_TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[cfg(unix)]
@@ -2698,10 +2753,20 @@ DROP DATABASE appdb; --",
         assert!(conf.contains("bind 127.0.0.1 -::1"));
         assert!(conf.contains("protected-mode yes"));
         assert!(conf.contains("port 6379"));
-        assert!(conf.contains("dir /cfg/databases/data/redis"));
+        assert!(conf.contains("dir \"/cfg/databases/data/redis\""));
         assert!(conf.contains("dbfilename dump.rdb"));
         assert!(conf.contains("appendonly no"));
         assert!(conf.contains("daemonize no"));
+        // A path with spaces must be quoted (Redis docs,
+        // "Redis configuration": strings containing spaces as
+        // arguments use double quotes); unquoted it splits the
+        // `dir` directive and the server fails to start. The
+        // default macOS data dir sits under "Application
+        // Support", so this is the common case there, not an
+        // edge case.
+        let spaced = Path::new("/cfg/with space/redis");
+        let conf = redis_conf_content(spaced);
+        assert!(conf.contains("dir \"/cfg/with space/redis\""), "{conf}");
     }
 
     #[test]
@@ -2839,6 +2904,34 @@ DROP DATABASE appdb; --",
 
     #[test]
     #[cfg(unix)]
+    fn install_redis_system_refuses_a_data_dir_without_herd_conf() {
+        // A data dir that exists without the Herd marker is
+        // refused, not reused: this is the state a failed
+        // install leaves behind when the conf write fails
+        // (an empty dir), and the next install must not start
+        // a server over it.
+        let _lock = REDIS_TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        let bin = base.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        write_redis_shim(
+            &bin,
+            "redis-server",
+            "#!/bin/sh\necho 'Redis server v=7.2.0 sha=00000000:0 malloc=libc bits=64'\n",
+        );
+        write_redis_shim(&bin, "redis-cli", "#!/bin/sh\nexit 0\n");
+        unsafe { std::env::set_var("HERD_TEST_REDIS_BIN_DIR", &bin) };
+        let config = base.join("config");
+        let data_dir = config.join("databases").join("data").join("redis");
+        fs::create_dir_all(&data_dir).unwrap();
+        let err = install_redis_system(&config).unwrap_err();
+        assert!(err.contains("already exists and has no Herd redis.conf"), "{err}");
+        unsafe { std::env::remove_var("HERD_TEST_REDIS_BIN_DIR") };
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn redis_system_candidates_test_override_is_first() {
         let _lock = REDIS_TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
@@ -2921,6 +3014,47 @@ DROP DATABASE appdb; --",
             .filter(|name| name.starts_with(".herd-backup-"))
             .collect();
         assert!(leftovers.is_empty(), "failed backup left temp files behind: {leftovers:?}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn redis_backup_succeeds_when_bgsave_lands_in_the_same_second() {
+        // LASTSAVE is second-granular: a BGSAVE that completes
+        // in the same second as the previous save leaves
+        // LASTSAVE unchanged, so the poll never sees it advance
+        // and the backup fails after the 60 s cap. The fake
+        // models a real server: LASTSAVE is the timestamp of
+        // the last completed save, seeded to the current
+        // second, and BGSAVE stamps the save with the wall
+        // clock at completion.
+        let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        let bin = base.join("bin");
+        let data = base.join("data");
+        let state = base.join("state");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap();
+        fs::write(state.join("lastsave"), now.to_string()).unwrap();
+        let body = format!(
+            "#!/bin/sh\nSTATE=\"{}\"\nDATA=\"{}\"\nCMD=\"\"\nfor a in \"$@\"; do CMD=\"$a\"; done\ncase \"$CMD\" in\n  LASTSAVE) cat \"$STATE/lastsave\" 2>/dev/null || echo 0;;\n  BGSAVE) date +%s > \"$STATE/lastsave\"; printf 'REDIS0012fake-rdb' > \"$DATA/dump.rdb\"; echo \"Background saving started\";;\n  ping) echo PONG;;\n  *) echo \"unexpected redis-cli command: $CMD\" >&2; exit 1;;\nesac\n",
+            state.display(),
+            data.display()
+        );
+        write_redis_shim(&bin, "redis-cli", &body);
+        let start = std::time::Instant::now();
+        let target = base.join("dump.rdb");
+        redis_backup(&bin, &data, 6379, &target).unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "backup took {:?}; the same-second poll must not wait out the 60 s cap",
+            start.elapsed()
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "REDIS0012fake-rdb");
         let _ = fs::remove_dir_all(&base);
     }
 

@@ -4270,45 +4270,14 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     return internal_error(request.id, format!("scope check task failed: {error}"));
                 }
             }
-            // Auto-create the database first when the service
-            // runs and the caller named one: wiring then points
-            // at a database that exists. An already-existing
-            // database is fine; any other create error fails
-            // the wire (a .env pointing at a database that
-            // cannot be created would be a lie). No auto-install
-            // and no auto-start: a stopped service is wired
-            // anyway, and the result says so.
-            if category == "database"
-                && running
-                && let Some(database) = &database
-            {
-                let bin_dir = db_tools_dir(&service.source, &PathBuf::from(&service.binary_dir));
-                let port = service.port;
-                let db_type_for_task = service.db_type.clone();
-                let database_for_task = database.clone();
-                let created = tokio::task::spawn_blocking(move || {
-                    db_create(&db_type_for_task, &bin_dir, port, &database_for_task)
-                })
-                .await;
-                match created {
-                    Ok(Ok(())) => {}
-                    Ok(Err(message)) => {
-                        let lower = message.to_lowercase();
-                        if !lower.contains("already exists") && !lower.contains("database exists") {
-                            return internal_error(request.id, message);
-                        }
-                    }
-                    Err(error) => {
-                        return internal_error(request.id, format!("create task failed: {error}"));
-                    }
-                }
-            }
             // Keys come from `connection_info`, except
             // DB_DATABASE: `connection_info` defaults it to
             // `postgres` (or empty for MySQL) when the caller
             // did not name a database, and writing that default
             // would wipe the user's own setting. The database
             // key is written only when the caller specified one.
+            // The writes are built before the auto-create below
+            // so the `.env` can be validated first.
             let info = match connection_info(&service.db_type, service.port, None) {
                 Ok(info) => info,
                 Err(message) => return invalid_params(request.id, message),
@@ -4343,9 +4312,68 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             {
                 writes.push(("DB_DATABASE".to_string(), database.clone()));
             }
+            // Validate the `.env` file before any side effect:
+            // a missing file, a duplicate target key, or a
+            // malformed file fails the wire here, before the
+            // auto-create below can leave an orphan database
+            // behind. The writer re-validates at write time, so
+            // a concurrent edit in between is still caught.
+            // (The scope check already ran above, before the
+            // auto-create.)
+            let path_for_task = path.clone();
+            let writes_for_task = writes.clone();
+            let validated = tokio::task::spawn_blocking(move || {
+                env::validate_env_writes(&path_for_task.join(".env"), &writes_for_task)
+            })
+            .await;
+            match validated {
+                Ok(Ok(())) => {}
+                Ok(Err(message)) => return invalid_params(request.id, message),
+                Err(error) => {
+                    return internal_error(
+                        request.id,
+                        format!("wire validation task failed: {error}"),
+                    );
+                }
+            }
+            // Auto-create the database first when the service
+            // runs and the caller named one: wiring then points
+            // at a database that exists. An already-existing
+            // database is fine; any other create error fails
+            // the wire (a .env pointing at a database that
+            // cannot be created would be a lie). No auto-install
+            // and no auto-start: a stopped service is wired
+            // anyway, and the result says so.
+            if category == "database"
+                && running
+                && let Some(database) = &database
+            {
+                let bin_dir = db_tools_dir(&service.source, &PathBuf::from(&service.binary_dir));
+                let port = service.port;
+                let db_type_for_task = service.db_type.clone();
+                let database_for_task = database.clone();
+                let created = tokio::task::spawn_blocking(move || {
+                    db_create(&db_type_for_task, &bin_dir, port, &database_for_task)
+                })
+                .await;
+                match created {
+                    Ok(Ok(())) => {}
+                    Ok(Err(message)) => {
+                        let lower = message.to_lowercase();
+                        if !lower.contains("already exists") && !lower.contains("database exists") {
+                            return internal_error(request.id, message);
+                        }
+                    }
+                    Err(error) => {
+                        return internal_error(request.id, format!("create task failed: {error}"));
+                    }
+                }
+            }
             // The file edit runs on a blocking thread: it
-            // does file I/O. (The scope check already ran
-            // above, before the auto-create.)
+            // does file I/O. The `.env` was already validated
+            // above, so a failure here is the write itself
+            // (backup, temp file, rename) or a concurrent edit:
+            // server-side, not bad caller input.
             let path_for_task = path.clone();
             let edited = tokio::task::spawn_blocking(move || {
                 env::apply_env_writes(&path_for_task.join(".env"), &writes)
@@ -4353,7 +4381,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             .await;
             let result = match edited {
                 Ok(Ok(result)) => result,
-                Ok(Err(message)) => return invalid_params(request.id, message),
+                Ok(Err(message)) => return internal_error(request.id, message),
                 Err(error) => {
                     return internal_error(request.id, format!("wire task failed: {error}"));
                 }
