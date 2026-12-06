@@ -21,7 +21,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -331,12 +331,27 @@ fn run_version(spec: &RuntimeSpec, binary: &Path) -> Result<String, VersionProbe
 pub const DRAIN_CAP_BYTES: usize = 64 * 1024;
 
 /// Bound for the drain channel in `run_child_with_timeout`: the drain
-/// sends at most 8 data chunks of 8 KiB (DRAIN_CAP_BYTES) before it
-/// switches to zero-length probes, so 32 always fits the data even
-/// when the collector never reads, and the probes use `try_send`
-/// (a full channel is skipped, a dropped receiver ends the drain)
-/// instead of blocking forever on a flooding writer.
+/// coalesces reads into full 8 KiB chunks before sending (see
+/// `drain_pipe`), so data sends are at most 8 full chunks of 8 KiB
+/// (DRAIN_CAP_BYTES) plus one EOF flush, and 32 always fits the data
+/// even when the collector never reads. Past the cap the drain sends
+/// only zero-length probes with `try_send` (a full channel is skipped,
+/// a dropped receiver ends the drain) instead of blocking forever on
+/// a flooding writer.
+///
+/// Idle flushes (R1) add at most `DRAIN_IDLE_FLUSH_LIMIT` small
+/// partial chunks on top: 23 + 8 full + 1 EOF flush is exactly the
+/// 32 slots, so a blocking send still never faces a full channel.
+/// The rescue take in `collect_drain` (R2) bypasses the channel
+/// entirely, so it adds no slot to this count.
 pub(crate) const DRAIN_CHANNEL_BOUND: usize = 32;
+
+/// How many partial chunks the drain may flush while the writer is
+/// idle (R1). The reserve is the 8 full chunks plus the one EOF
+/// flush that are sent with blocking sends: once the idle flushes
+/// reach this limit, later partials stay staged instead of taking
+/// a slot a blocking send may need (F8).
+const DRAIN_IDLE_FLUSH_LIMIT: usize = DRAIN_CHANNEL_BOUND - 9;
 
 /// Drain one pipe on a worker thread, sending each chunk as it
 /// arrives, so the parent can use output even when a helper that
@@ -356,19 +371,73 @@ pub(crate) const DRAIN_CHANNEL_BOUND: usize = 32;
 /// that would block (Unix non-blocking pipes, see
 /// `run_version_child`) sleeps briefly and re-checks the flag
 /// instead of spinning.
+///
+/// Reads are coalesced into full 8 KiB chunks before sending: a pipe
+/// read returns whatever is available, often a few bytes, and sending
+/// each short read as its own chunk with a blocking send would fill
+/// the 32-slot channel after 32 short reads while the collector is
+/// not reading yet, stalling the drain and the child behind it until
+/// the deadline kills it as a false timeout (F8). At most 8 full
+/// chunks plus one EOF flush are ever sent, so the blocking sends
+/// below cannot fill the channel.
+///
+/// While the writer is idle (a read would block), the partial chunk
+/// staged so far is flushed with `try_send` instead of waiting for
+/// EOF (R1): a child that printed its version and exited while a
+/// helper holds the pipe open never produces EOF, so without this
+/// the staged bytes would be dropped when the grace expires and
+/// the collector cancels the drain. The flush is capped at
+/// `DRAIN_IDLE_FLUSH_LIMIT` partials, keeping the 9 slots a
+/// blocking send may still need in reserve, and a full channel
+/// keeps the partial staged for the next idle gap instead of
+/// losing it. On Windows the pipe read blocks (no non-blocking
+/// mode: the crate has no Windows API dependency), so this arm
+/// never fires there; the drain still never hangs, because
+/// `collect_drain` bounds the wait with its grace.
+///
+/// The staging buffer is shared with the collector (R2): when the
+/// grace expires without EOF, `collect_drain` takes whatever is
+/// still staged, so a partial chunk is not lost on any platform,
+/// including the non-Unix case above (the same limitation shape as
+/// the non-Unix `kill_child_tree`, C14, but the kill itself is
+/// untouched). Only bytes the drain reads after that take, past
+/// the grace deadline, can still be lost. The lock is never held
+/// across a send, so the collector can always take the remainder.
 pub(crate) fn drain_pipe<R: io::Read + Send + 'static>(
     mut pipe: R,
     tx: mpsc::SyncSender<Vec<u8>>,
     cancel: Arc<AtomicBool>,
+    staged: Arc<Mutex<Vec<u8>>>,
 ) {
     let mut buf = [0u8; 8192];
     let mut kept: usize = 0;
+    let mut flushed: usize = 0;
     loop {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
         match pipe.read(&mut buf) {
-            Ok(0) => break,
+            Ok(0) => {
+                // EOF: flush the pending partial chunk, if any.
+                // At most one flush, and at most 8 full chunks
+                // went before it, so this blocking send cannot
+                // fill the 32-slot channel. Take the chunk out
+                // of the shared staging buffer first: the lock
+                // is never held across the blocking send, so the
+                // collector can still take the remainder after
+                // the grace loop.
+                let chunk = {
+                    let mut staged = staged.lock().unwrap_or_else(|error| error.into_inner());
+                    let take = (DRAIN_CAP_BYTES - kept).min(staged.len());
+                    let chunk = staged[..take].to_vec();
+                    staged.clear();
+                    chunk
+                };
+                if !chunk.is_empty() && tx.send(chunk).is_err() {
+                    break;
+                }
+                break;
+            }
             Ok(n) => {
                 // Past the cap, keep draining but send nothing:
                 // the pipe must stay drained so the writer is
@@ -392,13 +461,65 @@ pub(crate) fn drain_pipe<R: io::Read + Send + 'static>(
                     }
                     continue;
                 }
-                let take = (DRAIN_CAP_BYTES - kept).min(n);
-                kept += take;
-                if tx.send(buf[..take].to_vec()).is_err() {
-                    break;
+                // Feed the read into the staging buffer, sending
+                // full 8 KiB chunks as they complete. A read holds
+                // at most 8 KiB, so the buffer fills at most once
+                // per read; the chunk that crosses the cap is
+                // truncated to it and the rest is post-cap data,
+                // discarded like the reads above.
+                let mut rest = &buf[..n];
+                while !rest.is_empty() {
+                    // Append under the lock, and take a full
+                    // chunk out before sending it: the lock is
+                    // never held across the blocking send below.
+                    let full = {
+                        let mut staged = staged.lock().unwrap_or_else(|error| error.into_inner());
+                        let room = 8192 - staged.len();
+                        let take_in = rest.len().min(room);
+                        staged.extend_from_slice(&rest[..take_in]);
+                        rest = &rest[take_in..];
+                        if staged.len() == 8192 {
+                            let take_out = (DRAIN_CAP_BYTES - kept).min(staged.len());
+                            let chunk = staged[..take_out].to_vec();
+                            staged.clear();
+                            Some((take_out, chunk))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((take_out, chunk)) = full {
+                        kept += take_out;
+                        if take_out > 0 && tx.send(chunk).is_err() {
+                            return;
+                        }
+                    }
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                // The writer is idle right now: flush what it has
+                // produced so far (R1, see the doc comment). The
+                // bytes are already read; holding them until EOF
+                // loses them when no EOF ever comes. `try_send`,
+                // never a blocking send, so the drain cannot stall
+                // here; a full channel keeps the partial staged
+                // for the next idle gap instead of dropping it.
+                if flushed < DRAIN_IDLE_FLUSH_LIMIT {
+                    let chunk = {
+                        let mut staged = staged.lock().unwrap_or_else(|error| error.into_inner());
+                        if staged.is_empty() { None } else { Some(std::mem::take(&mut *staged)) }
+                    };
+                    if let Some(chunk) = chunk {
+                        match tx.try_send(chunk) {
+                            Ok(()) => flushed += 1,
+                            Err(mpsc::TrySendError::Full(chunk)) => {
+                                let mut staged =
+                                    staged.lock().unwrap_or_else(|error| error.into_inner());
+                                *staged = chunk;
+                            }
+                            Err(mpsc::TrySendError::Disconnected(_)) => break,
+                        }
+                    }
+                }
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(_) => break,
@@ -414,13 +535,27 @@ pub(crate) fn drain_pipe<R: io::Read + Send + 'static>(
 /// Sets `cancel` on every return, so the drain thread stops even
 /// when it is past the output cap and would otherwise never send
 /// (and therefore never observe the dropped receiver).
+///
+/// After the loop, takes the drain's staged remainder from the
+/// shared staging buffer (R2): a partial chunk the drain read but
+/// never sent (no EOF before the grace deadline, no idle gap on
+/// non-Unix, a read error) is appended here instead of being
+/// dropped with the drain thread. The take is capped the same way
+/// the channel data is, so `out` never passes `DRAIN_CAP_BYTES`.
 pub(crate) fn collect_drain(
     rx: mpsc::Receiver<Vec<u8>>,
     grace: Duration,
     cancel: &AtomicBool,
+    staged: &Arc<Mutex<Vec<u8>>>,
 ) -> Vec<u8> {
-    let out = collect_drain_inner(rx, grace);
+    let mut out = collect_drain_inner(rx, grace);
     cancel.store(true, Ordering::Relaxed);
+    {
+        let mut staged = staged.lock().unwrap_or_else(|error| error.into_inner());
+        let take = (DRAIN_CAP_BYTES - out.len()).min(staged.len());
+        out.extend_from_slice(&staged[..take]);
+        staged.clear();
+    }
     out
 }
 
@@ -561,17 +696,24 @@ pub(crate) fn run_child_with_timeout(
     let (stderr_tx, stderr_rx) = mpsc::sync_channel(DRAIN_CHANNEL_BOUND);
     let stdout_cancel = Arc::new(AtomicBool::new(false));
     let stderr_cancel = Arc::new(AtomicBool::new(false));
+    // One staging buffer per pipe, shared with the drain thread:
+    // `collect_drain` takes the remainder after the grace loop
+    // (R2), so a partial chunk is not lost when no EOF ever comes.
+    let stdout_staged = Arc::new(Mutex::new(Vec::new()));
+    let stderr_staged = Arc::new(Mutex::new(Vec::new()));
     if let Some(stdout) = child.stdout.take() {
         #[cfg(unix)]
         set_pipe_nonblocking(&stdout);
         let cancel = Arc::clone(&stdout_cancel);
-        std::thread::spawn(move || drain_pipe(stdout, stdout_tx, cancel));
+        let staged = Arc::clone(&stdout_staged);
+        std::thread::spawn(move || drain_pipe(stdout, stdout_tx, cancel, staged));
     }
     if let Some(stderr) = child.stderr.take() {
         #[cfg(unix)]
         set_pipe_nonblocking(&stderr);
         let cancel = Arc::clone(&stderr_cancel);
-        std::thread::spawn(move || drain_pipe(stderr, stderr_tx, cancel));
+        let staged = Arc::clone(&stderr_staged);
+        std::thread::spawn(move || drain_pipe(stderr, stderr_tx, cancel, staged));
     }
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
@@ -592,8 +734,8 @@ pub(crate) fn run_child_with_timeout(
     // platforms the grace in `collect_drain` bounds the wait. (On
     // timeout the group is already dead, so this is a no-op.)
     kill_child_tree(&mut child);
-    let stdout = collect_drain(stdout_rx, Duration::from_secs(1), &stdout_cancel);
-    let stderr = collect_drain(stderr_rx, Duration::from_secs(1), &stderr_cancel);
+    let stdout = collect_drain(stdout_rx, Duration::from_secs(1), &stdout_cancel, &stdout_staged);
+    let stderr = collect_drain(stderr_rx, Duration::from_secs(1), &stderr_cancel, &stderr_staged);
     match status {
         Some(status) => Ok(std::process::Output { status, stdout, stderr }),
         None => Err(io::Error::new(io::ErrorKind::TimedOut, "command timed out")),
@@ -1492,7 +1634,8 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         tx.send(vec![b'x'; 8]).unwrap();
         let cancel = AtomicBool::new(false);
-        let out = collect_drain(rx, Duration::from_millis(0), &cancel);
+        let staged = Arc::new(Mutex::new(Vec::new()));
+        let out = collect_drain(rx, Duration::from_millis(0), &cancel, &staged);
         assert!(out.is_empty(), "collect_drain ignored a zero deadline: kept {} bytes", out.len());
         assert!(cancel.load(Ordering::Relaxed), "collect_drain must set the cancel flag");
     }
@@ -1519,7 +1662,8 @@ mod tests {
         });
         let start = std::time::Instant::now();
         let cancel = AtomicBool::new(false);
-        let out = collect_drain(rx, Duration::from_millis(200), &cancel);
+        let staged = Arc::new(Mutex::new(Vec::new()));
+        let out = collect_drain(rx, Duration::from_millis(200), &cancel, &staged);
         let elapsed = start.elapsed();
         assert!(
             out.len() <= DRAIN_CAP_BYTES,
@@ -1680,6 +1824,41 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(gone, "grandchild {pid} survived the probe");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn version_probe_returns_despite_detached_helper_holding_stdout() {
+        // R1 (PR #38 review): the grandchild test above covers a
+        // helper in the child's process group, which the group
+        // kill ends (EOF follows, the drain flushes). A helper
+        // that escapes the group with `setsid` survives the kill,
+        // so the pipe never reaches EOF and the version text the
+        // child already printed sits in the drain's staging
+        // buffer. The drain must flush partial output while the
+        // writer is idle, before the 1 s grace expires, or the
+        // probe reports no version.
+        use std::os::unix::fs::PermissionsExt;
+        let guard = TempDirGuard::new("herd-runtime-test-detached");
+        let dir = guard.path();
+        let script = dir.join("wrapper");
+        // No redirection on the setsid sleep: it must inherit
+        // the pipe, or there is no held-open stdout to test.
+        // The sleep outlives the probe by design (it is outside
+        // the killed group) and exits on its own after 10 s, so
+        // the test does not assert it is gone.
+        fs::write(&script, "#!/bin/sh\nsetsid sleep 10 &\necho v1.2.3\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let spec = RuntimeSpec {
+            name: "wrap",
+            display: "Wrap",
+            binary: "wrapper",
+            version_args: &["--version"],
+        };
+        let start = std::time::Instant::now();
+        assert_eq!(run_version(&spec, &script).as_deref(), Ok("1.2.3"));
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_secs(10), "probe took {elapsed:?}");
     }
 
     #[test]
@@ -2066,7 +2245,9 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(DRAIN_CHANNEL_BOUND);
         let cancel = Arc::new(AtomicBool::new(false));
         let drain_cancel = Arc::clone(&cancel);
-        let handle = std::thread::spawn(move || drain_pipe(FloodReader, tx, drain_cancel));
+        let handle = std::thread::spawn(move || {
+            drain_pipe(FloodReader, tx, drain_cancel, Arc::new(Mutex::new(Vec::new())))
+        });
         // Let the drain pass the cap first: it must be in the
         // discard branch when the receiver goes away.
         std::thread::sleep(Duration::from_millis(200));
@@ -2086,7 +2267,9 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(DRAIN_CHANNEL_BOUND);
         let cancel = Arc::new(AtomicBool::new(false));
         let drain_cancel = Arc::clone(&cancel);
-        let handle = std::thread::spawn(move || drain_pipe(FloodReader, tx, drain_cancel));
+        let handle = std::thread::spawn(move || {
+            drain_pipe(FloodReader, tx, drain_cancel, Arc::new(Mutex::new(Vec::new())))
+        });
         std::thread::sleep(Duration::from_millis(200));
         cancel.store(true, Ordering::Relaxed);
         assert!(
@@ -2109,7 +2292,9 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(DRAIN_CHANNEL_BOUND);
         let cancel = Arc::new(AtomicBool::new(false));
         let drain_cancel = Arc::clone(&cancel);
-        let handle = std::thread::spawn(move || drain_pipe(FloodReader, tx, drain_cancel));
+        let handle = std::thread::spawn(move || {
+            drain_pipe(FloodReader, tx, drain_cancel, Arc::new(Mutex::new(Vec::new())))
+        });
         std::thread::sleep(Duration::from_millis(200));
         cancel.store(true, Ordering::Relaxed);
         assert!(
@@ -2120,6 +2305,188 @@ mod tests {
         assert!(
             queued <= DRAIN_CHANNEL_BOUND,
             "drain queued {queued} chunks past the cap, bound is {DRAIN_CHANNEL_BOUND}"
+        );
+    }
+
+    /// A chatty writer: a few bytes per read, forever. A real pipe
+    /// read returns whatever is available, often one short line.
+    struct ShortReader;
+
+    impl io::Read for ShortReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = buf.len().min(7);
+            buf[..n].fill(b'x');
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn drain_pipe_coalesces_short_reads_and_never_blocks_on_a_bounded_channel() {
+        // F8: reads below the 8 KiB buffer used to be sent one chunk
+        // each with a blocking send, so 33 short reads filled the
+        // 32-slot channel while the collector was not reading yet,
+        // and the drain stalled forever. With coalescing, sends
+        // happen only for full 8 KiB chunks plus one EOF flush, so
+        // the queue stays bounded and the drain always observes
+        // cancel.
+        let (tx, rx) = mpsc::sync_channel(DRAIN_CHANNEL_BOUND);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let drain_cancel = Arc::clone(&cancel);
+        let handle = std::thread::spawn(move || {
+            drain_pipe(ShortReader, tx, drain_cancel, Arc::new(Mutex::new(Vec::new())))
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        cancel.store(true, Ordering::Relaxed);
+        assert!(
+            thread_finishes(handle, Duration::from_secs(2)),
+            "drain thread blocked on a full bounded channel on short reads"
+        );
+        let queued = rx.try_iter().count();
+        assert!(
+            queued <= DRAIN_CHANNEL_BOUND,
+            "drain queued {queued} chunks on short reads, bound is {DRAIN_CHANNEL_BOUND}"
+        );
+    }
+
+    /// A writer that idles between short writes, then floods: a
+    /// version command that prints a line, pauses, prints more,
+    /// then dumps a long tail. The idle gaps surface as
+    /// WouldBlock, so the drain flushes a small partial chunk on
+    /// each one; the flood then fills a full 8 KiB chunk, which
+    /// the drain sends with a blocking send.
+    struct BurstyFloodReader {
+        reads: usize,
+    }
+
+    impl io::Read for BurstyFloodReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            // Phase 1 (first 120 reads): one short write, then an
+            // idle gap. 60 gaps is far past the 23-chunk reserve
+            // for idle flushes: without the reserve the 32-slot
+            // channel fills with small chunks and the full-chunk
+            // send in phase 2 stalls on it.
+            if self.reads <= 120 && self.reads.is_multiple_of(2) {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "idle"));
+            }
+            // Phase 2: flood without gaps.
+            let n = buf.len().min(7);
+            buf[..n].fill(b'x');
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn drain_pipe_flushes_idle_partials_without_growing_past_the_bound() {
+        // R1: the WouldBlock flush must not reopen the F8 hole.
+        // The drain stops flushing idle partials once the reserve
+        // for full chunks + the EOF flush is reached, so a bursty
+        // idle writer cannot fill the channel with small chunks
+        // and stall a later full-chunk send; the drain still
+        // observes cancel and the queue stays bounded.
+        let (tx, rx) = mpsc::sync_channel(DRAIN_CHANNEL_BOUND);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let drain_cancel = Arc::clone(&cancel);
+        let handle = std::thread::spawn(move || {
+            drain_pipe(
+                BurstyFloodReader { reads: 0 },
+                tx,
+                drain_cancel,
+                Arc::new(Mutex::new(Vec::new())),
+            )
+        });
+        // Phase 1 needs 60 x 10 ms WouldBlock sleeps; give it
+        // room, then cancel and require a prompt exit.
+        std::thread::sleep(Duration::from_millis(1500));
+        cancel.store(true, Ordering::Relaxed);
+        assert!(
+            thread_finishes(handle, Duration::from_secs(2)),
+            "drain thread blocked on a full bounded channel on bursty idle reads"
+        );
+        let queued: Vec<Vec<u8>> = rx.try_iter().collect();
+        assert!(
+            queued.len() <= DRAIN_CHANNEL_BOUND,
+            "drain queued {} chunks on bursty idle reads, bound is {DRAIN_CHANNEL_BOUND}",
+            queued.len()
+        );
+        // The count alone cannot prove the flushes landed: past
+        // the cap the drain also queues zero-length probes, so a
+        // drain that never flushed still shows 32 chunks. The
+        // bytes prove it: without idle flushes the queue holds
+        // exactly the 8 full chunks (DRAIN_CAP_BYTES, probes are
+        // empty); with them it holds the cap plus the 23 small
+        // partials (23 x 7 bytes) that arrived before the flood.
+        let bytes: usize = queued.iter().map(|chunk| chunk.len()).sum();
+        assert!(
+            bytes > DRAIN_CAP_BYTES,
+            "drain queued only {bytes} bytes on bursty idle reads: the idle flushes did not land"
+        );
+    }
+
+    /// A helper that prints one partial line and then holds the
+    /// pipe open without EOF and without ever going idle: on
+    /// non-Unix the pipe read blocks, so the WouldBlock idle
+    /// flush never fires and the drain sits in `read` when the
+    /// grace expires.
+    struct BlockingReader {
+        data: Vec<u8>,
+        pos: usize,
+        read_done: Arc<AtomicBool>,
+        release: Arc<AtomicBool>,
+    }
+
+    impl io::Read for BlockingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos < self.data.len() {
+                let n = (self.data.len() - self.pos).min(buf.len());
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                self.read_done.store(true, Ordering::Relaxed);
+                return Ok(n);
+            }
+            // No EOF, no WouldBlock: park until the test releases
+            // us, then report EOF so the drain can exit.
+            while !self.release.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn collect_drain_recovers_staged_partial_when_grace_expires_without_eof() {
+        // R2-3/R2-4: a partial chunk the drain already read must
+        // not be lost when the grace expires without EOF. On the
+        // old code the drain drops `staged` on the cancel-break,
+        // so this returns empty; after the fix the collector takes
+        // the staged remainder.
+        let data = b"herd 1.2.3\n".to_vec();
+        let read_done = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let reader = BlockingReader {
+            data: data.clone(),
+            pos: 0,
+            read_done: Arc::clone(&read_done),
+            release: Arc::clone(&release),
+        };
+        let (tx, rx) = mpsc::sync_channel(DRAIN_CHANNEL_BOUND);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let drain_cancel = Arc::clone(&cancel);
+        let staged = Arc::new(Mutex::new(Vec::new()));
+        let drain_staged = Arc::clone(&staged);
+        let handle = std::thread::spawn(move || drain_pipe(reader, tx, drain_cancel, drain_staged));
+        // Wait until the drain has read (and staged) the partial.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !read_done.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(read_done.load(Ordering::Relaxed), "drain never read the partial chunk");
+        let out = collect_drain(rx, Duration::from_millis(100), &cancel, &staged);
+        release.store(true, Ordering::Relaxed);
+        assert_eq!(out, data, "staged partial lost when grace expired without EOF");
+        assert!(
+            thread_finishes(handle, Duration::from_secs(2)),
+            "drain thread stuck after release"
         );
     }
 

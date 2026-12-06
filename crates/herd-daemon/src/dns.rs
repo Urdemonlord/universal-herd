@@ -53,7 +53,7 @@ use hickory_server::{
 use serde_json::{Value, json};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs},
-    sync::{Arc, atomic::AtomicBool, mpsc},
+    sync::{Arc, Mutex, atomic::AtomicBool, mpsc},
     time::{Duration, SystemTime},
 };
 use tokio::{
@@ -614,17 +614,24 @@ fn run_command_with_timeout(
     let (stderr_tx, stderr_rx) = mpsc::sync_channel(DRAIN_CHANNEL_BOUND);
     let stdout_cancel = Arc::new(AtomicBool::new(false));
     let stderr_cancel = Arc::new(AtomicBool::new(false));
+    // One staging buffer per pipe, shared with the drain thread:
+    // `collect_drain` takes the remainder after the grace loop
+    // (R2), so a partial chunk is not lost when no EOF ever comes.
+    let stdout_staged = Arc::new(Mutex::new(Vec::new()));
+    let stderr_staged = Arc::new(Mutex::new(Vec::new()));
     if let Some(stdout) = child.stdout.take() {
         #[cfg(unix)]
         crate::runtimes::set_pipe_nonblocking(&stdout);
         let cancel = Arc::clone(&stdout_cancel);
-        std::thread::spawn(move || drain_pipe(stdout, stdout_tx, cancel));
+        let staged = Arc::clone(&stdout_staged);
+        std::thread::spawn(move || drain_pipe(stdout, stdout_tx, cancel, staged));
     }
     if let Some(stderr) = child.stderr.take() {
         #[cfg(unix)]
         crate::runtimes::set_pipe_nonblocking(&stderr);
         let cancel = Arc::clone(&stderr_cancel);
-        std::thread::spawn(move || drain_pipe(stderr, stderr_tx, cancel));
+        let staged = Arc::clone(&stderr_staged);
+        std::thread::spawn(move || drain_pipe(stderr, stderr_tx, cancel, staged));
     }
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
@@ -641,8 +648,18 @@ fn run_command_with_timeout(
             Err(error) => {
                 kill_child_tree(&mut child);
                 let _ = child.wait();
-                let _ = collect_drain(stdout_rx, RUN_COMMAND_DRAIN_GRACE, &stdout_cancel);
-                let _ = collect_drain(stderr_rx, RUN_COMMAND_DRAIN_GRACE, &stderr_cancel);
+                let _ = collect_drain(
+                    stdout_rx,
+                    RUN_COMMAND_DRAIN_GRACE,
+                    &stdout_cancel,
+                    &stdout_staged,
+                );
+                let _ = collect_drain(
+                    stderr_rx,
+                    RUN_COMMAND_DRAIN_GRACE,
+                    &stderr_cancel,
+                    &stderr_staged,
+                );
                 return Err(format!("cannot run {program}: {error}"));
             }
         }
@@ -653,8 +670,8 @@ fn run_command_with_timeout(
     // wait. (On timeout the group is already dead, so this is a
     // no-op.) Same tail as `runtimes::run_version_child`.
     kill_child_tree(&mut child);
-    let stdout = collect_drain(stdout_rx, RUN_COMMAND_DRAIN_GRACE, &stdout_cancel);
-    let stderr = collect_drain(stderr_rx, RUN_COMMAND_DRAIN_GRACE, &stderr_cancel);
+    let stdout = collect_drain(stdout_rx, RUN_COMMAND_DRAIN_GRACE, &stdout_cancel, &stdout_staged);
+    let stderr = collect_drain(stderr_rx, RUN_COMMAND_DRAIN_GRACE, &stderr_cancel, &stderr_staged);
     match status {
         Some(status) => finish_run_command(program, args, status, stdout, stderr),
         None => {
