@@ -11,10 +11,13 @@
 //!   lines and `#` comments are preserved verbatim and never
 //!   count as entries, so a commented-out key in `.env.example`
 //!   does not count as present.
-//! - Values are unquoted (ending at `#` or end of line),
-//!   single-quoted (fully literal, ending at the next `'`),
-//!   or double-quoted (only `\"`, `\\`, `\$`, `\f`, `\n`,
-//!   `\r`, `\t`, `\v` escapes; may span several lines).
+//! - Values are unquoted (ending at `#` or end of line;
+//!   internal whitespace is an error, matching phpdotenv's
+//!   'unexpected whitespace'), single-quoted (fully literal,
+//!   ending at the next `'`), or double-quoted (only `\"`,
+//!   `\\`, `\$`, `\f`, `\n`, `\r`, `\t`, `\v` escapes;
+//!   any other escape is an error, matching phpdotenv's
+//!   'unexpected escape sequence'; may span several lines).
 //!   After a quoted value only whitespace, then an optional
 //!   `#` comment, then end of line is allowed.
 //! - A line that is neither a comment, blank, nor a clean
@@ -26,10 +29,15 @@
 //!
 //! The writer is fail-closed: a file with a duplicate target
 //! key is refused (phpdotenv would silently ignore the later
-//! one), a missing `.env` is an error, and the write is atomic
-//! (temp file in the same dir + rename) with a backup
-//! (`.env.universal-herd.bak`) taken once, before the first
-//! change, and never overwritten.
+//! one), a missing `.env` is an error, a symlinked `.env` is
+//! edited through its target (or refused when the target sits
+//! outside the project), and the write is atomic (temp file in
+//! the same dir + rename, re-reading the target just before the
+//! rename so a concurrent edit is never silently overwritten)
+//! with a backup (`.env.universal-herd.bak`) taken once, before
+//! the first change, and never overwritten (published through a
+//! staging file, so a failed backup copy can never leave a
+//! partial backup behind).
 
 use crate::install::unique_suffix;
 use std::fs;
@@ -350,6 +358,15 @@ fn parse_entry(rest: &str, line_no: usize) -> Result<Option<(Entry, usize)>, Str
             {
                 value_end -= 1;
             }
+            // phpdotenv rejects internal whitespace in an
+            // unquoted value ('unexpected whitespace'): `NOTE=two
+            // words` fails to load in Laravel, so wiring a file
+            // containing it and reporting success would be a lie.
+            // Trailing whitespace before a comment is fine: it
+            // was trimmed above.
+            if content[value_start..value_end].chars().any(|c| c == ' ' || c == '\t') {
+                return Err(format!("line {line_no}: unexpected whitespace in unquoted value"));
+            }
             let value = content[value_start..value_end].to_string();
             let trail = content[value_end..].to_string();
             Ok(Some((
@@ -389,8 +406,8 @@ fn parse_trail(content: &str, mut i: usize, line_no: usize) -> Result<String, St
 /// Parse a double-quoted value starting at `rest[i]` (the
 /// opening `"`), scanning past the first line when the value
 /// spans lines. Only `\"`, `\\`, `\$`, `\f`, `\n`, `\r`,
-/// `\t`, `\v` are escapes (phpdotenv); anything else keeps its
-/// backslash.
+/// `\t`, `\v` are escapes (phpdotenv); anything else is an
+/// error ('unexpected escape sequence', matching phpdotenv).
 fn parse_double_quoted(
     rest: &str,
     i: usize,
@@ -422,26 +439,15 @@ fn parse_double_quoted(
                     b't' => '\t',
                     b'v' => '\u{000B}',
                     _ => {
-                        // Not a phpdotenv escape: the backslash
-                        // stays, like the source character. Copy
-                        // the whole UTF-8 character: `escaped as
-                        // char` would map a multibyte lead byte
-                        // to a Latin-1 code point and split the
-                        // character (the next iteration then
-                        // slices a continuation byte and panics).
-                        // A backslash before a line break still
-                        // ends a physical line, so count it, or
-                        // the caller advances too few lines and
-                        // re-parses the continuation as a new
-                        // entry.
-                        if escaped == b'\n' {
-                            lines += 1;
-                        }
-                        value.push('\\');
-                        let ch = rest[j + 1..].chars().next().unwrap();
-                        value.push(ch);
-                        j += 1 + ch.len_utf8();
-                        continue;
+                        // phpdotenv rejects every other escape
+                        // ('an unexpected escape sequence'): a
+                        // file with one cannot load in Laravel,
+                        // so keeping it and reporting a
+                        // successful wire would be a lie. This
+                        // also covers a backslash before a line
+                        // break or a multi-byte character, which
+                        // phpdotenv rejects the same way.
+                        return Err(format!("line {line_no}: unexpected escape sequence"));
                     }
                 };
                 value.push(unescaped);
@@ -517,21 +523,20 @@ pub struct EnvWriteResult {
     pub changed: bool,
 }
 
-/// Write `writes` into the `.env` at `path`, preserving
-/// comments, order, and quote styles, and refusing duplicate
-/// target keys. A missing `.env` is an error, not a file to
-/// create: wiring a project without one would invent config
-/// the operator never wrote.
 /// Read and validate a `.env` file for the given writes,
 /// without changing it: UTF-8, no NUL, no bare CR, parseable,
 /// no duplicate target key. Shared by `apply_env_writes` and
 /// the pre-write check in `db.wire_env`, so a broken file fails
 /// the wire before any side effect (like creating a database).
+/// Returns the path to operate on: a symlinked `.env` resolves
+/// to its target (see `resolve_env_path`), anything else comes
+/// back unchanged.
 fn read_and_validate_env(
     path: &Path,
     writes: &[(String, String)],
-) -> Result<(String, Vec<Part>), String> {
-    let bytes = fs::read(path)
+) -> Result<(PathBuf, String, Vec<Part>), String> {
+    let path = resolve_env_path(path)?;
+    let bytes = fs::read(&path)
         .map_err(|e| format!("no .env file at {}; refusing to create one: {e}", path.display()))?;
     let text = String::from_utf8(bytes)
         .map_err(|e| format!("{} is not valid UTF-8: {e}", path.display()))?;
@@ -562,7 +567,35 @@ fn read_and_validate_env(
             ));
         }
     }
-    Ok((text, parts))
+    Ok((path, text, parts))
+}
+
+/// Resolve the `.env` path to operate on. A symlinked `.env`
+/// is edited through its target: the reader and the backup
+/// follow the link, but the final rename would replace the
+/// link itself, leaving the target unedited and the project no
+/// longer following it. The target must sit inside the project
+/// dir (the link's parent): a link out of the project would
+/// edit a file this wire was never asked to touch.
+fn resolve_env_path(path: &Path) -> Result<PathBuf, String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|e| format!("no .env file at {}; refusing to create one: {e}", path.display()))?;
+    if !metadata.file_type().is_symlink() {
+        return Ok(path.to_path_buf());
+    }
+    let target = fs::canonicalize(path)
+        .map_err(|e| format!("cannot resolve symlinked .env at {}: {e}", path.display()))?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let canonical_parent = fs::canonicalize(parent)
+        .map_err(|e| format!("cannot resolve {}: {e}", parent.display()))?;
+    if !target.starts_with(&canonical_parent) {
+        return Err(format!(
+            "refusing to edit {}: it is a symlink to {} outside the project",
+            path.display(),
+            target.display()
+        ));
+    }
+    Ok(target)
 }
 
 /// Check a `.env` file can be edited for `writes`, without
@@ -570,15 +603,44 @@ fn read_and_validate_env(
 /// only a fail-fast check so the caller can refuse before any
 /// side effect. A concurrent external edit between this check
 /// and the write is still caught by the writer.
-pub(crate) fn validate_env_writes(path: &Path, writes: &[(String, String)]) -> Result<(), String> {
-    read_and_validate_env(path, writes).map(|_| ())
+/// When `url_key` is set, a non-empty value for it refuses the
+/// check too: Laravel lets `DB_URL` / `REDIS_URL` override the
+/// individual host and port fields, so wiring a file that sets
+/// one would report success while the project keeps connecting
+/// to the URL's host. Empty, commented-out, and bare keys do
+/// not trigger it.
+pub(crate) fn validate_env_writes(
+    path: &Path,
+    writes: &[(String, String)],
+    url_key: Option<&str>,
+) -> Result<(), String> {
+    let (_, _, parts) = read_and_validate_env(path, writes)?;
+    if let Some(key) = url_key
+        && let Some(entry) = parts.iter().find_map(|p| match p {
+            Part::Entry(e) if e.name == key => Some(e),
+            _ => None,
+        })
+        && let Some(value) = &entry.value
+        && !value.trim().is_empty()
+    {
+        return Err(format!(
+            "refusing to wire {}: {key} is set to a non-empty value, and Laravel lets it override the host and port this wire writes; remove it first",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
+/// Write `writes` into the `.env` at `path`, preserving
+/// comments, order, and quote styles, and refusing duplicate
+/// target keys. A missing `.env` is an error, not a file to
+/// create: wiring a project without one would invent config
+/// the operator never wrote.
 pub fn apply_env_writes(
     path: &Path,
     writes: &[(String, String)],
 ) -> Result<EnvWriteResult, String> {
-    let (text, parts) = read_and_validate_env(path, writes)?;
+    let (path, text, parts) = read_and_validate_env(path, writes)?;
     let ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let mut new_text = String::new();
     let mut written: Vec<String> = Vec::new();
@@ -630,33 +692,156 @@ pub fn apply_env_writes(
     let backup = if backup_path.exists() {
         None
     } else {
-        fs::copy(path, &backup_path).map_err(|e| {
-            format!("failed to back up {} to {}: {e}", path.display(), backup_path.display())
-        })?;
-        Some(backup_path)
+        // Publish through a staging file: a direct copy to
+        // the final path can leave a partial backup behind
+        // (disk full mid-copy), and the next retry would see
+        // the path, skip the backup, and overwrite `.env`
+        // with no complete original to unwind to.
+        let staging =
+            path.with_file_name(format!(".env.universal-herd-backup-tmp-{}", unique_suffix()));
+        if let Err(error) = fs::copy(&path, &staging) {
+            let _ = fs::remove_file(&staging);
+            return Err(format!("failed to back up {}: {error}", path.display()));
+        }
+        match publish_no_overwrite(&staging, &backup_path) {
+            Ok(true) => Some(backup_path),
+            // A backup appeared in between: keep it, it holds
+            // an older original, which is what the backup is for.
+            Ok(false) => None,
+            Err(error) => {
+                let _ = fs::remove_file(&staging);
+                return Err(format!(
+                    "failed to back up {} to {}: {error}",
+                    path.display(),
+                    backup_path.display()
+                ));
+            }
+        }
     };
-    // Atomic write: temp file in the same dir, same
-    // permissions as the original on Unix, then rename.
+    // Atomic write: temp file in the same dir, then rename.
+    // The temp file is created with the original's
+    // permissions BEFORE any data is written (a 0600 `.env`
+    // must never sit briefly as 0644 under the process umask),
+    // and a failure to set them aborts the write instead of
+    // being ignored.
     let tmp_path = path.with_file_name(format!("{ENV_TMP_PREFIX}{}", unique_suffix()));
-    if let Err(error) = fs::write(&tmp_path, &new_text) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("failed to write {}: {error}", tmp_path.display()));
-    }
     #[cfg(unix)]
     {
-        if let Ok(metadata) = fs::metadata(path) {
-            let _ = fs::set_permissions(&tmp_path, metadata.permissions());
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mode = fs::metadata(&path).map(|m| m.permissions().mode() & 0o777).unwrap_or(0o600);
+        let mut tmp_file =
+            match fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp_path) {
+                Ok(file) => file,
+                Err(error) => {
+                    return Err(format!("failed to write {}: {error}", tmp_path.display()));
+                }
+            };
+        if let Err(error) = tmp_file.write_all(new_text.as_bytes()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("failed to write {}: {error}", tmp_path.display()));
+        }
+        if let Err(error) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode)) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("failed to set permissions on {}: {error}", tmp_path.display()));
+        }
+        drop(tmp_file);
+    }
+    #[cfg(not(unix))]
+    {
+        if let Err(error) = fs::write(&tmp_path, &new_text) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("failed to write {}: {error}", tmp_path.display()));
         }
     }
-    if let Err(error) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
+    // R2-R10: re-read before the rename, so a concurrent edit
+    // is refused instead of silently overwritten.
+    publish_env_write(&path, &tmp_path, &text)?;
+    Ok(EnvWriteResult { keys: written, backup, changed: true })
+}
+
+/// Publish `tmp` as `file` without overwriting an existing
+/// file: hard link first (fails EEXIST when the target
+/// exists), falling back to an exclusive create + copy on
+/// filesystems without hard links. Returns whether the file was
+/// published (`false` when it already existed). The temp file
+/// is removed on every path.
+fn publish_no_overwrite(tmp: &Path, file: &Path) -> Result<bool, String> {
+    match fs::hard_link(tmp, file) {
+        Ok(()) => {
+            let _ = fs::remove_file(tmp);
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(tmp);
+            Ok(false)
+        }
+        Err(_) => {
+            // No hard links (exFAT/FAT32) or a cross-device
+            // target: exclusive create + copy, same
+            // no-overwrite contract; a failed copy removes the
+            // partial target.
+            match fs::OpenOptions::new().write(true).create_new(true).open(file) {
+                Ok(mut dest) => {
+                    match fs::File::open(tmp).and_then(|mut src| std::io::copy(&mut src, &mut dest))
+                    {
+                        Ok(_) => {
+                            let _ = fs::remove_file(tmp);
+                            Ok(true)
+                        }
+                        Err(error) => {
+                            drop(dest);
+                            let _ = fs::remove_file(file);
+                            let _ = fs::remove_file(tmp);
+                            Err(format!("failed to copy backup into {}: {error}", file.display()))
+                        }
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let _ = fs::remove_file(tmp);
+                    Ok(false)
+                }
+                Err(error) => {
+                    let _ = fs::remove_file(tmp);
+                    Err(format!("failed to create backup target {}: {error}", file.display()))
+                }
+            }
+        }
+    }
+}
+
+/// Move the finished temp file into place as `.env`, but only
+/// when the target still holds the text this write was built
+/// from: an external edit between the read and the rename must
+/// not be silently overwritten. The temp file is removed on
+/// every path.
+fn publish_env_write(path: &Path, tmp_path: &Path, expected: &str) -> Result<(), String> {
+    match fs::read(path) {
+        Ok(current) if current == expected.as_bytes() => {}
+        Ok(_) => {
+            let _ = fs::remove_file(tmp_path);
+            return Err(format!(
+                "{} changed since it was read; refusing to overwrite the new content",
+                path.display()
+            ));
+        }
+        Err(error) => {
+            let _ = fs::remove_file(tmp_path);
+            return Err(format!(
+                "failed to re-read {} before publishing the write: {error}",
+                path.display()
+            ));
+        }
+    }
+    if let Err(error) = fs::rename(tmp_path, path) {
+        let _ = fs::remove_file(tmp_path);
         return Err(format!(
             "failed to move {} into {}: {error}",
             tmp_path.display(),
             path.display()
         ));
     }
-    Ok(EnvWriteResult { keys: written, backup, changed: true })
+    Ok(())
 }
 
 /// Whether `dir` looks like a Laravel project (design doc
@@ -766,19 +951,160 @@ mod tests {
         // A good file validates and is left byte-for-byte.
         fs::write(&path, "DB_HOST=old\n").unwrap();
         let writes = vec![("DB_HOST".to_string(), "127.0.0.1".to_string())];
-        validate_env_writes(&path, &writes).unwrap();
+        validate_env_writes(&path, &writes, None).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "DB_HOST=old\n");
         // A duplicate target key, a missing file, and a bare CR
         // all fail the check.
         fs::write(&path, "DB_HOST=one\nDB_HOST=two\n").unwrap();
-        let err = validate_env_writes(&path, &writes).unwrap_err();
+        let err = validate_env_writes(&path, &writes, None).unwrap_err();
         assert!(err.contains("appears 2 times"), "{err}");
         fs::write(&path, "DB_HOST=old\rDB_PORT=1\n").unwrap();
-        let err = validate_env_writes(&path, &writes).unwrap_err();
+        let err = validate_env_writes(&path, &writes, None).unwrap_err();
         assert!(err.contains("bare carriage return"), "{err}");
         let missing = dir.join("no-such.env");
-        let err = validate_env_writes(&missing, &writes).unwrap_err();
+        let err = validate_env_writes(&missing, &writes, None).unwrap_err();
         assert!(err.contains("no .env file"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_env_writes_refuses_a_set_url_key() {
+        let dir = std::env::temp_dir().join(format!("herd-env-test-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".env");
+        let writes = vec![("DB_HOST".to_string(), "127.0.0.1".to_string())];
+        // A non-empty URL key refuses the wire, naming the key.
+        fs::write(&path, "DB_HOST=old\nDB_URL=postgres://root@db:5432/app\n").unwrap();
+        let err = validate_env_writes(&path, &writes, Some("DB_URL")).unwrap_err();
+        assert!(err.contains("DB_URL"), "{err}");
+        // Empty, commented-out, and bare keys do not trigger it.
+        for text in [
+            "DB_HOST=old\nDB_URL=\n",
+            "DB_HOST=old\nDB_URL=\"\"\n",
+            "DB_HOST=old\n# DB_URL=postgres://root@db:5432/app\n",
+            "DB_HOST=old\nDB_URL\n",
+        ] {
+            fs::write(&path, text).unwrap();
+            validate_env_writes(&path, &writes, Some("DB_URL")).unwrap();
+        }
+        // The refusal is per key: a set REDIS_URL does not
+        // block a database wire, and vice versa.
+        fs::write(&path, "DB_HOST=old\nREDIS_URL=redis://127.0.0.1:6379\n").unwrap();
+        validate_env_writes(&path, &writes, Some("DB_URL")).unwrap();
+        let err = validate_env_writes(&path, &writes, Some("REDIS_URL")).unwrap_err();
+        assert!(err.contains("REDIS_URL"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn symlinked_env_is_edited_through_its_target() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("herd-env-test-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real.env");
+        fs::write(&target, "DB_HOST=old\n").unwrap();
+        let link = dir.join(".env");
+        symlink(&target, &link).unwrap();
+        let writes = vec![("DB_HOST".to_string(), "127.0.0.1".to_string())];
+        let result = apply_env_writes(&link, &writes).unwrap();
+        assert!(result.changed);
+        // The link survives; the target holds the new value.
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "DB_HOST=127.0.0.1\n");
+        // The backup sits next to the target, not the link.
+        assert!(dir.join("real.env.universal-herd.bak").exists());
+        assert!(!dir.join(".env.universal-herd.bak").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn symlinked_env_outside_the_project_is_refused() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("herd-env-test-{}", unique_suffix()));
+        let outside =
+            std::env::temp_dir().join(format!("herd-env-test-{}-outside", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let target = outside.join("shared.env");
+        fs::write(&target, "DB_HOST=old\n").unwrap();
+        let link = dir.join(".env");
+        symlink(&target, &link).unwrap();
+        let writes = vec![("DB_HOST".to_string(), "127.0.0.1".to_string())];
+        let err = validate_env_writes(&link, &writes, None).unwrap_err();
+        assert!(err.contains("outside the project"), "{err}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "DB_HOST=old\n");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn backup_leaves_no_staging_file_behind() {
+        let dir = std::env::temp_dir().join(format!("herd-env-test-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".env");
+        fs::write(&path, "DB_HOST=old\n").unwrap();
+        let writes = vec![("DB_HOST".to_string(), "127.0.0.1".to_string())];
+        let first = apply_env_writes(&path, &writes).unwrap();
+        let backup = first.backup.clone().unwrap();
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "DB_HOST=old\n");
+        // A second wire finds the backup already there and
+        // takes no new one; neither wire leaves a staging file.
+        fs::write(&path, "DB_HOST=other\n").unwrap();
+        let second = apply_env_writes(&path, &writes).unwrap();
+        assert!(second.backup.is_none(), "existing backup is kept");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "DB_HOST=old\n");
+        let staging_left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("backup-tmp"))
+            .collect();
+        assert!(staging_left.is_empty(), "staging files left: {staging_left:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn temp_file_keeps_the_original_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("herd-env-test-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".env");
+        let writes = vec![("DB_HOST".to_string(), "127.0.0.1".to_string())];
+        for mode in [0o600, 0o644] {
+            fs::write(&path, "DB_HOST=old\n").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            apply_env_writes(&path, &writes).unwrap();
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                mode,
+                "wiring must preserve the original mode {mode:o}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_env_write_refuses_a_changed_target() {
+        let dir = std::env::temp_dir().join(format!("herd-env-test-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".env");
+        fs::write(&path, "DB_HOST=old\n").unwrap();
+        let tmp = dir.join("tmp.env");
+        fs::write(&tmp, "DB_HOST=127.0.0.1\n").unwrap();
+        publish_env_write(&path, &tmp, "DB_HOST=old\n").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "DB_HOST=127.0.0.1\n");
+        assert!(!tmp.exists(), "the temp file is consumed by the rename");
+        // An external edit between the read and the rename is
+        // refused: the new content survives and the temp file
+        // is removed.
+        fs::write(&tmp, "DB_HOST=127.0.0.1\n").unwrap();
+        let err = publish_env_write(&path, &tmp, "DB_HOST=old\n").unwrap_err();
+        assert!(err.contains("changed since it was read"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "DB_HOST=127.0.0.1\n");
+        assert!(!tmp.exists(), "the temp file is removed on refusal");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -815,28 +1141,54 @@ mod tests {
     }
 
     #[test]
-    fn backslash_before_multibyte_char_keeps_the_character() {
+    fn backslash_before_multibyte_char_is_rejected() {
         // A backslash before a multi-byte character is not a
-        // phpdotenv escape: the backslash and the whole
-        // character survive. (The old code mapped the lead byte
-        // to a Latin-1 code point and then sliced a UTF-8
-        // continuation byte, which panics.)
+        // phpdotenv escape ('an unexpected escape sequence'):
+        // phpdotenv rejects the file, so Herd must too instead
+        // of keeping the character. (Round 1 kept it; that was
+        // a divergence from phpdotenv, not fidelity. The panic
+        // the round-1 test guarded against is gone by
+        // rejection instead of preservation.)
         let text = "KEY=\"a\\\u{e9}\"\nOTHER=1\n";
+        let err = apply(text, &[("OTHER", "2")]).unwrap_err();
+        assert!(err.contains("unexpected escape sequence"), "{err}");
+    }
+
+    #[test]
+    fn backslash_newline_inside_double_quotes_is_rejected() {
+        // Same rule for a backslash before a line break:
+        // phpdotenv rejects it, so the entry after it is never
+        // reached as a separate entry.
+        let text = "KEY=\"a\\\nb\"\nOTHER=1\n";
+        let err = apply(text, &[("OTHER", "2")]).unwrap_err();
+        assert!(err.contains("unexpected escape sequence"), "{err}");
+    }
+
+    #[test]
+    fn unsupported_escape_in_double_quotes_is_rejected() {
+        let text = "KEY=\"a\\q\"\nOTHER=1\n";
+        let err = apply(text, &[("OTHER", "2")]).unwrap_err();
+        assert!(err.contains("unexpected escape sequence"), "{err}");
+    }
+
+    #[test]
+    fn recognized_escapes_and_literal_multibyte_stay_valid() {
+        let text = "KEY=\"a\\nb\u{e9}\"\nOTHER=1\n";
         let (after, result) = apply(text, &[("OTHER", "2")]).unwrap();
-        assert_eq!(after, "KEY=\"a\\\u{e9}\"\nOTHER=2\n");
+        assert_eq!(after, "KEY=\"a\\nb\u{e9}\"\nOTHER=2\n");
         assert_eq!(result.keys, vec!["OTHER"]);
     }
 
     #[test]
-    fn backslash_newline_inside_double_quotes_keeps_the_next_entry() {
-        // A backslash before a line break is not a phpdotenv
-        // escape either, but the newline still ends a physical
-        // line: the entry after it must parse as its own entry,
-        // not as a continuation of this one.
-        let text = "KEY=\"a\\\nb\"\nOTHER=1\n";
-        let (after, result) = apply(text, &[("OTHER", "2")]).unwrap();
-        assert_eq!(after, "KEY=\"a\\\nb\"\nOTHER=2\n");
-        assert_eq!(result.keys, vec!["OTHER"]);
+    fn unquoted_value_with_internal_whitespace_is_rejected() {
+        // phpdotenv rejects `NOTE=two words` ('unexpected
+        // whitespace'); a quoted value with spaces stays valid.
+        let text = "NOTE=two words\nOTHER=1\n";
+        let err = apply(text, &[("OTHER", "2")]).unwrap_err();
+        assert!(err.contains("unexpected whitespace"), "{err}");
+        let text = "NOTE=\"two words\"\nOTHER=1\n";
+        let (after, _) = apply(text, &[("OTHER", "2")]).unwrap();
+        assert_eq!(after, "NOTE=\"two words\"\nOTHER=2\n");
     }
 
     #[test]

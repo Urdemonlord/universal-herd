@@ -4313,17 +4313,24 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 writes.push(("DB_DATABASE".to_string(), database.clone()));
             }
             // Validate the `.env` file before any side effect:
-            // a missing file, a duplicate target key, or a
-            // malformed file fails the wire here, before the
-            // auto-create below can leave an orphan database
-            // behind. The writer re-validates at write time, so
-            // a concurrent edit in between is still caught.
-            // (The scope check already ran above, before the
-            // auto-create.)
+            // a missing file, a duplicate target key, a
+            // malformed file, or a non-empty `DB_URL` /
+            // `REDIS_URL` (which Laravel lets override the
+            // host and port this wire writes) fails the wire
+            // here, before the auto-create below can leave an
+            // orphan database behind. The writer re-validates
+            // at write time, so a concurrent edit in between
+            // is still caught. (The scope check already ran
+            // above, before the auto-create.)
+            let url_key = if category == "database" { "DB_URL" } else { "REDIS_URL" };
             let path_for_task = path.clone();
             let writes_for_task = writes.clone();
             let validated = tokio::task::spawn_blocking(move || {
-                env::validate_env_writes(&path_for_task.join(".env"), &writes_for_task)
+                env::validate_env_writes(
+                    &path_for_task.join(".env"),
+                    &writes_for_task,
+                    Some(url_key),
+                )
             })
             .await;
             match validated {

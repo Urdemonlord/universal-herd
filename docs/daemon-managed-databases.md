@@ -235,10 +235,19 @@ ditolak (phpdotenv membaca kemunculan pertama di bawah
 Baris yang bukan komentar, baris kosong, atau entri bersih
 adalah file malformed dan ditolak; begitu juga byte NUL,
 UTF-8 tidak valid, dan carriage return telanjang (phpdotenv
-memisah baris di `\r\n`, `\n`, atau `\r`). Hasil selalu
-menyebut `php artisan config:clear`: config yang di-cache
-mengabaikan perubahan `.env`. Tidak ada `db.unwire_env`:
-kembalikan manual dari backup.
+memisah baris di `\r\n`, `\n`, atau `\r`). Nilai unquoted
+dengan spasi di tengah (`NOTE=two words`) dan escape
+double-quoted yang tidak didukung (`\q`) ditolak juga, karena
+phpdotenv menolak keduanya dan wiring yang melaporkan sukses
+atas file yang tidak bisa dimuat Laravel adalah bohong. Sebuah
+`.env` non-kosong `DB_URL` (kategori `database`) atau
+`REDIS_URL` (kategori Redis) menolak wire sebelum database
+dibuat: Laravel membiarkan URL itu meng-override host dan port
+yang ditulis. `.env` berupa symlink diedit lewat targetnya
+bila target itu di dalam proyek, ditolak bila di luar proyek.
+Hasil selalu menyebut `php artisan config:clear`: config yang
+di-cache mengabaikan perubahan `.env`. Tidak ada
+`db.unwire_env`: kembalikan manual dari backup.
 
 ## Yang belum ada (v2)
 

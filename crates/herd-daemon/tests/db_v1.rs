@@ -574,6 +574,27 @@ async fn db_v1_full_flow_with_fake_postgres() {
         !data_dir.join("db-brokendb").exists(),
         "a failed wire on a broken .env must not create the database first"
     );
+    // A known Laravel project with a non-empty DB_URL must fail
+    // the wire BEFORE the database is created: Laravel lets the
+    // URL override the host and port this wire writes, so a
+    // successful wire would be a lie.
+    let urlproj = parked.join("urlenv");
+    fs::create_dir_all(&urlproj).unwrap();
+    fs::write(urlproj.join("artisan"), "#!/usr/bin/env php\n").unwrap();
+    fs::write(urlproj.join("composer.json"), r#"{"require": {"laravel/framework": "^12.0"}}"#)
+        .unwrap();
+    fs::write(urlproj.join(".env"), "DB_HOST=x\nDB_URL=postgres://root@db:5432/app\n").unwrap();
+    let message = client
+        .err_message(
+            "db.wire_env",
+            json!({"path": urlproj, "name": "postgres", "category": "database", "database": "urldb"}),
+        )
+        .await;
+    assert!(message.contains("DB_URL"), "{message}");
+    assert!(
+        !data_dir.join("db-urldb").exists(),
+        "a refused wire on a DB_URL project must not create the database first"
+    );
     let message = client
         .err_message(
             "db.wire_env",

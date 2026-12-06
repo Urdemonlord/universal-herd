@@ -1026,11 +1026,16 @@ pub fn redis_system_candidates() -> Vec<PathBuf> {
         candidates.push(PathBuf::from("/usr/bin"));
         candidates.push(PathBuf::from("/usr/local/bin"));
     }
-    if let Some(found) = find_program("redis-server", &path_dirs())
-        && let Some(dir) = found.parent().map(|p| p.to_path_buf())
-        && !candidates.contains(&dir)
-    {
-        candidates.push(dir);
+    // Every PATH directory holding `redis-server`, in order:
+    // `find_program` returns only the first match, so a first
+    // directory with `redis-server` but no `redis-cli` would
+    // hide a later complete one from detection.
+    for dir in path_dirs() {
+        if !candidates.contains(&dir)
+            && find_program("redis-server", std::slice::from_ref(&dir)).is_some()
+        {
+            candidates.push(dir);
+        }
     }
     candidates
 }
@@ -1751,8 +1756,8 @@ fn redis_lastsave(bin_dir: &Path, port: u16) -> Result<u64, String> {
 
 /// Unix time in seconds, for the BGSAVE boundary wait below.
 /// The clock is the server's own (loopback), so it agrees with
-/// `LASTSAVE`; a pre-epoch clock reads as 0 and the wait is
-/// skipped by its cap.
+/// `LASTSAVE`; a pre-epoch clock reads as 0, so the wait runs
+/// out its 2 s cap instead of being skipped (`0 <= before`).
 fn unix_now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1868,26 +1873,49 @@ pub fn redis_restore_check(file: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Name of the staging file `redis_restore_replace` copies the
+/// restore file into before renaming it over `dump.rdb`. One
+/// fixed name per data dir is enough (same reason as the safety
+/// file: the runtimes lock serializes database operations, so
+/// two restores can never interleave, and a leftover from a
+/// crashed run is overwritten by the next replace).
+const REDIS_RESTORE_STAGING_FILE: &str = ".herd-restore-staging.rdb";
+
 /// Replace a data dir's `dump.rdb` with a restore file, keeping
 /// a safety copy of the previous file (when one exists) so the
 /// caller can roll back if the restarted server does not come
-/// up. The caller deletes the safety copy on success. A failed
-/// copy puts the previous file back instead of leaving a
-/// half-written `dump.rdb` behind.
+/// up. The caller deletes the safety copy on success. The new
+/// file is staged first and renamed over the live path only
+/// after the copy succeeds, so a failed copy never touches the
+/// previous dump: there is no second failure while putting it
+/// back, because it was never removed.
 pub fn redis_restore_replace(data_dir: &Path, file: &Path) -> Result<(), String> {
     redis_restore_check(file)?;
     let dump = data_dir.join("dump.rdb");
     let safety = redis_restore_safety_path(data_dir);
-    if dump.exists() {
-        fs::copy(&dump, &safety)
-            .map_err(|e| format!("failed to back up {}: {e}", dump.display()))?;
+    let staging = data_dir.join(REDIS_RESTORE_STAGING_FILE);
+    if let Err(error) = fs::copy(file, &staging) {
+        let _ = fs::remove_file(&staging);
+        return Err(format!(
+            "failed to stage restore file {}: {error}; the previous dump.rdb, if any, is untouched",
+            file.display()
+        ));
     }
-    if let Err(error) = fs::copy(file, &dump) {
-        let _ = fs::remove_file(&dump);
-        if safety.exists() {
-            let _ = fs::rename(&safety, &dump);
-        }
-        return Err(format!("failed to restore {}: {error}", file.display()));
+    if dump.exists()
+        && let Err(error) = fs::copy(&dump, &safety)
+    {
+        let _ = fs::remove_file(&staging);
+        return Err(format!(
+            "failed to back up {}: {error}; the previous dump.rdb is untouched",
+            dump.display()
+        ));
+    }
+    if let Err(error) = fs::rename(&staging, &dump) {
+        let _ = fs::remove_file(&staging);
+        return Err(format!(
+            "failed to install the staged restore file as {}: {error}; the previous dump.rdb, if any, is untouched",
+            dump.display()
+        ));
     }
     Ok(())
 }
@@ -1902,7 +1930,20 @@ pub fn redis_restore_rollback(data_dir: &Path) -> Result<(), String> {
         fs::rename(&safety, &dump)
             .map_err(|e| format!("failed to restore previous dump.rdb: {e}"))?;
     } else {
-        let _ = fs::remove_file(&dump);
+        // No previous dump: remove the replacement, so the
+        // handler does not retry startup against the rejected
+        // file. A missing file is already the goal; any other
+        // removal failure must be reported, not swallowed.
+        match fs::remove_file(&dump) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "failed to remove rejected dump.rdb {}: {error}",
+                    dump.display()
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -3086,6 +3127,105 @@ DROP DATABASE appdb; --",
             "REDIS0012old-data",
             "a refused restore leaves dump.rdb alone"
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn redis_system_candidates_include_every_path_dir_with_redis_server() {
+        // The first PATH dir holds `redis-server` but no
+        // `redis-cli`; the second holds both. Detection must
+        // reach the second one instead of stopping at the
+        // first.
+        use crate::runtimes::{TEST_PATH_LOCK, set_test_path_override};
+        let _lock = REDIS_TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _path_lock = TEST_PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        let dir1 = base.join("first");
+        let dir2 = base.join("second");
+        fs::create_dir_all(&dir1).unwrap();
+        fs::create_dir_all(&dir2).unwrap();
+        write_redis_shim(
+            &dir1,
+            "redis-server",
+            "#!/bin/sh\necho 'Redis server v=7.2.0 sha=00000000:0 malloc=libc bits=64'\n",
+        );
+        write_redis_shim(
+            &dir2,
+            "redis-server",
+            "#!/bin/sh\necho 'Redis server v=7.2.0 sha=00000000:0 malloc=libc bits=64'\n",
+        );
+        write_redis_shim(&dir2, "redis-cli", "#!/bin/sh\nexit 0\n");
+        set_test_path_override(Some(vec![dir1.clone(), dir2.clone()]));
+        let candidates = redis_system_candidates();
+        set_test_path_override(None);
+        let first = candidates.iter().position(|d| *d == dir1);
+        let second = candidates.iter().position(|d| *d == dir2);
+        assert!(
+            first.is_some() && second.is_some() && first < second,
+            "both PATH dirs must be candidates, in order: {candidates:?}"
+        );
+        // End to end: detection skips the incomplete first dir
+        // and takes the complete second one.
+        let (dir, version, _) = detect_redis_system_in(vec![dir1, dir2.clone()]).unwrap();
+        assert_eq!(dir, dir2);
+        assert_eq!(version, "7.2.0");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn redis_restore_replace_stages_before_replacing() {
+        let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        let data = base.join("data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("dump.rdb"), "REDIS0012old-data").unwrap();
+        let restore = base.join("restore.rdb");
+        fs::write(&restore, "REDIS0012new-data").unwrap();
+        redis_restore_replace(&data, &restore).unwrap();
+        assert_eq!(fs::read_to_string(data.join("dump.rdb")).unwrap(), "REDIS0012new-data");
+        assert!(
+            !data.join(REDIS_RESTORE_STAGING_FILE).exists(),
+            "the staging file is renamed away, not left behind"
+        );
+        // The first replace made a safety copy of the old dump;
+        // the caller deletes it on success, so do the same here
+        // (and check it held the old data) before the failed
+        // stage below must start from a clean slate.
+        assert_eq!(
+            fs::read_to_string(redis_restore_safety_path(&data)).unwrap(),
+            "REDIS0012old-data"
+        );
+        fs::remove_file(redis_restore_safety_path(&data)).unwrap();
+        // A staging path that cannot be written to (a
+        // directory sits there) fails the replace before the
+        // live dump is touched: no safety copy is made, the
+        // old dump survives.
+        fs::create_dir_all(data.join(REDIS_RESTORE_STAGING_FILE)).unwrap();
+        let err = redis_restore_replace(&data, &restore).unwrap_err();
+        assert!(err.contains("failed to stage"), "{err}");
+        assert_eq!(fs::read_to_string(data.join("dump.rdb")).unwrap(), "REDIS0012new-data");
+        assert!(
+            !redis_restore_safety_path(&data).exists(),
+            "a failed stage must not make a safety copy"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn redis_restore_rollback_reports_a_failed_removal() {
+        let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        let data = base.join("data");
+        fs::create_dir_all(&data).unwrap();
+        // No previous dump and no dump at all: nothing to do.
+        redis_restore_rollback(&data).unwrap();
+        // No previous dump, but a dump.rdb that cannot be
+        // removed (a directory): the rollback must fail
+        // instead of reporting success.
+        fs::create_dir_all(data.join("dump.rdb")).unwrap();
+        let err = redis_restore_rollback(&data).unwrap_err();
+        assert!(err.contains("failed to remove rejected dump.rdb"), "{err}");
         let _ = fs::remove_dir_all(&base);
     }
 
