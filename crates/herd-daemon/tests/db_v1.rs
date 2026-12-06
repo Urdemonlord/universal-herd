@@ -1064,6 +1064,24 @@ async fn db_v2_full_flow_with_fake_redis() {
 }
 
 #[tokio::test]
+async fn services_stop_refuses_an_unregistered_name() {
+    // R5-C2: a stop for a name that is not registered must be
+    // refused at classification with "does not exist". The old
+    // code classified a ghost name as plain and let
+    // `supervisor.stop` report it as "not running", skipping
+    // `state.db` entirely — a stop issued in that window could
+    // race `db.install` and kill the child during readiness.
+    let config = TempDirGuard::new("herd-db-v2-ghost-stop");
+    let (mut client, _port) = start_daemon(config.path()).await;
+    let message = client.err_message("services.stop", json!({"name": "ghost"})).await;
+    assert!(message.contains("does not exist"), "{message}");
+    // The same holds for start (classified since R4-R7, kept
+    // here as the pair assertion).
+    let message = client.err_message("services.start", json!({"name": "ghost"})).await;
+    assert!(message.contains("does not exist"), "{message}");
+}
+
+#[tokio::test]
 async fn db_v2_restore_serialized_with_services_start() {
     // R2-R11: a `services.start` issued while a restore is in
     // flight must not restart Redis mid-restore. The restore
@@ -1126,6 +1144,17 @@ async fn db_v2_restore_serialized_with_services_start() {
         let started = plain_client.call("services.start", json!({"name": "sleeper"})).await;
         assert!(started.error.is_none(), "plain service start failed: {started:?}");
         assert_eq!(started.result.unwrap()["status"], "running");
+        // R5-R7: the plain stop path holds the classification
+        // guard through the supervisor call too; stop the
+        // sleeper mid-restore, then start it again so the
+        // cleanup stop at the end of the test still has a
+        // running service to stop.
+        let stopped = plain_client.call("services.stop", json!({"name": "sleeper"})).await;
+        assert!(stopped.error.is_none(), "plain service stop failed: {stopped:?}");
+        assert_eq!(stopped.result.unwrap()["status"], "stopped");
+        let restarted = plain_client.call("services.start", json!({"name": "sleeper"})).await;
+        assert!(restarted.error.is_none(), "plain service restart failed: {restarted:?}");
+        assert_eq!(restarted.result.unwrap()["status"], "running");
     });
     let restored = client.ok("db.restore", json!({"name": "redis", "file": restore_file})).await;
     restoring.store(false, std::sync::atomic::Ordering::Relaxed);

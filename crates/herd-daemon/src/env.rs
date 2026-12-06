@@ -29,7 +29,11 @@
 //!   silently win over the operator's earlier one.
 //!   `createImmutable` only protects variables already in the
 //!   real environment, not a second assignment in the file
-//!   (R4-R3).
+//!   (R4-R3). The URL check is stricter still (R5-C1): it
+//!   refuses when ANY occurrence of the URL key is non-empty,
+//!   because `createImmutable` keeps an already-exported value
+//!   over every file entry, so a set-then-empty file can still
+//!   connect Laravel to the remote URL.
 //!
 //! The writer is fail-closed: a file with a duplicate target
 //! key is refused (two definitions of one key leave the
@@ -607,31 +611,22 @@ fn resolve_env_path(path: &Path) -> Result<PathBuf, String> {
     Ok(target)
 }
 
-/// Check a `.env` file can be edited for `writes`, without
-/// changing it. The writer re-validates at write time; this is
-/// only a fail-fast check so the caller can refuse before any
-/// side effect. A concurrent external edit between this check
-/// and the write is still caught by the writer's re-read
-/// (except one landing in the instant between the re-read and
-/// the rename; see R3-C3).
-/// When `url_key` is set, a non-empty value for it refuses the
-/// check too: Laravel lets `DB_URL` / `REDIS_URL` override the
-/// individual host and port fields, so wiring a file that sets
-/// one would report success while the project keeps connecting
-/// to the URL's host. Empty, commented-out, and bare keys do
-/// not trigger it.
-/// The entry for `key` that Laravel would read: the LAST
-/// one in the file. phpdotenv's immutability only protects
-/// variables already in the real environment; within one
-/// load, an instance may overwrite a variable it wrote
-/// itself, so a later assignment in the same file wins
-/// (R4-R3). The first entry is the wrong one to check: with
-/// `DB_URL=` followed by `DB_URL=postgres://remote/app`, the
-/// first is empty and the second is what Laravel connects
-/// with.
-fn last_url_entry<'a>(parts: &'a [Part], key: &str) -> Option<&'a Entry> {
-    parts.iter().rev().find_map(|p| match p {
-        Part::Entry(e) if e.name == key => Some(e),
+/// A non-empty entry for `key` anywhere in the file, if
+/// one exists. Last-wins (R4-R3) is NOT the right read here:
+/// phpdotenv's `createImmutable` keeps a variable already set
+/// in the real environment over EVERY file entry, so a set
+/// entry anywhere can be the value Laravel reads when the
+/// process was started with that variable exported — with
+/// `DB_URL=remote` followed by `DB_URL=` (empty last), the
+/// file's last value is empty but the exported value survives
+/// and Laravel still connects remote (R5-C1). The check is
+/// therefore fail-closed over every occurrence; an operator
+/// who wants the wire must remove the stale line.
+fn any_non_empty_url_entry<'a>(parts: &'a [Part], key: &str) -> Option<&'a Entry> {
+    parts.iter().find_map(|p| match p {
+        Part::Entry(e) if e.name == key => {
+            e.value.as_ref().filter(|value| !value.trim().is_empty()).map(|_| e)
+        }
         _ => None,
     })
 }
@@ -646,9 +641,7 @@ fn last_url_entry<'a>(parts: &'a [Part], key: &str) -> Option<&'a Entry> {
 /// between the two is still caught (R4-R4).
 fn check_url_key(path: &Path, parts: &[Part], url_key: Option<&str>) -> Result<(), String> {
     if let Some(key) = url_key
-        && let Some(entry) = last_url_entry(parts, key)
-        && let Some(value) = &entry.value
-        && !value.trim().is_empty()
+        && any_non_empty_url_entry(parts, key).is_some()
     {
         return Err(format!(
             "refusing to wire {}: {key} is set to a non-empty value, and Laravel lets it override the host and port this wire writes; remove it first",
@@ -658,6 +651,19 @@ fn check_url_key(path: &Path, parts: &[Part], url_key: Option<&str>) -> Result<(
     Ok(())
 }
 
+/// Check a `.env` file can be edited for `writes`, without
+/// changing it. The writer re-validates at write time; this is
+/// only a fail-fast check so the caller can refuse before any
+/// side effect. A concurrent external edit between this check
+/// and the write is still caught by the writer's re-read
+/// (except one landing in the instant between the re-read and
+/// the rename; see R3-C3).
+/// When `url_key` is set, a non-empty value for it refuses the
+/// check too: Laravel lets `DB_URL` / `REDIS_URL` override the
+/// individual host and port fields, so wiring a file that sets
+/// one would report success while the project keeps connecting
+/// to the URL's host. Empty, commented-out, and bare keys do
+/// not trigger it.
 pub(crate) fn validate_env_writes(
     path: &Path,
     writes: &[(String, String)],
@@ -1121,28 +1127,33 @@ mod tests {
     }
 
     #[test]
-    fn url_check_reads_the_last_assignment_in_the_file() {
-        // R4-R3: phpdotenv reads the LAST assignment in a
-        // file (within one load, an instance may overwrite a
-        // variable it wrote itself), so the check must read
-        // the last entry, not the first. The old first-wins
-        // read passed both cases below the wrong way round.
+    fn url_check_refuses_any_non_empty_assignment() {
+        // R5-C1: last-wins (R4-R3) is the wrong read for the
+        // URL check — `createImmutable` keeps an
+        // already-exported value over EVERY file entry, so a
+        // set entry anywhere in the file can be what Laravel
+        // reads. The check refuses when ANY occurrence is
+        // non-empty; all-empty duplicates still pass.
         let dir = std::env::temp_dir().join(format!("herd-env-test-{}", unique_suffix()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".env");
         let writes = vec![("DB_HOST".to_string(), "127.0.0.1".to_string())];
-        // Empty first, set last: Laravel connects via the
-        // remote URL, so the wire must be refused.
+        // Empty first, set last: refused.
         fs::write(&path, "DB_HOST=old\nDB_URL=\nDB_URL=postgres://remote/app\n").unwrap();
         let err = validate_env_writes(&path, &writes, Some("DB_URL")).unwrap_err();
         assert!(err.contains("DB_URL"), "{err}");
-        // Set first, empty last: Laravel reads the empty
-        // value, so no override is in effect and the wire
-        // may proceed.
+        // Set first, empty last: ALSO refused — the exported
+        // value survives the empty last entry, so Laravel
+        // still connects remote. The old last-wins read let
+        // this through.
         fs::write(&path, "DB_HOST=old\nDB_URL=postgres://remote/app\nDB_URL=\n").unwrap();
+        let err = validate_env_writes(&path, &writes, Some("DB_URL")).unwrap_err();
+        assert!(err.contains("DB_URL"), "{err}");
+        // All-empty duplicates pass.
+        fs::write(&path, "DB_HOST=old\nDB_URL=\nDB_URL=\n").unwrap();
         validate_env_writes(&path, &writes, Some("DB_URL")).unwrap();
         // Same rule for REDIS_URL.
-        fs::write(&path, "DB_HOST=old\nREDIS_URL=\nREDIS_URL=redis://remote:6379\n").unwrap();
+        fs::write(&path, "DB_HOST=old\nREDIS_URL=redis://remote:6379\nREDIS_URL=\n").unwrap();
         let err = validate_env_writes(&path, &writes, Some("REDIS_URL")).unwrap_err();
         assert!(err.contains("REDIS_URL"), "{err}");
         let _ = fs::remove_dir_all(&dir);

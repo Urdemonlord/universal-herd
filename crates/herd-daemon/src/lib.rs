@@ -2973,31 +2973,35 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             // behind a database lifecycle operation (backup,
             // install) that holds `state.db`. R2-R11 took the
             // lock first and dropped it after the lookup, which
-            // still made plain services wait for the lock. The
-            // classification read is released before the lock is
-            // taken, so it cannot invert the lock order
-            // (db -> store -> supervisor) anywhere.
-            let managed = {
-                let store = state.store.read().await;
-                match store.service(&name) {
-                    Some(_) => store.db_service(&name).is_some(),
-                    None => {
-                        return invalid_params(
-                            request.id,
-                            format!("service {name:?} does not exist"),
-                        );
-                    }
+            // still made plain services wait for the lock.
+            // R5-R7: the classification guard is HELD through
+            // the supervisor call on the plain path, so
+            // `db.install` cannot register and start a service
+            // with this name in between and have the start run
+            // without `state.db`. `services.remove` needs the
+            // store write lock, so it cannot interleave either.
+            // For a managed service the guard is released
+            // before `state.db` is taken (lock order
+            // db -> store -> supervisor), then retaken and the
+            // classification revalidated; if the service is no
+            // longer managed by then, the revalidation guard is
+            // held through the supervisor call instead.
+            let store = state.store.read().await;
+            let managed = match store.service(&name) {
+                Some(_) => store.db_service(&name).is_some(),
+                None => {
+                    return invalid_params(request.id, format!("service {name:?} does not exist"));
                 }
             };
             // Take the database lock only for a managed
             // database service; a plain service never touches it.
-            let mut _db_lock = if managed { Some(state.db.lock().await) } else { None };
-            // Hold the store read guard across the supervisor lock and
-            // the spawn: `services.remove` needs the write lock to
-            // delete a definition, so it cannot interleave between this
-            // lookup and the spawn. Lock order everywhere is
-            // store-then-supervisor; never the reverse.
-            let store = state.store.read().await;
+            let (store, mut _db_lock) = if managed {
+                drop(store);
+                let db_lock = state.db.lock().await;
+                (state.store.read().await, Some(db_lock))
+            } else {
+                (store, None)
+            };
             let def = match store.service(&name) {
                 Some(def) => def.clone(),
                 None => {
@@ -3008,10 +3012,11 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             // could have been uninstalled between the
             // classification and the lock. A service that no
             // longer exists is refused above; one that exists
-            // but is no longer managed is a plain service now
-            // (defensive: `db.uninstall` removes the definition
-            // together with the registration, so this should not
-            // happen), so the lock is dropped and the start
+            // but is no longer managed is a plain service now.
+            // That is reachable, not impossible: `db.uninstall`
+            // can complete and `services.create` can re-add the
+            // same name while this start waits on the db lock
+            // (R5-C5), so the lock is dropped and the start
             // proceeds without it.
             if managed && store.db_service(&name).is_none() {
                 _db_lock.take();
@@ -3036,19 +3041,40 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             // R4-R7: same classify-first as `services.start` —
             // a plain service must not wait behind a database
             // lifecycle operation holding `state.db`.
-            let managed = {
-                let store = state.store.read().await;
-                store.db_service(&name).is_some()
-            };
-            let mut _db_lock = if managed { Some(state.db.lock().await) } else { None };
-            // Revalidate under the lock: if the service is gone
-            // or no longer managed, the lock is not needed (the
-            // supervisor reports an unknown service itself).
-            if managed {
-                let store = state.store.read().await;
-                if store.db_service(&name).is_none() {
-                    _db_lock.take();
+            // R5-C2: a name that is not registered is refused
+            // HERE, at classification. The old code classified
+            // a ghost name as plain and let `supervisor.stop`
+            // report it, skipping `state.db` entirely, so a
+            // stop could race `db.install` and kill the child
+            // during its readiness wait, forcing an install
+            // rollback.
+            // R5-R7: same held-guard rule as `services.start`:
+            // the classification guard is held through the
+            // supervisor call on the plain path; the managed
+            // path releases it before `state.db`, retakes it,
+            // and revalidates.
+            let store = state.store.read().await;
+            let managed = match store.service(&name) {
+                Some(_) => store.db_service(&name).is_some(),
+                None => {
+                    return invalid_params(request.id, format!("service {name:?} does not exist"));
                 }
+            };
+            let (store, mut _db_lock) = if managed {
+                drop(store);
+                let db_lock = state.db.lock().await;
+                (state.store.read().await, Some(db_lock))
+            } else {
+                (store, None)
+            };
+            // Revalidate under the lock: if the service is no
+            // longer managed, the lock is not needed. (If it
+            // vanished entirely between classification and
+            // here, only possible on the managed path where the
+            // guard was released, the supervisor reports the
+            // unknown service itself.)
+            if managed && store.db_service(&name).is_none() {
+                _db_lock.take();
             }
             let mut supervisor = state.supervisor.lock().await;
             match supervisor.stop(&name).await {

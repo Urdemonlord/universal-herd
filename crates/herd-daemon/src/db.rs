@@ -1883,28 +1883,51 @@ pub fn redis_backup(bin_dir: &Path, data_dir: &Path, port: u16, file: &Path) -> 
     // progress" / "Another child process is active"), and the
     // child is forked synchronously before the "Background
     // saving started" reply, so there is no gap in which
-    // another save could start. The poll therefore accepts
-    // exactly the requested save: no save in progress, the
-    // last save succeeded, and its time is past `before`. The
-    // mtime leg it replaces was wrong in the other direction:
-    // a fast save can finish while `run_redis_cli` waits for
-    // process exit (the runner polls exit every 10 ms), so an
-    // instant taken after the call returns is later than the
-    // completed dump's mtime and the poll waited the full 60 s
-    // cap instead of accepting the save (R4-R1). An automatic
-    // save that completed before the BGSAVE was accepted is
-    // still rejected: the requested save is running at the
-    // first probe (`in_progress` is true), so the poll waits
-    // for it, and only the requested save's completion clears
-    // the flag. A failed requested save leaves
-    // `rdb_last_bgsave_status` at `err`, so the poll never
-    // accepts and fails closed at the cap.
+    // another save could start. The mtime leg it replaces was
+    // wrong in the other direction: a fast save can finish
+    // while `run_redis_cli` waits for process exit (the runner
+    // polls exit every 10 ms), so an instant taken after the
+    // call returns is later than the completed dump's mtime
+    // and the poll waited the full 60 s cap instead of
+    // accepting the save (R4-R1). An automatic save that
+    // completed before the BGSAVE was accepted is still
+    // rejected: the requested save is running at the first
+    // probe (`in_progress` is true), so the poll waits for it.
+    // What the poll can NOT prove is that the completed save
+    // is this request's save: `INFO persistence` carries no
+    // request identity (R5-R1). If the requested save fails
+    // and a BGSAVE from another client succeeds before the
+    // next probe, the poll would accept that foreign dump. The
+    // fail-fast below is the mitigation: once no save is
+    // running and the last one failed, the only way the status
+    // becomes ok again is a foreign save, so waiting could only
+    // publish a dump this request did not produce. The
+    // residual is a foreign save completing within one probe
+    // interval (~250 ms) of our save's failure, or before the
+    // first probe for a fast failure; the daemon serializes
+    // its own operations, so that needs an external client
+    // issuing BGSAVE at exactly that moment, and the dump it
+    // publishes is still a valid consistent snapshot of the
+    // same instance, just not necessarily the requested point.
     let dump = data_dir.join("dump.rdb");
     let start = std::time::Instant::now();
     loop {
         let (in_progress, status_ok, last_save) = redis_info_persistence(bin_dir, port)?;
         if !in_progress && status_ok && last_save > before {
             break;
+        }
+        // R5-R1: fail fast when the last completed save failed
+        // and none is running. Waiting on would only let a
+        // foreign save rescue the poll with a dump this request
+        // did not produce (see the comment above). A status of
+        // `err` from an earlier automatic save does not
+        // trigger this while our save is running (`in_progress`
+        // is true then); once ours completes, the status is ok.
+        if !in_progress && !status_ok {
+            return Err(
+                "BGSAVE failed (rdb_last_bgsave_status is not ok); no backup file was written"
+                    .to_string(),
+            );
         }
         if start.elapsed() >= Duration::from_secs(60) {
             return Err(
@@ -1972,14 +1995,18 @@ pub fn redis_restore_check(file: &Path) -> Result<(), String> {
 }
 
 /// Tokenize one Redis config line the way `sdssplitargs`
-/// (src/sds.c) does: whitespace-separated arguments, with
-/// double-quoted values (quotes stripped, `\n \r \t \b \a
-/// \\ \"` and `\xHH` escapes processed) and single-quoted
-/// values (literal, quotes stripped). A closing quote must
-/// be followed by whitespace or the end of the line, and an
-/// unbalanced quote is an error: Redis itself fails to start
-/// on such a line, so the check fails closed rather than
-/// guessing at the effective config.
+/// (src/sds.c) does: whitespace-separated arguments, where a
+/// `"` or `'` ANYWHERE in a token enters quote mode, so a
+/// quoted section may follow an unquoted prefix (`y"es"` is
+/// `yes`, R5-R2) and the token ends at whitespace outside
+/// quotes. Double quotes process `\n \r \t \b \a \\ \"`
+/// and `\xHH` with exactly two hex digits (a `\x` without
+/// two hex digits is the literal `x`, as in Redis); single
+/// quotes are literal except `\'` for an escaped quote. A
+/// closing quote must be followed by whitespace or the end of
+/// the line, and an unbalanced quote is an error: Redis itself
+/// fails to start on such a line, so the check fails closed
+/// rather than guessing at the effective config.
 fn split_redis_args(line: &str) -> Result<Vec<String>, String> {
     let chars: Vec<char> = line.chars().collect();
     let mut args = Vec::new();
@@ -1992,78 +2019,94 @@ fn split_redis_args(line: &str) -> Result<Vec<String>, String> {
             break;
         }
         let mut arg = String::new();
-        if chars[i] == '"' {
-            i += 1;
-            let mut closed = false;
-            while i < chars.len() {
-                match chars[i] {
-                    '"' => {
-                        closed = true;
-                        i += 1;
-                        break;
-                    }
-                    '\\' => {
-                        i += 1;
-                        if i >= chars.len() {
-                            return Err("trailing backslash in quoted config value".to_string());
-                        }
+        // One token: unquoted runs and quoted sections may
+        // follow each other; a quote may open mid-token.
+        while i < chars.len() && !chars[i].is_whitespace() {
+            match chars[i] {
+                '"' => {
+                    i += 1;
+                    let mut closed = false;
+                    while i < chars.len() {
                         match chars[i] {
-                            'n' => arg.push('\n'),
-                            'r' => arg.push('\r'),
-                            't' => arg.push('\t'),
-                            'b' => arg.push('\u{8}'),
-                            'a' => arg.push('\u{7}'),
-                            'x' => {
-                                if i + 2 >= chars.len() {
+                            '"' => {
+                                closed = true;
+                                i += 1;
+                                break;
+                            }
+                            '\\' => {
+                                i += 1;
+                                if i >= chars.len() {
                                     return Err(
-                                        "truncated \\x escape in quoted config value".to_string()
+                                        "unbalanced double quote in config line".to_string()
                                     );
                                 }
-                                let hex: String = chars[i + 1..=i + 2].iter().collect();
-                                let byte = u8::from_str_radix(&hex, 16).map_err(|_| {
-                                    format!("invalid \\x escape {hex:?} in quoted config value")
-                                })?;
-                                arg.push(byte as char);
-                                i += 2;
+                                if chars[i] == 'x'
+                                    && i + 2 < chars.len()
+                                    && chars[i + 1].is_ascii_hexdigit()
+                                    && chars[i + 2].is_ascii_hexdigit()
+                                {
+                                    let hex: String = chars[i + 1..=i + 2].iter().collect();
+                                    let byte = u8::from_str_radix(&hex, 16).map_err(|_| {
+                                        format!("invalid \\x escape {hex:?} in quoted config value")
+                                    })?;
+                                    arg.push(byte as char);
+                                    i += 3;
+                                } else {
+                                    match chars[i] {
+                                        'n' => arg.push('\n'),
+                                        'r' => arg.push('\r'),
+                                        't' => arg.push('\t'),
+                                        'b' => arg.push('\u{8}'),
+                                        'a' => arg.push('\u{7}'),
+                                        other => arg.push(other),
+                                    }
+                                    i += 1;
+                                }
                             }
-                            other => arg.push(other),
+                            c => {
+                                arg.push(c);
+                                i += 1;
+                            }
                         }
-                        i += 1;
                     }
-                    c => {
-                        arg.push(c);
-                        i += 1;
+                    if !closed {
+                        return Err("unbalanced double quote in config line".to_string());
+                    }
+                    if i < chars.len() && !chars[i].is_whitespace() {
+                        return Err(
+                            "unexpected character after closing quote in config line".to_string()
+                        );
                     }
                 }
-            }
-            if !closed {
-                return Err("unbalanced double quote in config line".to_string());
-            }
-            if i < chars.len() && !chars[i].is_whitespace() {
-                return Err("unexpected character after closing quote in config line".to_string());
-            }
-        } else if chars[i] == '\'' {
-            i += 1;
-            let mut closed = false;
-            while i < chars.len() {
-                if chars[i] == '\'' {
-                    closed = true;
+                '\'' => {
                     i += 1;
-                    break;
+                    let mut closed = false;
+                    while i < chars.len() {
+                        if chars[i] == '\\' && i + 1 < chars.len() && chars[i + 1] == '\'' {
+                            arg.push('\'');
+                            i += 2;
+                        } else if chars[i] == '\'' {
+                            closed = true;
+                            i += 1;
+                            break;
+                        } else {
+                            arg.push(chars[i]);
+                            i += 1;
+                        }
+                    }
+                    if !closed {
+                        return Err("unbalanced single quote in config line".to_string());
+                    }
+                    if i < chars.len() && !chars[i].is_whitespace() {
+                        return Err(
+                            "unexpected character after closing quote in config line".to_string()
+                        );
+                    }
                 }
-                arg.push(chars[i]);
-                i += 1;
-            }
-            if !closed {
-                return Err("unbalanced single quote in config line".to_string());
-            }
-            if i < chars.len() && !chars[i].is_whitespace() {
-                return Err("unexpected character after closing quote in config line".to_string());
-            }
-        } else {
-            while i < chars.len() && !chars[i].is_whitespace() {
-                arg.push(chars[i]);
-                i += 1;
+                c => {
+                    arg.push(c);
+                    i += 1;
+                }
             }
         }
         args.push(arg);
@@ -2087,38 +2130,64 @@ fn redis_glob_component_match(pattern: &[char], name: &[char]) -> bool {
     if name.first() == Some(&'.') && pattern.first() != Some(&'.') {
         return false;
     }
-    redis_glob_match_inner(pattern, name)
+    // Memoized over (pattern index, name index): the naive
+    // recursion retried overlapping suffixes for every `*`,
+    // exponential in the number of `*` groups (R5-C3: 12x `*a`
+    // against 40 `a`s took > 90 s). The state space is
+    // |pattern| x |name|, so the match is bounded.
+    let mut memo = std::collections::HashMap::new();
+    redis_glob_match_memo(pattern, name, 0, 0, &mut memo)
 }
 
-fn redis_glob_match_inner(pattern: &[char], name: &[char]) -> bool {
-    if pattern.is_empty() {
-        return name.is_empty();
+fn redis_glob_match_memo(
+    pattern: &[char],
+    name: &[char],
+    p: usize,
+    n: usize,
+    memo: &mut std::collections::HashMap<(usize, usize), bool>,
+) -> bool {
+    if let Some(&cached) = memo.get(&(p, n)) {
+        return cached;
     }
-    match pattern[0] {
-        '*' => {
-            let mut p = 1;
-            while p < pattern.len() && pattern[p] == '*' {
-                p += 1;
-            }
-            for split in 0..=name.len() {
-                if redis_glob_match_inner(&pattern[p..], &name[split..]) {
-                    return true;
+    let matched = if p >= pattern.len() {
+        n >= name.len()
+    } else {
+        match pattern[p] {
+            '*' => {
+                let mut q = p + 1;
+                while q < pattern.len() && pattern[q] == '*' {
+                    q += 1;
                 }
+                let mut found = false;
+                for split in n..=name.len() {
+                    if redis_glob_match_memo(pattern, name, q, split, memo) {
+                        found = true;
+                        break;
+                    }
+                }
+                found
             }
-            false
+            '?' => n < name.len() && redis_glob_match_memo(pattern, name, p + 1, n + 1, memo),
+            '[' => match redis_glob_class_match(&pattern[p..], name.get(n)) {
+                Some((matched, consumed)) => {
+                    matched && redis_glob_match_memo(pattern, name, p + consumed, n + 1, memo)
+                }
+                None => {
+                    // No closing `]`: a literal `[`.
+                    n < name.len()
+                        && name[n] == '['
+                        && redis_glob_match_memo(pattern, name, p + 1, n + 1, memo)
+                }
+            },
+            c => {
+                n < name.len()
+                    && name[n] == c
+                    && redis_glob_match_memo(pattern, name, p + 1, n + 1, memo)
+            }
         }
-        '?' => !name.is_empty() && redis_glob_match_inner(&pattern[1..], &name[1..]),
-        '[' => {
-            let Some((matched, consumed)) = redis_glob_class_match(pattern, name.first()) else {
-                // No closing `]`: a literal `[`.
-                return !name.is_empty()
-                    && name[0] == '['
-                    && redis_glob_match_inner(&pattern[1..], &name[1..]);
-            };
-            matched && redis_glob_match_inner(&pattern[consumed..], &name[1..])
-        }
-        c => !name.is_empty() && name[0] == c && redis_glob_match_inner(&pattern[1..], &name[1..]),
-    }
+    };
+    memo.insert((p, n), matched);
+    matched
 }
 
 /// Parse a `[...]` class at the start of `pattern` and test
@@ -2157,15 +2226,22 @@ fn redis_glob_class_match(pattern: &[char], ch: Option<&char>) -> Option<(bool, 
     Some((matched != negated, i + 1))
 }
 
-/// Expand one `include` path the way Redis's `glob()` call
-/// does: components without glob characters descend
-/// literally, components with them match the directory's
-/// entries, sorted. A glob with no matches expands to
-/// nothing (Redis silently skips it).
-fn expand_redis_include(path: &Path) -> Vec<PathBuf> {
+/// Expand one `include` argument the way Redis's `glob()` call
+/// does: components without glob characters descend literally,
+/// components with them match the directory's entries, sorted.
+/// A glob with no matches expands to nothing (Redis silently
+/// skips it). Only the include ARGUMENT is a pattern (R5-R5):
+/// a relative argument expands from `base`, which is joined
+/// literally — the working directory may itself contain `[` or
+/// `*` (e.g. `/tmp/herd[dev]`) without turning into a character
+/// class. An absolute argument expands from `/` instead; its
+/// own components are the pattern, exactly as Redis's `glob()`
+/// on the absolute filename would treat them.
+fn expand_redis_include(base: &Path, pattern: &Path) -> Vec<PathBuf> {
     use std::path::Component;
-    let mut current = vec![PathBuf::new()];
-    for component in path.components() {
+    let mut current =
+        if pattern.is_absolute() { vec![PathBuf::from("/")] } else { vec![base.to_path_buf()] };
+    for component in pattern.components() {
         match component {
             Component::RootDir => {
                 current = vec![PathBuf::from("/")];
@@ -2226,10 +2302,10 @@ const REDIS_CONF_INCLUDE_MAX_DEPTH: usize = 10;
 /// branches is loaded twice, like Redis does.
 fn check_redis_conf_file(
     path: &Path,
-    data_dir: &Path,
     depth: usize,
     visited: &mut Vec<PathBuf>,
     enabled: &mut bool,
+    cwd: &mut PathBuf,
 ) -> Result<(), String> {
     if depth > REDIS_CONF_INCLUDE_MAX_DEPTH {
         return Err(format!(
@@ -2249,11 +2325,18 @@ fn check_redis_conf_file(
         Ok(text) => text,
         Err(error) => {
             if error.kind() == std::io::ErrorKind::NotFound && depth == 0 {
-                // A missing main conf is not AOF (Redis
-                // defaults to AOF off); a missing included
-                // file is fatal in Redis, so it fails closed
-                // below.
-                return Ok(());
+                // R5-R3: a missing main conf is fatal for a
+                // restore, not "not AOF": the restart after the
+                // replace uses the same config path, and
+                // redis-server exits when it cannot open an
+                // explicit config file (loadServerConfig,
+                // src/config.c) — the rollback restart fails
+                // the same way, so the instance would be left
+                // offline. Refuse before anything is stopped.
+                return Err(format!(
+                    "redis.conf {} is missing; refusing to restore: Redis cannot start without its config file",
+                    path.display()
+                ));
             }
             return Err(format!(
                 "cannot read {} to check for AOF before restoring: {error}",
@@ -2262,7 +2345,7 @@ fn check_redis_conf_file(
         }
     };
     visited.push(canonical);
-    let result = check_redis_conf_text(&text, path, data_dir, depth, visited, enabled);
+    let result = check_redis_conf_text(&text, path, depth, visited, enabled, cwd);
     visited.pop();
     result
 }
@@ -2270,10 +2353,10 @@ fn check_redis_conf_file(
 fn check_redis_conf_text(
     text: &str,
     path: &Path,
-    data_dir: &Path,
     depth: usize,
     visited: &mut Vec<PathBuf>,
     enabled: &mut bool,
+    cwd: &mut PathBuf,
 ) -> Result<(), String> {
     for (index, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -2292,7 +2375,9 @@ fn check_redis_conf_text(
             // be quoted (`appendonly "yes"` enables AOF,
             // R4-R2); the tokenizer already stripped the
             // quotes. A bare `appendonly` is malformed (Redis
-            // fails to start on it), so it fails closed.
+            // fails to start on it), so it fails closed; so
+            // does a line with extra arguments (Redis requires
+            // exactly one value for a single-arg config).
             let Some(value) = args.get(1) else {
                 return Err(format!(
                     "{} line {} has appendonly without a value; refusing to restore without knowing the effective config",
@@ -2300,7 +2385,55 @@ fn check_redis_conf_text(
                     index + 1
                 ));
             };
+            if args.len() > 2 {
+                return Err(format!(
+                    "{} line {} has appendonly with extra arguments; refusing to restore without knowing the effective config",
+                    path.display(),
+                    index + 1
+                ));
+            }
             *enabled = value.eq_ignore_ascii_case("yes");
+        } else if args[0].eq_ignore_ascii_case("dir") {
+            // R5-R4: `dir` is a standard config whose setter
+            // chdirs immediately (setConfigDirOption,
+            // src/config.c), so it changes the working
+            // directory for every `include` that follows it in
+            // textual order — including includes in files
+            // included later, since chdir is process-global.
+            // The `cwd` state is therefore shared across the
+            // whole recursion and never restored when an
+            // include returns. A bare `dir` is fatal in Redis
+            // ("wrong number of arguments"), and a `dir` that
+            // does not exist is fatal too (chdir fails).
+            let Some(value) = args.get(1) else {
+                return Err(format!(
+                    "{} line {} has dir without a value; refusing to restore without knowing the effective config",
+                    path.display(),
+                    index + 1
+                ));
+            };
+            if args.len() > 2 {
+                return Err(format!(
+                    "{} line {} has dir with extra arguments; refusing to restore without knowing the effective config",
+                    path.display(),
+                    index + 1
+                ));
+            }
+            let value_path = Path::new(value);
+            let resolved = if value_path.is_absolute() {
+                value_path.to_path_buf()
+            } else {
+                cwd.join(value_path)
+            };
+            if !resolved.is_dir() {
+                return Err(format!(
+                    "{} line {} sets dir to {} which does not exist; Redis would fail to start (chdir fails)",
+                    path.display(),
+                    index + 1,
+                    resolved.display()
+                ));
+            }
+            *cwd = fs::canonicalize(&resolved).unwrap_or(resolved);
         } else if args[0].eq_ignore_ascii_case("include") {
             let Some(include) = args.get(1) else {
                 return Err(format!(
@@ -2309,23 +2442,55 @@ fn check_redis_conf_text(
                     index + 1
                 ));
             };
+            if args.len() > 2 {
+                return Err(format!(
+                    "{} line {} has include with extra arguments; refusing to restore without knowing the effective config",
+                    path.display(),
+                    index + 1
+                ));
+            }
             let include_path = Path::new(include);
             // Relative include paths resolve against the
-            // redis-server's working directory, which is the
-            // data dir (the service definition sets `workdir`
-            // to it, supervisor.rs); Redis itself opens the
-            // path as-is from the server's cwd.
+            // redis-server's working directory AT THIS POINT
+            // in the file (R5-R4): a `dir` directive earlier
+            // in textual order — in this file or in an
+            // included one — has already changed it. Redis
+            // itself opens the path as-is from the server's
+            // cwd (loadServerConfig, src/config.c).
             let resolved = if include_path.is_absolute() {
                 include_path.to_path_buf()
             } else {
-                data_dir.join(include_path)
+                cwd.join(include_path)
             };
             if redis_include_has_glob(include) {
-                for matched in expand_redis_include(&resolved) {
-                    check_redis_conf_file(&matched, data_dir, depth + 1, visited, enabled)?;
+                // R5-R6: Redis reads every matched file and
+                // concatenates their contents with no separator,
+                // then parses the result as one config
+                // (loadServerConfig, src/config.c), so a
+                // trailing comment without a newline swallows
+                // the next file's first line. Parse the
+                // concatenation, not the files one by one. Line
+                // numbers in errors are within the concatenated
+                // text, attributed to the glob pattern.
+                if depth + 1 > REDIS_CONF_INCLUDE_MAX_DEPTH {
+                    return Err(format!(
+                        "redis.conf include nesting exceeds {REDIS_CONF_INCLUDE_MAX_DEPTH} levels at {}; refusing to restore without knowing the effective config",
+                        resolved.display()
+                    ));
                 }
+                let mut combined = String::new();
+                for matched in expand_redis_include(cwd, include_path) {
+                    let text = fs::read_to_string(&matched).map_err(|error| {
+                        format!(
+                            "cannot read {} to check for AOF before restoring: {error}",
+                            matched.display()
+                        )
+                    })?;
+                    combined.push_str(&text);
+                }
+                check_redis_conf_text(&combined, &resolved, depth + 1, visited, enabled, cwd)?;
             } else {
-                check_redis_conf_file(&resolved, data_dir, depth + 1, visited, enabled)?;
+                check_redis_conf_file(&resolved, depth + 1, visited, enabled, cwd)?;
             }
         }
     }
@@ -2342,15 +2507,22 @@ fn check_redis_conf_text(
 /// `include` directive is followed, so a file included later
 /// can enable AOF (R4-C1); directive names match
 /// case-insensitively (R4-C3) and quoted values are unquoted
-/// before comparing (R4-R2). A missing conf is not AOF
-/// (Redis defaults to AOF off, and a running service implies
-/// the conf exists); an unreadable conf fails closed, because
-/// proceeding could silently serve stale data.
+/// before comparing (R4-R2). A missing conf FAILS the check
+/// (R5-R3): the restart after the replace uses the same config
+/// path, and Redis exits when it cannot open an explicit config
+/// file, so a missing conf would leave the instance offline.
+/// `dir` directives are tracked in textual order (R5-R4), and
+/// glob includes are parsed as the concatenation Redis parses
+/// (R5-R6).
 pub fn redis_restore_aof_check(data_dir: &Path) -> Result<(), String> {
     let conf = data_dir.join("redis.conf");
     let mut enabled = false;
     let mut visited = Vec::new();
-    check_redis_conf_file(&conf, data_dir, 0, &mut visited, &mut enabled)?;
+    // The server starts with the data dir as its working
+    // directory (the service definition sets `workdir` to it);
+    // `dir` directives move it from there in textual order.
+    let mut cwd = data_dir.to_path_buf();
+    check_redis_conf_file(&conf, 0, &mut visited, &mut enabled, &mut cwd)?;
     if enabled {
         return Err(format!(
             "{} enables AOF (appendonly yes); a restore only replaces dump.rdb, and Redis would \
@@ -3681,6 +3853,44 @@ DROP DATABASE appdb; --",
 
     #[test]
     #[cfg(unix)]
+    fn redis_backup_refuses_a_foreign_save_after_the_requested_save_fails() {
+        // R5-R1: `INFO persistence` carries no request
+        // identity, so a failed requested save followed by a
+        // foreign BGSAVE success would make the old poll accept
+        // a dump this request did not produce. The fake fails
+        // the requested save (status `err`, lastsave
+        // unchanged, no dump) and completes a foreign save on
+        // the next probe; the backup must fail at the first
+        // probe instead of waiting for the foreign save.
+        let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        let bin = base.join("bin");
+        let data = base.join("data");
+        let state = base.join("state");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("status"), "ok").unwrap();
+        let body = format!(
+            "#!/bin/sh\nSTATE=\"{}\"\nDATA=\"{}\"\nCMD=\"\"\nfor a in \"$@\"; do CMD=\"$a\"; done\ncase \"$CMD\" in\n  LASTSAVE) cat \"$STATE/lastsave\" 2>/dev/null || echo 0;;\n  persistence) P=$(cat \"$STATE/pending\" 2>/dev/null || echo 0); if [ \"$P\" -gt 0 ]; then P=$((P - 1)); echo \"$P\" > \"$STATE/pending\"; if [ \"$P\" -eq 0 ]; then echo err > \"$STATE/status\"; fi; else echo ok > \"$STATE/status\"; echo 2 > \"$STATE/lastsave\"; printf 'REDIS0012foreign-save' > \"$DATA/dump.rdb\"; fi; LS=$(cat \"$STATE/lastsave\" 2>/dev/null || echo 0); ST=$(cat \"$STATE/status\" 2>/dev/null || echo ok); if [ \"$P\" -gt 0 ]; then IP=1; else IP=0; fi; printf '# Persistence\\nrdb_bgsave_in_progress:%s\\nrdb_last_bgsave_status:%s\\nrdb_last_save_time:%s\\n' \"$IP\" \"$ST\" \"$LS\";;\n  BGSAVE) echo 1 > \"$STATE/pending\"; echo \"Background saving started\";;\n  ping) echo PONG;;\n  *) echo \"unexpected redis-cli command: $CMD\" >&2; exit 1;;\nesac\n",
+            state.display(),
+            data.display()
+        );
+        write_redis_shim(&bin, "redis-cli", &body);
+        let start = std::time::Instant::now();
+        let target = base.join("dump.rdb");
+        let err = redis_backup(&bin, &data, 6379, &target).unwrap_err();
+        assert!(err.contains("BGSAVE failed"), "{err}");
+        assert!(!target.exists(), "a failed requested save must not publish the foreign dump");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "backup took {:?}; a failed save must fail fast, not wait out the 60 s cap",
+            start.elapsed()
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn redis_restore_aof_check_refuses_appendonly_yes() {
         // R2-R12: a restore only replaces dump.rdb; with AOF
         // on Redis loads the AOF at startup and ignores the
@@ -3709,9 +3919,13 @@ DROP DATABASE appdb; --",
         assert!(redis_restore_aof_check(&data).is_ok(), "a commented appendonly is not AOF");
         fs::write(&conf, "appendonly no\n").unwrap();
         assert!(redis_restore_aof_check(&data).is_ok());
-        // A missing conf is not AOF (Redis defaults to off).
+        // R5-R3: a missing conf FAILS the check: the restart
+        // after the replace uses the same config path, and
+        // Redis exits when it cannot open an explicit config
+        // file, so the instance would be left offline.
         let _ = fs::remove_file(&conf);
-        assert!(redis_restore_aof_check(&data).is_ok());
+        let err = redis_restore_aof_check(&data).unwrap_err();
+        assert!(err.contains("missing"), "{err}");
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -3789,6 +4003,185 @@ DROP DATABASE appdb; --",
         let err = redis_restore_aof_check(&data).unwrap_err();
         assert!(err.contains("nesting"), "{err}");
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn split_redis_args_recognizes_quotes_after_an_unquoted_prefix() {
+        // R5-R2: sdssplitargs enters quote mode wherever a
+        // quote appears in a token, not only at its first
+        // character; a closing quote must be followed by
+        // whitespace or the end of the line.
+        assert_eq!(split_redis_args("appendonly y\"es\"").unwrap(), vec!["appendonly", "yes"]);
+        assert_eq!(split_redis_args("appendonly \"yes\"").unwrap(), vec!["appendonly", "yes"]);
+        assert_eq!(split_redis_args("appendonly 'yes'").unwrap(), vec!["appendonly", "yes"]);
+        assert_eq!(split_redis_args("key 'it\\'s'").unwrap(), vec!["key", "it's"]);
+        assert_eq!(split_redis_args("key \"\\x41\"").unwrap(), vec!["key", "A"]);
+        assert_eq!(split_redis_args("key \"\\xZZ\"").unwrap(), vec!["key", "xZZ"]);
+        assert_eq!(split_redis_args("key \"a b\" c").unwrap(), vec!["key", "a b", "c"]);
+        assert_eq!(split_redis_args("").unwrap(), Vec::<String>::new());
+        assert_eq!(split_redis_args("   ").unwrap(), Vec::<String>::new());
+        assert!(split_redis_args("appendonly y\"es\"x").is_err());
+        assert!(split_redis_args("appendonly \"yes\"x").is_err());
+        assert!(split_redis_args("appendonly \"yes").is_err());
+        assert!(split_redis_args("appendonly 'yes").is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn redis_restore_aof_check_reads_mid_token_quoted_values() {
+        // R5-R2: Redis parses `y"es"` as `yes`, so an included
+        // `appendonly y"es"` enables AOF.
+        let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        let data = base.join("data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("extra.conf"), "appendonly y\"es\"\n").unwrap();
+        fs::write(data.join("redis.conf"), "appendonly no\ninclude extra.conf\n").unwrap();
+        assert!(
+            redis_restore_aof_check(&data).is_err(),
+            "an included appendonly y\"es\" must be refused"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn redis_restore_aof_check_follows_dir_before_include() {
+        // R5-R4: `dir` chdirs immediately when Redis processes
+        // it, so a relative include after it resolves against
+        // the new directory, not the data dir.
+        let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        let data = base.join("data");
+        let other = base.join("other");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let conf = data.join("redis.conf");
+        // The data dir's own persistence.conf says no; the
+        // other dir's says yes. A `dir` before the include must
+        // make the check read the other one.
+        fs::write(data.join("persistence.conf"), "appendonly no\n").unwrap();
+        fs::write(other.join("persistence.conf"), "appendonly yes\n").unwrap();
+        fs::write(
+            &conf,
+            format!("appendonly no\ndir \"{}\"\ninclude persistence.conf\n", other.display()),
+        )
+        .unwrap();
+        assert!(
+            redis_restore_aof_check(&data).is_err(),
+            "the include must resolve against the dir set before it"
+        );
+        // A relative `dir` resolves against the current directory.
+        let sub = data.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("persistence.conf"), "appendonly yes\n").unwrap();
+        fs::write(&conf, "appendonly no\ndir sub\ninclude persistence.conf\n").unwrap();
+        assert!(
+            redis_restore_aof_check(&data).is_err(),
+            "a relative dir must move the include base"
+        );
+        // A `dir` inside an included file moves the directory
+        // for the lines that follow in the including file.
+        fs::write(data.join("first.conf"), format!("dir \"{}\"\n", other.display())).unwrap();
+        fs::write(&conf, "appendonly no\ninclude first.conf\ninclude persistence.conf\n").unwrap();
+        assert!(
+            redis_restore_aof_check(&data).is_err(),
+            "a dir in an included file must persist after the include returns"
+        );
+        // A `dir` that does not exist fails closed: Redis exits
+        // when chdir fails.
+        fs::write(&conf, "appendonly no\ndir /definitely/not/here\n").unwrap();
+        let err = redis_restore_aof_check(&data).unwrap_err();
+        assert!(err.contains("does not exist"), "{err}");
+        // A bare `dir` fails closed too.
+        fs::write(&conf, "appendonly no\ndir\n").unwrap();
+        assert!(redis_restore_aof_check(&data).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn redis_restore_aof_check_expands_globs_from_a_literal_data_dir() {
+        // R5-R5: a data dir whose name contains `[` must not
+        // turn into a character class when a relative glob
+        // include is expanded from it.
+        let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        let data = base.join("herd[dev]");
+        fs::create_dir_all(data.join("conf.d")).unwrap();
+        fs::write(data.join("conf.d").join("10-a.conf"), "appendonly yes\n").unwrap();
+        fs::write(data.join("redis.conf"), "appendonly no\ninclude conf.d/*.conf\n").unwrap();
+        assert!(
+            redis_restore_aof_check(&data).is_err(),
+            "a glob include under a data dir with `[` must still be found"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn redis_restore_aof_check_parses_glob_includes_as_one_concatenation() {
+        // R5-R6: Redis concatenates glob-matched files with no
+        // separator before parsing, so a trailing comment
+        // without a newline swallows the next file's first line.
+        let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        let data = base.join("data");
+        fs::create_dir_all(data.join("conf.d")).unwrap();
+        let conf = data.join("redis.conf");
+        // 10-a ends with a comment and NO trailing newline;
+        // 20-b opens with `appendonly no`. Redis sees one
+        // comment line `# noteappendonly no`, so the main
+        // `appendonly yes` stays in effect.
+        fs::write(data.join("conf.d").join("10-a.conf"), "# note").unwrap();
+        fs::write(data.join("conf.d").join("20-b.conf"), "appendonly no\n").unwrap();
+        fs::write(&conf, "appendonly yes\ninclude conf.d/*.conf\n").unwrap();
+        assert!(
+            redis_restore_aof_check(&data).is_err(),
+            "a glob file's `appendonly no` swallowed by a trailing comment must not turn AOF off"
+        );
+        // The same files WITH a trailing newline parse as
+        // expected: the `no` wins and the restore may proceed.
+        fs::write(data.join("conf.d").join("10-a.conf"), "# note\n").unwrap();
+        assert!(redis_restore_aof_check(&data).is_ok());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn redis_glob_component_match_is_not_exponential() {
+        // R5-C3: the naive `*` recursion retried overlapping
+        // suffixes, exponential in the number of `*` groups
+        // (12x `*a` against 40 `a`s took > 90 s). The memoized
+        // match is bounded by |pattern| x |name|.
+        let mut pattern = String::new();
+        for _ in 0..12 {
+            pattern.push_str("*a");
+        }
+        pattern.push_str("*b");
+        let name = "a".repeat(40);
+        let start = std::time::Instant::now();
+        assert!(!redis_glob_component_match(
+            &pattern.chars().collect::<Vec<_>>(),
+            &name.chars().collect::<Vec<_>>()
+        ));
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "glob match took {:?}; the matcher must be bounded, not exponential",
+            start.elapsed()
+        );
+        // Ordinary matches still work.
+        assert!(redis_glob_component_match(
+            &"*a*a*b".chars().collect::<Vec<_>>(),
+            &"aaab".chars().collect::<Vec<_>>()
+        ));
+        assert!(!redis_glob_component_match(
+            &"*a*b".chars().collect::<Vec<_>>(),
+            &"aaac".chars().collect::<Vec<_>>()
+        ));
+        assert!(redis_glob_component_match(
+            &"*.conf".chars().collect::<Vec<_>>(),
+            &"redis.conf".chars().collect::<Vec<_>>()
+        ));
+        assert!(!redis_glob_component_match(
+            &"*.conf".chars().collect::<Vec<_>>(),
+            &".hidden".chars().collect::<Vec<_>>()
+        ));
     }
 
     #[test]
