@@ -1937,10 +1937,17 @@ pub fn redis_backup(bin_dir: &Path, data_dir: &Path, port: u16, file: &Path) -> 
         // is kept for its checkability, not because stop alone
         // would lose memory: the SIGTERM shutdown already saves
         // when save points are configured.
+        // R11-R1: writes landing after the BGSAVE live only in
+        // memory, and the migration RESTARTS from the copy, so
+        // a shutdown save cut by the 3 s SIGKILL would drop
+        // them from the dataset itself (not just the backup).
+        // Pause writers first; resume them once the instance
+        // is started again (writers during the backup itself
+        // are fine, normal point-in-time semantics).
         let live = data_dir.join(&active);
         let dump = data_dir.join("dump.rdb");
         return Err(format!(
-            "the running instance saves under dbfilename {active:?}, not dump.rdb; a backup would copy a stale dump.rdb. Save the live snapshot first (BGSAVE), wait until INFO persistence shows rdb_bgsave_in_progress:0 and rdb_last_bgsave_status:ok, then stop the instance, copy {} to {}, set dbfilename dump.rdb in the configuration, start the instance, then back up again",
+            "the running instance saves under dbfilename {active:?}, not dump.rdb; a backup would copy a stale dump.rdb. Stop the application writing to this instance first (pause writes), so no write lands after the snapshot. Save the live snapshot first (BGSAVE), wait until INFO persistence shows rdb_bgsave_in_progress:0 and rdb_last_bgsave_status:ok. Stop the instance, copy {} to {}, set dbfilename dump.rdb in the configuration, start the instance, resume writes, then back up again",
             live.display(),
             dump.display()
         ));
@@ -2820,10 +2827,16 @@ pub fn redis_restore_active_matches_conf(
         // cannot be loaded, the restart fails and `db restore`
         // refuses a stopped service, so name the live file and
         // the way back so the operator is not stranded.
+        // R11-CU3: the copy is preceded by a checked save, so
+        // the rollback baseline is deterministically the live
+        // snapshot (and the file exists at all): without it the
+        // copy's currency depends on the shutdown save, which
+        // only happens when save points are configured — an
+        // unproven assumption for an operator-edited conf.
         let live = data_dir.join(&active);
         let dump = data_dir.join("dump.rdb");
         return Err(format!(
-            "the running instance saves under dbfilename {active:?}, but the configuration it would restart from names {conf:?}; restoring dump.rdb would not touch the live snapshot, and a rollback would put back a stale file. Stop the instance, copy {} to {}, set dbfilename dump.rdb in {}, start the instance, then restore again. If the instance does not start after the restart, set dbfilename back to {active:?} in {} and start it again; the live snapshot is still in {}",
+            "the running instance saves under dbfilename {active:?}, but the configuration it would restart from names {conf:?}; restoring dump.rdb would not touch the live snapshot, and a rollback would put back a stale file. Save the live snapshot first (BGSAVE), wait until INFO persistence shows rdb_bgsave_in_progress:0 and rdb_last_bgsave_status:ok. Stop the instance, copy {} to {}, set dbfilename dump.rdb in {}, start the instance, then restore again. If the instance does not start after the restart, set dbfilename back to {active:?} in {} and start it again; the live snapshot is still in {}",
             live.display(),
             dump.display(),
             conf_path.display(),
@@ -2844,16 +2857,19 @@ pub fn redis_restore_aof_check(data_dir: &Path) -> Result<(), String> {
         // since Redis 7.0 it is a protected config and the set
         // is refused on the daemon's default. The live file's
         // name is not known here (this check only reads the
-        // conf), so the copy step names it through `CONFIG GET
-        // dbfilename` instead of a path. R10-CU3: the copy IS
-        // needed. Without it a rollback after a failed restore
-        // puts back a stale `dump.rdb` (the hole R7-R5 named).
+        // conf), so the message tells the operator to read it
+        // with `CONFIG GET dbfilename` while the instance is
+        // still running — after the stop there is no instance
+        // to ask (R11-CR3). R10-CU3: the copy IS needed.
+        // Without it a rollback after a failed restore puts
+        // back a stale `dump.rdb` (the hole R7-R5 named).
         // R10-CR2: a restart that fails on an unloadable
         // `dump.rdb` strands the operator, so the message gives
-        // the way back.
+        // the way back. R11-CU3: the copy is preceded by the
+        // same checked save as the other restore message.
         let dump = data_dir.join("dump.rdb");
         return Err(format!(
-            "{} sets dbfilename to {name}; a restore only replaces dump.rdb, and Redis would load {name} instead. The live snapshot lives in the file the instance was started with. Editing the conf alone does not move it. Stop the instance, copy the live snapshot file (in {}, named by the running instance's dbfilename, see CONFIG GET dbfilename) to {} unless it already is dump.rdb, set dbfilename dump.rdb in the configuration, start the instance, then restore again. If the instance does not start after the restart, set dbfilename back to its previous value in the configuration and start it again",
+            "{} sets dbfilename to {name}; a restore only replaces dump.rdb, and Redis would load {name} instead. The live snapshot lives in the file the instance was started with. Editing the conf alone does not move it. While the instance is still running, save the live snapshot (BGSAVE), wait until INFO persistence shows rdb_bgsave_in_progress:0 and rdb_last_bgsave_status:ok, and note the live snapshot's name (CONFIG GET dbfilename). Stop the instance, copy that file (in {}) to {} unless it already is dump.rdb, set dbfilename dump.rdb in the configuration, start the instance, then restore again. If the instance does not start after the restart, set dbfilename back to its previous value in the configuration and start it again",
             conf.display(),
             data_dir.display(),
             dump.display()
@@ -4114,6 +4130,14 @@ DROP DATABASE appdb; --",
         // backup poll itself uses) before stopping.
         assert!(err.contains("rdb_bgsave_in_progress:0"), "{err}");
         assert!(err.contains("rdb_last_bgsave_status:ok"), "{err}");
+        // R11-R1: writes landing after the snapshot live only
+        // in memory, and the migration restarts from the copy,
+        // so a shutdown save cut by the 3 s SIGKILL would drop
+        // them from the dataset itself. The message must say to
+        // pause writers first and resume them after the
+        // instance is started again.
+        assert!(err.contains("pause writes"), "{err}");
+        assert!(err.contains("resume writes"), "{err}");
         assert!(err.contains("copy"), "{err}");
         let live = data.join("custom.rdb").display().to_string();
         assert!(err.contains(live.as_str()), "{err}");
@@ -4208,6 +4232,13 @@ DROP DATABASE appdb; --",
         assert!(err.contains("set dbfilename dump.rdb"), "{err}");
         assert!(err.contains("start the instance"), "{err}");
         assert!(err.contains("copy"), "{err}");
+        // R11-CU3: the copy must be preceded by a checked save,
+        // so the rollback baseline is deterministically the live
+        // snapshot (and the file exists at all) rather than the
+        // last save of unknown age.
+        assert!(err.contains("BGSAVE"), "{err}");
+        assert!(err.contains("rdb_bgsave_in_progress:0"), "{err}");
+        assert!(err.contains("rdb_last_bgsave_status:ok"), "{err}");
         let live = data.join("custom.rdb").display().to_string();
         assert!(err.contains(live.as_str()), "{err}");
         let dump = data.join("dump.rdb").display().to_string();
@@ -4887,6 +4918,17 @@ DROP DATABASE appdb; --",
         assert!(err.contains("start the instance"), "{err}");
         assert!(err.contains("copy"), "{err}");
         assert!(err.contains("CONFIG GET dbfilename"), "{err}");
+        // R11-CU3: same checked save before the copy as the
+        // other restore message. R11-CR3: the name must be read
+        // while the instance is still running — CONFIG GET needs
+        // a live instance, so it must come before the stop step.
+        assert!(err.contains("BGSAVE"), "{err}");
+        assert!(err.contains("rdb_bgsave_in_progress:0"), "{err}");
+        assert!(err.contains("rdb_last_bgsave_status:ok"), "{err}");
+        assert!(
+            err.find("CONFIG GET dbfilename").unwrap() < err.find("Stop the instance").unwrap(),
+            "{err}"
+        );
         let dump = data.join("dump.rdb").display().to_string();
         assert!(err.contains(dump.as_str()), "{err}");
         assert!(err.contains("does not start after the restart"), "{err}");
