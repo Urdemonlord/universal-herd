@@ -228,6 +228,87 @@ pub async fn create_service(
     client::call("services.create", Value::Object(params)).await.map_err(err_string)
 }
 
+#[tauri::command]
+pub async fn mail_status() -> Result<Value, String> {
+    client::call("mail.status", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn mail_list(
+    limit: Option<u32>,
+    start: Option<u32>,
+    query: Option<String>,
+) -> Result<Value, String> {
+    // Only the keys the caller gave are sent: a null `limit`
+    // must not override the daemon default.
+    let mut params = serde_json::Map::new();
+    if let Some(limit) = limit {
+        params.insert("limit".into(), json!(limit));
+    }
+    if let Some(start) = start {
+        params.insert("start".into(), json!(start));
+    }
+    if let Some(query) = query.filter(|q| !q.trim().is_empty()) {
+        params.insert("query".into(), json!(query));
+    }
+    client::call("mail.list", Value::Object(params)).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn mail_get(id: String) -> Result<Value, String> {
+    client::call("mail.get", json!({"id": id})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn mail_delete(id: String) -> Result<Value, String> {
+    client::call("mail.delete", json!({"id": id})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn mail_delete_all() -> Result<Value, String> {
+    client::call("mail.delete_all", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn mail_config() -> Result<Value, String> {
+    client::call("mail.config", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn mail_install() -> Result<Value, String> {
+    client::call("mail.install", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn mail_uninstall(delete_data: Option<bool>) -> Result<Value, String> {
+    let mut params = serde_json::Map::new();
+    if let Some(delete_data) = delete_data {
+        params.insert("delete_data".into(), json!(delete_data));
+    }
+    client::call("mail.uninstall", Value::Object(params)).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn mail_start() -> Result<Value, String> {
+    client::call("mail.start", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn mail_stop() -> Result<Value, String> {
+    client::call("mail.stop", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn mail_wire_env(path: String, username: Option<String>) -> Result<Value, String> {
+    let absolute = canonical_dir(&path)?;
+    let mut params = serde_json::Map::new();
+    params.insert("path".into(), json!(absolute));
+    if let Some(username) = username.filter(|u| !u.trim().is_empty()) {
+        params.insert("username".into(), json!(username));
+    }
+    client::call("mail.wire_env", Value::Object(params)).await.map_err(err_string)
+}
+
 /// Where the daemon binary lives.
 ///
 /// There is no standalone `herd-daemon` binary in this repo: the

@@ -16,10 +16,12 @@ use serde_json::Value;
 /// table, and 1.10 -> 1.11 for the Redis database service
 /// (`db.install redis`, Redis backup/restore without a
 /// `database` parameter, `db.connection` for redis), and
-/// 1.11 -> 1.12 for the `db.wire_env` method; see BSD:
+/// 1.11 -> 1.12 for the `db.wire_env` method, and 1.12 ->
+/// 1.13 for the `mail.*` methods (Mailpit SMTP sink,
+/// `mail.install`/`mail.wire_env`); see BSD:
 /// method or field changes must raise the protocol version, not
 /// just the app version.
-pub const PROTOCOL_VERSION: &str = "1.12";
+pub const PROTOCOL_VERSION: &str = "1.13";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {

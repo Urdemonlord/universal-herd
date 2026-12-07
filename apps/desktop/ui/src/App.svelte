@@ -81,6 +81,87 @@
     proxy: { running: boolean; port: number | null; tls_port: number | null };
     ca: { exists: boolean; trusted: string; detail: string };
   }
+  // `mail.status` (protocol 1.13): `messages` is null while Mailpit
+  // is stopped.
+  interface MailStatus {
+    installed: boolean;
+    running: boolean;
+    smtp_port: number;
+    ui_port: number;
+    messages: number | null;
+  }
+  // `mail.config`: `env` holds the literal `.env` lines, including
+  // the `<app-name>` placeholder for MAIL_USERNAME.
+  interface MailConfig {
+    host: string;
+    smtp_port: number;
+    ui_port: number;
+    env: string[];
+  }
+  // One Mailpit message, as the daemon proxies it: the summary
+  // fields from `GET /api/v1/messages` plus the detail fields from
+  // `GET /api/v1/message/{id}`. The body arrives as `Text`/`HTML`
+  // from Mailpit; the daemon contract names them `TextBody` /
+  // `HtmlBody`, so both spellings are read. `Attachments` is a
+  // count in the summary and a list of files in the detail.
+  interface MailAddress {
+    Name?: string;
+    Address?: string;
+  }
+  interface MailAttachment {
+    FileName?: string;
+    ContentType?: string;
+    Size?: number;
+  }
+  interface MailMessage {
+    ID: string;
+    From?: MailAddress;
+    To?: MailAddress[];
+    Subject?: string;
+    Created?: string;
+    Size?: number;
+    Attachments?: number | MailAttachment[];
+    Read?: boolean;
+    Tags?: string[];
+    Username?: string;
+    TextBody?: string;
+    Text?: string;
+    HtmlBody?: string;
+    HTML?: string;
+  }
+
+  function mailAddress(a?: MailAddress): string {
+    if (!a) return '-';
+    if (a.Name) return `${a.Name} <${a.Address ?? ''}>`;
+    return a.Address ?? '-';
+  }
+
+  function mailAddresses(list?: MailAddress[]): string {
+    if (!list || list.length === 0) return '-';
+    return list.map(mailAddress).join(', ');
+  }
+
+  function mailAttachmentCount(m: MailMessage): number {
+    return Array.isArray(m.Attachments) ? m.Attachments.length : (m.Attachments ?? 0);
+  }
+
+  function mailAttachmentNames(m: MailMessage): string[] {
+    if (!Array.isArray(m.Attachments)) return [];
+    return m.Attachments.map((a) => a.FileName ?? '(unnamed attachment)');
+  }
+
+  // Plain text first; the HTML body is shown as text, never rendered
+  // as HTML: mail content is untrusted (same rule as the Services
+  // log panel, which renders lines as plain text).
+  function mailBody(m: MailMessage): string {
+    return m.TextBody ?? m.Text ?? m.HtmlBody ?? m.HTML ?? '';
+  }
+
+  function formatMailTime(created?: string): string {
+    if (!created) return '-';
+    const d = new Date(created);
+    return Number.isNaN(d.getTime()) ? created : d.toLocaleString();
+  }
 
   // Unix seconds to a short date; '-' when there is no expiry.
   function formatExpiry(expires_at: number | null): string {
@@ -214,6 +295,23 @@
   let projectFilter = $state('All');
   let projectSearch = $state('');
   let linkDomainInput: HTMLInputElement | undefined = $state();
+  // Mail tab (protocol 1.13): loaded when the tab opens, never as
+  // part of the list refresh. `mailDetailGen` is separate from
+  // `mailGen` so opening a message cannot invalidate a list load.
+  let mailStatus = $state<MailStatus | null>(null);
+  let mailMessages = $state<MailMessage[]>([]);
+  let mailTotal = $state(0);
+  let mailQuery = $state('');
+  let mailLoading = $state(false);
+  let mailGen = 0;
+  let mailSelected = $state<MailMessage | null>(null);
+  let mailDetailLoading = $state(false);
+  let mailDetailGen = 0;
+  let mailConfig = $state<MailConfig | null>(null);
+  let mailDeleteData = $state(false);
+  let wirePath = $state('');
+  let wireUsername = $state('');
+  let wireResult = $state<{ path: string; keys: string[]; backup: string | null } | null>(null);
 
   // Lucide-style line icons (24x24, stroke) matching the FigCraft frames.
   // Overview = layout-grid, Projects = folder, Runtimes = package,
@@ -231,6 +329,8 @@
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 3 20 12 6 21 6 3"/></svg>',
     Domains:
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>',
+    Mail:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>',
     Containers:
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></svg>',
     Plugins:
@@ -246,6 +346,7 @@
     'Projects',
     'Runtimes',
     'Services',
+    'Mail',
     'Domains',
     'Containers',
     'Plugins',
@@ -259,6 +360,7 @@
     Projects: { sub: 'All projects on this machine.' },
     Runtimes: { sub: 'Languages and tools available on this machine.' },
     Services: { sub: 'Databases, caches, and background services.' },
+    Mail: { sub: 'Captured mail from local apps (Mailpit).' },
     Domains: { sub: 'Local domains and reverse proxy.' },
     Containers: { sub: 'Docker and Podman containers on this machine.' },
     Plugins: { sub: 'Third-party extensions for Herd.' },
@@ -372,6 +474,7 @@
   function goto(page: string) {
     active = page;
     notice = '';
+    if (page === 'Mail') void loadMail();
   }
 
   function addProject() {
@@ -428,6 +531,13 @@
     logService = null;
     logLines = [];
     logLoading = false;
+    mailStatus = null;
+    mailMessages = [];
+    mailTotal = 0;
+    mailSelected = null;
+    mailConfig = null;
+    mailGen++;
+    mailDetailGen++;
   }
 
   // Fetch one list without throwing: a failure becomes a per-list
@@ -1008,6 +1118,196 @@
     }
   }
 
+  // Mail tab: fetch status + list + config when the tab opens, and
+  // on manual Refresh. Same generation pattern as refreshGen: a
+  // load superseded by a newer one must not apply its results.
+  async function loadMail() {
+    const gen = ++mailGen;
+    mailLoading = true;
+    error = '';
+    try {
+      const [status, list, config] = await Promise.all([
+        invoke<MailStatus>('mail_status'),
+        invoke<{ total: number; messages: MailMessage[] }>('mail_list', {
+          limit: 50,
+          start: null,
+          query: mailQuery.trim() === '' ? null : mailQuery.trim(),
+        }),
+        invoke<MailConfig>('mail_config'),
+      ]);
+      if (gen !== mailGen) return;
+      mailStatus = status;
+      mailTotal = list.total;
+      mailMessages = list.messages;
+      mailConfig = config;
+    } catch (e) {
+      if (gen !== mailGen) return;
+      error = fail(e);
+    } finally {
+      if (gen === mailGen) mailLoading = false;
+    }
+  }
+
+  async function openMailDetail(id: string) {
+    const gen = ++mailDetailGen;
+    mailDetailLoading = true;
+    error = '';
+    try {
+      const value = await invoke<MailMessage>('mail_get', { id });
+      if (gen !== mailDetailGen) return;
+      mailSelected = value;
+    } catch (e) {
+      if (gen !== mailDetailGen) return;
+      error = fail(e);
+    } finally {
+      if (gen === mailDetailGen) mailDetailLoading = false;
+    }
+  }
+
+  // One action at a time, same guard as doToggleService. Every
+  // action below reloads the Mail tab, so the new status shows.
+  async function doMailInstall() {
+    if (busy) return;
+    busy = 'mail-install';
+    error = '';
+    notice = '';
+    try {
+      await invoke('mail_install');
+      notice = 'Mailpit installed.';
+      await loadMail();
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function doMailStart() {
+    if (busy) return;
+    busy = 'mail-start';
+    error = '';
+    notice = '';
+    try {
+      await invoke('mail_start');
+      notice = 'Mailpit started.';
+      await loadMail();
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function doMailStop() {
+    if (busy) return;
+    busy = 'mail-stop';
+    error = '';
+    notice = '';
+    try {
+      await invoke('mail_stop');
+      notice = 'Mailpit stopped.';
+      await loadMail();
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function doMailUninstall() {
+    if (busy) return;
+    if (
+      !(await askConfirm(
+        mailDeleteData
+          ? 'Uninstall Mailpit and delete all stored mail? This cannot be undone.'
+          : 'Uninstall Mailpit? Stored mail is kept.',
+      )) || busy
+    )
+      return;
+    busy = 'mail-uninstall';
+    error = '';
+    notice = '';
+    try {
+      await invoke('mail_uninstall', { delete_data: mailDeleteData });
+      notice = 'Mailpit uninstalled.';
+      mailSelected = null;
+      await loadMail();
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function doMailDelete(id: string) {
+    if (busy) return;
+    if (!(await askConfirm('Delete this message? This cannot be undone.')) || busy) return;
+    busy = 'mail-delete';
+    error = '';
+    notice = '';
+    try {
+      await invoke('mail_delete', { id });
+      if (mailSelected?.ID === id) mailSelected = null;
+      notice = 'Message deleted.';
+      await loadMail();
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function doMailDeleteAll() {
+    if (busy) return;
+    if (!(await askConfirm('Delete ALL captured messages? This cannot be undone.')) || busy)
+      return;
+    busy = 'mail-delete-all';
+    error = '';
+    notice = '';
+    try {
+      const res = await invoke<{ deleted: number }>('mail_delete_all');
+      mailSelected = null;
+      notice = `Deleted ${res.deleted} message${res.deleted === 1 ? '' : 's'}.`;
+      await loadMail();
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function doMailWireEnv() {
+    if (busy) return;
+    busy = 'mail-wire-env';
+    error = '';
+    notice = '';
+    try {
+      const res = await invoke<{ path: string; keys: string[]; backup: string | null }>(
+        'mail_wire_env',
+        {
+          path: wirePath,
+          username: wireUsername.trim() === '' ? null : wireUsername,
+        },
+      );
+      wireResult = res;
+      notice = `Wired ${res.keys.length} mail key(s) into ${res.path}.`;
+      await loadMail();
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function openMailBrowser() {
+    const port = mailStatus?.ui_port ?? 8025;
+    try {
+      await openUrl(`http://127.0.0.1:${port}`);
+    } catch (e) {
+      error = fail(e);
+    }
+  }
+
   onMount(() => {
     refresh();
   });
@@ -1462,6 +1762,121 @@
             </div>
           {/if}
         {/if}
+      {:else if active === 'Mail'}
+        <div class="section-head"><h3><span class="sec-num">01</span>Mail</h3><span style="display: flex; align-items: center; gap: 12px;"><span class="sec-side">{connected ? `${mailTotal} MESSAGE${mailTotal === 1 ? '' : 'S'}` : ''}</span><button class="btn-small" onclick={() => void loadMail()} disabled={!connected || mailLoading}>{mailLoading ? 'Loading…' : 'Refresh'}</button></span></div>
+        <div class="panel">
+          <div class="panel-head"><h3>Mailpit</h3><span class="panel-side">{mailStatus ? (mailStatus.running ? 'RUNNING' : mailStatus.installed ? 'INSTALLED, STOPPED' : 'NOT INSTALLED') : 'UNKNOWN'}</span></div>
+          {#if mailStatus}
+            <div class="kv-row"><span class="kv-key">SMTP</span><span class="kv-val mono">127.0.0.1:{mailStatus.smtp_port}</span></div>
+            <div class="kv-row"><span class="kv-key">Web UI</span><span class="kv-val mono">127.0.0.1:{mailStatus.ui_port}</span></div>
+            <div class="kv-row"><span class="kv-key">Messages</span><span class="kv-val">{mailStatus.messages ?? '— (not running)'}</span></div>
+          {:else}
+            <p class="panel-sub">Mail status unknown. Open the Mail tab to load it.</p>
+          {/if}
+          <div style="margin-top: 16px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+            {#if mailStatus?.running}
+              <button class="btn-small" onclick={() => void doMailStop()} aria-disabled={busy === 'mail-stop'}>{busy === 'mail-stop' ? 'Stopping…' : 'Stop'}</button>
+            {:else}
+              <button class="btn-small" onclick={() => void doMailStart()} aria-disabled={busy === 'mail-start'}>{busy === 'mail-start' ? 'Starting…' : 'Start'}</button>
+            {/if}
+            {#if !mailStatus?.installed}
+              <button class="btn-small" onclick={() => void doMailInstall()} aria-disabled={busy === 'mail-install'}>{busy === 'mail-install' ? 'Installing…' : 'Install'}</button>
+            {/if}
+            <button class="btn-small" onclick={() => void doMailUninstall()} aria-disabled={busy === 'mail-uninstall'}>{busy === 'mail-uninstall' ? 'Uninstalling…' : 'Uninstall'}</button>
+            <label style="display: flex; gap: 6px; align-items: center; font-size: 12px;"><input type="checkbox" bind:checked={mailDeleteData} /> Delete stored mail on uninstall</label>
+            <button class="btn-small" onclick={() => void openMailBrowser()}>Open in browser</button>
+          </div>
+          <p class="panel-sub" style="margin-top: 10px; margin-bottom: 0;">Mailpit catches outgoing mail from local apps instead of sending it. "Open in browser" opens the Mailpit web UI (attachments download there).</p>
+        </div>
+        <div class="toolbar">
+          <input class="search-input" type="text" placeholder="⌕  Search mail (or tag:app-name)..." bind:value={mailQuery} onkeydown={(e) => { if (e.key === 'Enter') void loadMail(); }} aria-label="Search mail" />
+          <button class="btn-small" onclick={() => void loadMail()} disabled={!connected || mailLoading}>Search</button>
+          {#if mailQuery}<button class="btn-small" onclick={() => { mailQuery = ''; void loadMail(); }}>Clear</button>{/if}
+        </div>
+        {#if connected && mailMessages.length === 0}
+          <div class="empty-state">
+            <div class="empty-icon">✉</div>
+            <h2>No captured mail.</h2>
+            <p>No messages yet. Start Mailpit, wire a project (below), and send mail from the app to see it here.</p>
+          </div>
+        {:else if connected}
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>From</th><th>To</th><th>Subject</th><th>Received</th><th>Attachments</th><th>Tag / user</th><th>Action</th></tr></thead>
+              <tbody>
+                {#each mailMessages as m (m.ID)}
+                  <tr>
+                    <td>{mailAddress(m.From)}</td>
+                    <td>{mailAddresses(m.To)}</td>
+                    <td><strong>{m.Subject ?? '(no subject)'}</strong></td>
+                    <td>{formatMailTime(m.Created)}</td>
+                    <td>{mailAttachmentCount(m)}</td>
+                    <td>{(m.Tags ?? []).join(', ') || m.Username || '-'}</td>
+                    <td>
+                      <button class="text-action" onclick={() => void openMailDetail(m.ID)}>View</button>
+                      <button class="text-action" onclick={() => void doMailDelete(m.ID)} aria-disabled={busy === 'mail-delete'}>Delete</button>
+                    </td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+          <div style="margin-top: 12px;">
+            <button class="btn-small" onclick={() => void doMailDeleteAll()} aria-disabled={busy === 'mail-delete-all'}>{busy === 'mail-delete-all' ? 'Deleting…' : 'Delete all'}</button>
+          </div>
+        {/if}
+        {#if mailSelected}
+          <div class="panel">
+            <div class="panel-head"><h3>{mailSelected.Subject ?? '(no subject)'}</h3><button class="btn-small" onclick={() => { mailSelected = null; }}>Close</button></div>
+            <div class="kv-row"><span class="kv-key">From</span><span class="kv-val">{mailAddress(mailSelected.From)}</span></div>
+            <div class="kv-row"><span class="kv-key">To</span><span class="kv-val">{mailAddresses(mailSelected.To)}</span></div>
+            <div class="kv-row"><span class="kv-key">Received</span><span class="kv-val">{formatMailTime(mailSelected.Created)}</span></div>
+            {#if mailSelected.Tags?.length}<div class="kv-row"><span class="kv-key">Tags</span><span class="kv-val">{mailSelected.Tags.join(', ')}</span></div>{/if}
+            {#if mailSelected.Username}<div class="kv-row"><span class="kv-key">Username</span><span class="kv-val">{mailSelected.Username}</span></div>{/if}
+            {#if mailAttachmentNames(mailSelected).length > 0}
+              <div class="kv-row"><span class="kv-key">Attachments</span><span class="kv-val">{mailAttachmentNames(mailSelected).join(', ')}</span></div>
+              <p class="panel-sub">Attachments download from the Mailpit web UI ("Open in browser" above). This tab lists file names only.</p>
+            {/if}
+            {#if mailDetailLoading}
+              <p class="panel-sub">Loading message…</p>
+            {:else if mailBody(mailSelected)}
+              <pre class="log-body">{mailBody(mailSelected)}</pre>
+            {:else}
+              <p class="panel-sub">This message has no text body.</p>
+            {/if}
+            <div style="display: flex; gap: 8px; margin-top: 12px;">
+              <button class="btn-small" onclick={() => void doMailDelete(mailSelected?.ID ?? '')} aria-disabled={busy === 'mail-delete'}>Delete</button>
+            </div>
+          </div>
+        {/if}
+        <div class="panel">
+          <div class="panel-head"><h3>SMTP settings (.env)</h3></div>
+          {#if mailConfig}
+            <div class="kv-row"><span class="kv-key">Host</span><span class="kv-val mono">{mailConfig.host}</span></div>
+            <div class="kv-row"><span class="kv-key">SMTP port</span><span class="kv-val mono">{mailConfig.smtp_port}</span></div>
+            <div class="kv-row"><span class="kv-key">Web UI port</span><span class="kv-val mono">{mailConfig.ui_port}</span></div>
+            <pre class="log-body">{mailConfig.env.join('\n')}</pre>
+            <p class="panel-sub">Replace {'<app-name>'} with your app's APP_NAME, or use Wire below and it is filled in from the project.</p>
+          {:else}
+            <p class="panel-sub">SMTP settings unknown. Open the Mail tab to load them.</p>
+          {/if}
+          <div class="forms-panel" style="margin-top: 16px;">
+            <h4>Wire into a project</h4>
+            <p>Write the mail keys into a Laravel project's .env. Only the mail keys are touched; a backup is taken before the first change.</p>
+            <div class="form-row">
+              <span class="row-label">PATH</span>
+              <input type="text" placeholder="Project path" bind:value={wirePath} aria-label="Project path to wire mail settings into" />
+            </div>
+            <div class="form-row">
+              <span class="row-label">USERNAME</span>
+              <input type="text" placeholder="SMTP username (empty for APP_NAME)" bind:value={wireUsername} aria-label="SMTP username, empty for the project's APP_NAME" />
+              <button class="btn-small" onclick={() => void doMailWireEnv()} disabled={busy === 'mail-wire-env' || !connected || !wirePath}>{busy === 'mail-wire-env' ? 'Wiring…' : 'Wire'}</button>
+            </div>
+            {#if wireResult}
+              <p class="panel-sub">Wired {wireResult.keys.length} key(s) into {wireResult.path}. Backup: {wireResult.backup ?? 'none (no previous backup)'}.</p>
+            {/if}
+          </div>
+        </div>
       {:else if active === 'Domains'}
         <div class="section-head"><h3><span class="sec-num">01</span>Local domains</h3></div>
         {#if connected && domains.length === 0}
