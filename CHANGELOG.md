@@ -5,6 +5,37 @@ in spirit: one section per release, grouped by area.
 
 ## [Unreleased]
 
+### Mail (G6): Mailpit SMTP sink
+
+- New `mail.*` (protocol 1.12 to 1.13, schema stays 3): Mailpit
+  as the local SMTP sink (`mail.install/start/stop/status`,
+  `mail.list/get/delete/delete_all`, `mail.config`,
+  `mail.wire_env`) plus `herd mail ...` CLI and a Mail tab in
+  the desktop. SMTP 2525, web UI 8025, loopback only, auth
+  accept-any with an empty password (dev-only), retention 500
+  messages (Mailpit default). One shared inbox + search/tag
+  (`tag:<app-name>` filters by SMTP username); no per-project
+  inbox in v0.4.0. `mail.config` prints the `.env` values
+  (`MAIL_MAILER=smtp`, `MAIL_HOST=127.0.0.1`,
+  `MAIL_PORT=2525`, `MAIL_USERNAME=<app-name>` placeholder,
+  `MAIL_PASSWORD=` empty); `mail.wire_env` writes them into a
+  Laravel project's `.env` with the same semantics as
+  `db.wire_env` (only the mail keys, backup
+  `.env.universal-herd.bak` before the first change, atomic
+  write, known project + Laravel only, username defaults to
+  `APP_NAME`). The desktop tab shows status + message list +
+  detail (text body as plain text, never rendered HTML) +
+  config/wire-env form; attachments are listed by file name
+  only and download from the Mailpit web UI ("Open in
+  browser"). There is no `mail.attachment` in this PR.
+- Not in this PR: per-project inbox, retention setting,
+  attachment download from the panel, `mail.versions`,
+  multi-instance, Docker. The `.env` values against a real
+  Laravel mailer are still live-only (spike S2 proved the
+  transport over raw SMTP, not the Laravel mailer itself);
+  integration against a real Laravel mailer is verified after
+  the patch merges.
+
 ### Managed database services (v2: Redis)
 
 - Redis joins `db.*` (protocol 1.10 to 1.11, schema stays 3):

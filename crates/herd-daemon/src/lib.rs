@@ -19,6 +19,9 @@ use install::{
     InstallUrls, Installed, RustlsHttpClient, clear_pending_install, ensure_composer_phar,
     install_node, install_php_system, install_php_windows, reconcile_pending_installs,
 };
+use mail::{
+    MAILPIT_SERVICE_NAME, MAILPIT_SMTP_PORT, MAILPIT_UI_PORT, MailpitApiError, MailpitClient,
+};
 use proxy::ProxyHandle;
 use runtimes::{
     InstallAction, InstallEnv, ResolveError, RuntimeInfo, SOURCE_SYSTEM_MANAGER,
@@ -56,6 +59,7 @@ pub mod dns;
 pub mod env;
 pub mod gpg;
 pub mod install;
+pub mod mail;
 pub mod proxy;
 pub mod runtimes;
 pub mod state;
@@ -183,6 +187,16 @@ pub struct DaemonState {
     /// handler takes this lock twice, and no store reader
     /// takes it, so this order cannot deadlock.
     wire: Mutex<()>,
+    /// Serializes mail lifecycle operations: `mail.install`,
+    /// `mail.uninstall`, `mail.start`, and `mail.stop` all take
+    /// this lock and hold it through the whole handler, so an
+    /// uninstall cannot remove the service definition while a
+    /// start is registering it. Lock order: this lock before
+    /// any store or supervisor lock, never the reverse, and no
+    /// handler holds this lock together with `db`. `mail.wire_env`
+    /// does NOT take it: it uses the `wire` lock like
+    /// `db.wire_env`, because wiring is config, not lifecycle.
+    mail: Mutex<()>,
     /// The running HTTP proxy (PR-1), if `proxy.start` was called.
     /// Only the proxy handlers touch this slot; the HTTP request
     /// handler never locks it, so it cannot deadlock against the
@@ -221,6 +235,7 @@ impl DaemonState {
             runtimes: Mutex::new(()),
             db: Mutex::new(()),
             wire: Mutex::new(()),
+            mail: Mutex::new(()),
             proxy: Mutex::new(None),
             dns: Mutex::new(None),
         }))
@@ -253,6 +268,15 @@ pub async fn run() -> Result<()> {
     {
         let state = Arc::clone(&state);
         tokio::spawn(async move { start_autostart_db_services(&state).await });
+    }
+    // Mail (v0.4.0, Q1 ON): autostart is the install itself —
+    // there is no autostart flag in v0.4.0, so an installed
+    // Mailpit starts with the daemon. Best-effort like the
+    // database autostart: a failed start is logged, never a
+    // failed boot.
+    {
+        let state = Arc::clone(&state);
+        tokio::spawn(async move { start_autostart_mail(&state).await });
     }
     info!(port = DEFAULT_PORT, "Universal Herd daemon started");
     serve(listener, state, token).await
@@ -1103,6 +1127,59 @@ async fn start_autostart_db_services(state: &DaemonState) {
             ),
         }
     }
+}
+
+/// Mail (v0.4.0, Q1 ON): an installed Mailpit starts with the
+/// daemon — autostart is the install itself, there is no
+/// autostart flag in v0.4.0. Same best-effort shape as the
+/// database autostart: a failure is logged, never a failed boot.
+/// No readiness poll here either (the database autostart does
+/// not poll); `mail.status` reports the truth afterwards.
+async fn start_autostart_mail(state: &DaemonState) {
+    let def = {
+        let store = state.store.read().await;
+        store.service(MAILPIT_SERVICE_NAME).cloned()
+    };
+    let Some(def) = def else {
+        return;
+    };
+    let mut supervisor = state.supervisor.lock().await;
+    if supervisor.is_running(MAILPIT_SERVICE_NAME) {
+        return;
+    }
+    match supervisor.start(&def).await {
+        Ok(pid) => info!(service = MAILPIT_SERVICE_NAME, pid, "autostarted mailpit service"),
+        Err(message) => warn!(
+            service = MAILPIT_SERVICE_NAME,
+            %message,
+            "failed to autostart mailpit service; start it with mail.start"
+        ),
+    }
+}
+
+/// Whether the `mailpit` service is running right now
+/// (reaps exited children first, like every other status read).
+async fn mail_is_running(state: &DaemonState) -> bool {
+    let mut supervisor = state.supervisor.lock().await;
+    supervisor.is_running(MAILPIT_SERVICE_NAME)
+}
+
+/// Start/readiness failure message: the reason, the supervisor
+/// log path, and the log tail when it says anything (a bind
+/// conflict shows up there as `address already in use`).
+async fn mail_start_failure_message(state: &DaemonState, reason: &str) -> String {
+    let (log_path, tail) = {
+        let supervisor = state.supervisor.lock().await;
+        let path = supervisor.log_path(MAILPIT_SERVICE_NAME);
+        let tail = supervisor.logs(MAILPIT_SERVICE_NAME, 10).unwrap_or_default();
+        (path, tail)
+    };
+    let mut message = format!("{reason}; check {}", log_path.display());
+    if !tail.is_empty() {
+        message.push_str("\nlast log lines:\n");
+        message.push_str(&tail.join("\n"));
+    }
+    message
 }
 
 /// Load a database service row and require it to be running, for
@@ -4701,6 +4778,583 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     "keys": result.keys,
                     "backup": backup,
                     "running": running,
+                    "note": note,
+                }),
+            )
+        }
+        "mail.install" => {
+            // One mail-lifecycle lock for the whole handler (see
+            // the `mail` field): the install + register cannot
+            // interleave with an uninstall removing the same
+            // service. The download runs on a blocking thread
+            // (network + file I/O), like `db.install`.
+            let _mail_lock = state.mail.lock().await;
+            {
+                let store = state.store.read().await;
+                if store.service(MAILPIT_SERVICE_NAME).is_some() {
+                    return invalid_params(request.id, "mailpit is already installed");
+                }
+            }
+            let config_dir = state.config_dir().to_path_buf();
+            let installed = match tokio::task::spawn_blocking(move || {
+                mail::install_mailpit(&config_dir, &RustlsHttpClient::new())
+            })
+            .await
+            {
+                Ok(Ok(installed)) => installed,
+                Ok(Err(message)) => return internal_error(request.id, message),
+                Err(error) => {
+                    return internal_error(
+                        request.id,
+                        format!("mail install task failed: {error}"),
+                    );
+                }
+            };
+            let def = mail::mailpit_service_def(&installed.path, state.config_dir());
+            let mut store = state.store.write().await;
+            match store.apply(|s| s.add_service(def)) {
+                Ok(()) => Response::success(
+                    request.id,
+                    json!({
+                        "version": installed.version,
+                        "source": installed.source,
+                        "path": installed.path.display().to_string(),
+                    }),
+                ),
+                Err(error) => {
+                    // The row did not land: a downloaded binary
+                    // with no definition would be orphaned, so
+                    // it goes away again. A system binary is
+                    // never touched.
+                    if installed.source == "downloaded" {
+                        let _ = fs::remove_file(&installed.path);
+                    }
+                    state_error(request.id, error)
+                }
+            }
+        }
+        "mail.uninstall" => {
+            let delete_data = match request.params.get("delete_data") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => {
+                    return invalid_params(request.id, "params.delete_data must be a boolean");
+                }
+            };
+            let _mail_lock = state.mail.lock().await;
+            let def = {
+                let store = state.store.read().await;
+                match store.service(MAILPIT_SERVICE_NAME).cloned() {
+                    Some(def) => def,
+                    None => {
+                        return invalid_params(
+                            request.id,
+                            "mailpit is not installed; run mail.install first",
+                        );
+                    }
+                }
+            };
+            // Stop first; a service that is not running is not
+            // an error here. A stop that fails after the
+            // running check is: like `db.uninstall`, it is
+            // reported instead of leaving a running mailpit
+            // with no definition behind.
+            let log_path = {
+                let mut supervisor = state.supervisor.lock().await;
+                let log_path = supervisor.log_path(MAILPIT_SERVICE_NAME);
+                if supervisor.is_running(MAILPIT_SERVICE_NAME)
+                    && let Err(message) = supervisor.stop(MAILPIT_SERVICE_NAME).await
+                {
+                    return internal_error(request.id, message);
+                }
+                log_path
+            };
+            // The binary goes away only when the daemon
+            // downloaded it: a system binary on PATH belongs to
+            // the operator, never to this uninstall.
+            let binary = PathBuf::from(&def.command);
+            if binary == mail::mailpit_binary_path(state.config_dir()) {
+                match fs::remove_file(&binary) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return internal_error(
+                            request.id,
+                            format!("cannot remove {}: {error}", binary.display()),
+                        );
+                    }
+                }
+            }
+            // The supervisor log goes away with the service, like
+            // `db.uninstall`: a stale mailpit.log would outlive
+            // the install it describes.
+            if let Err(error) = remove_file_if_exists(&log_path) {
+                return internal_error(request.id, error);
+            }
+            {
+                let mut store = state.store.write().await;
+                if let Err(error) = store.apply(|s| s.remove_service(MAILPIT_SERVICE_NAME)) {
+                    return state_error(request.id, error);
+                }
+            }
+            if delete_data {
+                let dir = mail::mailpit_dir(state.config_dir());
+                match fs::remove_dir_all(&dir) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return internal_error(
+                            request.id,
+                            format!(
+                                "mailpit was uninstalled but {} could not be removed: {error}",
+                                dir.display()
+                            ),
+                        );
+                    }
+                }
+            }
+            Response::success(request.id, json!({"removed": true}))
+        }
+        "mail.start" => {
+            let _mail_lock = state.mail.lock().await;
+            let def = {
+                let store = state.store.read().await;
+                match store.service(MAILPIT_SERVICE_NAME).cloned() {
+                    Some(def) => def,
+                    None => {
+                        return invalid_params(
+                            request.id,
+                            "mailpit is not installed; run mail.install first",
+                        );
+                    }
+                }
+            };
+            {
+                let mut supervisor = state.supervisor.lock().await;
+                if supervisor.is_running(MAILPIT_SERVICE_NAME) {
+                    return Response::success(request.id, json!({"running": true}));
+                }
+            }
+            if let Err(error) = {
+                let mut supervisor = state.supervisor.lock().await;
+                supervisor.start(&def).await
+            } {
+                let message = mail_start_failure_message(
+                    &state,
+                    &format!("could not start mailpit: {error}"),
+                )
+                .await;
+                // The install stays: a failed start (a port
+                // conflict, a missing directory) is transient,
+                // and destroying the definition + binary would
+                // force a re-download to retry it.
+                return internal_error(request.id, message);
+            }
+            if let Err(error) = mail::wait_mailpit_ready().await {
+                {
+                    let mut supervisor = state.supervisor.lock().await;
+                    let _ = supervisor.stop(MAILPIT_SERVICE_NAME).await;
+                }
+                let message = mail_start_failure_message(
+                    &state,
+                    &format!("mailpit started but did not become ready: {error}"),
+                )
+                .await;
+                // The install stays, same as above: the operator
+                // fixes the cause and retries `mail.start`.
+                return internal_error(request.id, message);
+            }
+            Response::success(request.id, json!({"running": true}))
+        }
+        "mail.stop" => {
+            let _mail_lock = state.mail.lock().await;
+            let mut supervisor = state.supervisor.lock().await;
+            if !supervisor.is_running(MAILPIT_SERVICE_NAME) {
+                return Response::success(request.id, json!({"running": false}));
+            }
+            match supervisor.stop(MAILPIT_SERVICE_NAME).await {
+                Ok(_) => Response::success(request.id, json!({"running": false})),
+                Err(error) => internal_error(request.id, error),
+            }
+        }
+        "mail.status" => {
+            let (installed, running) = {
+                let store = state.store.read().await;
+                let installed = store.service(MAILPIT_SERVICE_NAME).is_some();
+                drop(store);
+                let mut supervisor = state.supervisor.lock().await;
+                let running = supervisor.is_running(MAILPIT_SERVICE_NAME);
+                (installed, running)
+            };
+            let messages = if running {
+                let client = MailpitClient::new();
+                match client.get_json("/api/v1/messages?limit=1").await {
+                    Ok(body) => match mail::mailpit_list_total(&body) {
+                        Some(total) => Value::from(total),
+                        None => {
+                            return internal_error(
+                                request.id,
+                                "Mailpit API GET /api/v1/messages?limit=1 did not report a message total",
+                            );
+                        }
+                    },
+                    Err(MailpitApiError::NotFound) => {
+                        return internal_error(
+                            request.id,
+                            "Mailpit API GET /api/v1/messages?limit=1 returned HTTP 404",
+                        );
+                    }
+                    Err(MailpitApiError::Failed(message)) => {
+                        return internal_error(request.id, message);
+                    }
+                }
+            } else {
+                Value::Null
+            };
+            Response::success(
+                request.id,
+                json!({
+                    "installed": installed,
+                    "running": running,
+                    "smtp_port": MAILPIT_SMTP_PORT,
+                    "ui_port": MAILPIT_UI_PORT,
+                    "messages": messages,
+                }),
+            )
+        }
+        "mail.list" => {
+            let limit = match request.params.get("limit") {
+                None | Some(Value::Null) => 50u64,
+                Some(Value::Number(number)) => match number.as_u64() {
+                    Some(value) => value,
+                    None => {
+                        return invalid_params(
+                            request.id,
+                            "params.limit must be a non-negative integer",
+                        );
+                    }
+                },
+                Some(_) => return invalid_params(request.id, "params.limit must be a number"),
+            };
+            let limit = limit.clamp(1, 500);
+            let start = match request.params.get("start") {
+                None | Some(Value::Null) => 0u64,
+                Some(Value::Number(number)) => match number.as_u64() {
+                    Some(value) => value,
+                    None => {
+                        return invalid_params(
+                            request.id,
+                            "params.start must be a non-negative integer",
+                        );
+                    }
+                },
+                Some(_) => return invalid_params(request.id, "params.start must be a number"),
+            };
+            let query = match request.params.get("query") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(query)) => Some(query.clone()),
+                Some(_) => return invalid_params(request.id, "params.query must be a string"),
+            };
+            if !mail_is_running(&state).await {
+                return invalid_params(
+                    request.id,
+                    "mailpit is not running; start it with mail.start",
+                );
+            }
+            let path = match &query {
+                Some(query) => format!(
+                    "/api/v1/search?query={}&limit={limit}&start={start}",
+                    mail::url_encode_query(query)
+                ),
+                None => format!("/api/v1/messages?limit={limit}&start={start}"),
+            };
+            let client = MailpitClient::new();
+            let body = match client.get_json(&path).await {
+                Ok(body) => body,
+                Err(MailpitApiError::NotFound) => {
+                    return internal_error(
+                        request.id,
+                        format!("Mailpit API GET {path} returned HTTP 404"),
+                    );
+                }
+                Err(MailpitApiError::Failed(message)) => {
+                    return internal_error(request.id, message);
+                }
+            };
+            let total = mail::mailpit_list_total(&body).unwrap_or(0);
+            let messages = mail::mailpit_messages(&body);
+            Response::success(request.id, json!({"total": total, "messages": messages}))
+        }
+        "mail.get" => {
+            let id = match required_str(&request, "id") {
+                Ok(id) => id.to_string(),
+                Err(response) => return response,
+            };
+            if let Err(message) = mail::validate_message_id(&id) {
+                return invalid_params(request.id, message);
+            }
+            if !mail_is_running(&state).await {
+                return invalid_params(
+                    request.id,
+                    "mailpit is not running; start it with mail.start",
+                );
+            }
+            let client = MailpitClient::new();
+            match client.get_json(&format!("/api/v1/message/{id}")).await {
+                Ok(body) => Response::success(request.id, body),
+                Err(MailpitApiError::NotFound) => invalid_params(request.id, "message not found"),
+                Err(MailpitApiError::Failed(message)) => internal_error(request.id, message),
+            }
+        }
+        "mail.delete" => {
+            let id = match required_str(&request, "id") {
+                Ok(id) => id.to_string(),
+                Err(response) => return response,
+            };
+            if let Err(message) = mail::validate_message_id(&id) {
+                return invalid_params(request.id, message);
+            }
+            if !mail_is_running(&state).await {
+                return invalid_params(
+                    request.id,
+                    "mailpit is not running; start it with mail.start",
+                );
+            }
+            let client = MailpitClient::new();
+            // Mailpit has no per-message DELETE endpoint, and a
+            // delete-by-IDs of an unknown id is a silent no-op
+            // (HTTP 200), so existence is checked first: a
+            // missing message is -32602, not a fake success.
+            match client.get_json(&format!("/api/v1/message/{id}")).await {
+                Ok(_) => {}
+                Err(MailpitApiError::NotFound) => {
+                    return invalid_params(request.id, "message not found");
+                }
+                Err(MailpitApiError::Failed(message)) => {
+                    return internal_error(request.id, message);
+                }
+            }
+            match client.delete_raw("/api/v1/messages", Some(json!({"IDs": [id]}))).await {
+                Ok(_) => Response::success(request.id, json!({"deleted": true})),
+                Err(MailpitApiError::NotFound) => internal_error(
+                    request.id,
+                    "Mailpit API DELETE /api/v1/messages returned HTTP 404",
+                ),
+                Err(MailpitApiError::Failed(message)) => internal_error(request.id, message),
+            }
+        }
+        "mail.delete_all" => {
+            if !mail_is_running(&state).await {
+                return invalid_params(
+                    request.id,
+                    "mailpit is not running; start it with mail.start",
+                );
+            }
+            let client = MailpitClient::new();
+            // Mailpit's delete-all answers the plain text `ok`
+            // with no count, so the total is read first.
+            let before = match client.get_json("/api/v1/messages?limit=1").await {
+                Ok(body) => match mail::mailpit_list_total(&body) {
+                    Some(total) => total,
+                    None => {
+                        return internal_error(
+                            request.id,
+                            "Mailpit API GET /api/v1/messages?limit=1 did not report a message total",
+                        );
+                    }
+                },
+                Err(MailpitApiError::NotFound) => {
+                    return internal_error(
+                        request.id,
+                        "Mailpit API GET /api/v1/messages?limit=1 returned HTTP 404",
+                    );
+                }
+                Err(MailpitApiError::Failed(message)) => {
+                    return internal_error(request.id, message);
+                }
+            };
+            match client.delete_raw("/api/v1/messages", None).await {
+                Ok(_) => Response::success(request.id, json!({"deleted": before})),
+                Err(MailpitApiError::NotFound) => internal_error(
+                    request.id,
+                    "Mailpit API DELETE /api/v1/messages returned HTTP 404",
+                ),
+                Err(MailpitApiError::Failed(message)) => internal_error(request.id, message),
+            }
+        }
+        "mail.config" => Response::success(
+            request.id,
+            json!({
+                "host": "127.0.0.1",
+                "smtp_port": MAILPIT_SMTP_PORT,
+                "ui_port": MAILPIT_UI_PORT,
+                "env": mail::mail_config_env(),
+            }),
+        ),
+        "mail.wire_env" => {
+            let path = match canonical_dir(&request, "path") {
+                Ok(path) => path,
+                Err(response) => return response,
+            };
+            let username_param = match request.params.get("username") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(username)) => Some(username.clone()),
+                Some(_) => {
+                    return invalid_params(request.id, "params.username must be a string");
+                }
+            };
+            if let Some(username) = &username_param
+                && let Err(message) = mail::validate_mail_username(username)
+            {
+                return invalid_params(request.id, message);
+            }
+            // The scope check runs before any side effect, like
+            // `db.wire_env`: a failed wire on an unknown or
+            // non-Laravel project must not touch the `.env`.
+            // No `mail` lock is taken here and no install is
+            // required: the `.env` values are pure config, and
+            // wiring them does not need the service (a conscious
+            // deviation from `db.wire_env`, which refuses an
+            // uninstalled service).
+            let state_snapshot = {
+                let store = state.store.read().await;
+                store.state.clone()
+            };
+            let path_for_task = path.clone();
+            let scoped = tokio::task::spawn_blocking(move || {
+                let known = known_projects_in(&state_snapshot, KNOWN_SCAN_DEPTH);
+                if !known.iter().any(|(project, _, _)| same_project(&project.path, &path_for_task))
+                {
+                    return Err(format!(
+                        "project at {} is not known to the daemon; park its parent with projects.park or link it with projects.link first",
+                        path_for_task.display()
+                    ));
+                }
+                if !env::looks_like_laravel(&path_for_task) {
+                    return Err(format!(
+                        "project at {} does not look like Laravel (no artisan file and no laravel/framework in composer.json); mail.wire_env only wires Laravel projects",
+                        path_for_task.display()
+                    ));
+                }
+                Ok(())
+            })
+            .await;
+            match scoped {
+                Ok(Ok(())) => {}
+                Ok(Err(message)) => return invalid_params(request.id, message),
+                Err(error) => {
+                    return internal_error(request.id, format!("scope check task failed: {error}"));
+                }
+            }
+            // The username is the explicit param, else APP_NAME
+            // from the project's `.env` (Herd's rule). A missing
+            // APP_NAME is a caller error naming it.
+            let username = match username_param {
+                Some(username) => username,
+                None => {
+                    let path_for_task = path.clone();
+                    let named = tokio::task::spawn_blocking(move || {
+                        mail::read_app_name(&path_for_task.join(".env"))
+                    })
+                    .await;
+                    match named {
+                        Ok(Ok(username)) => username,
+                        Ok(Err(message)) => return invalid_params(request.id, message),
+                        Err(error) => {
+                            return internal_error(
+                                request.id,
+                                format!("username task failed: {error}"),
+                            );
+                        }
+                    }
+                }
+            };
+            if let Err(message) = mail::validate_mail_username(&username) {
+                return invalid_params(request.id, message);
+            }
+            let writes = mail::mail_env_writes(&username);
+            // Validate the `.env` file before any side effect:
+            // a missing file, a duplicate target key, or a
+            // malformed file fails the wire here. There is no
+            // mail URL key: Laravel has no MAIL_URL override
+            // for the individual MAIL_* fields, so `None` is
+            // passed (unlike `db.wire_env`'s DB_URL/REDIS_URL).
+            let path_for_task = path.clone();
+            let writes_for_task = writes.clone();
+            let validated = tokio::task::spawn_blocking(move || {
+                env::validate_env_writes(&path_for_task.join(".env"), &writes_for_task, None)
+            })
+            .await;
+            match validated {
+                Ok(Ok(())) => {}
+                Ok(Err(message)) => return invalid_params(request.id, message),
+                Err(error) => {
+                    return internal_error(
+                        request.id,
+                        format!("wire validation task failed: {error}"),
+                    );
+                }
+            }
+            // R7-C1, same shape as `db.wire_env`: hold the
+            // `wire` lock from the revalidation through the
+            // side effects, so no registration change can slip
+            // between them. No test hook is copied over: the
+            // hook exists to prove the re-scan catches an
+            // unlink, and the re-scan here is the same call.
+            let _wire_guard = state.wire.lock().await;
+            let still_known = {
+                let store = state.store.read().await;
+                let snapshot = store.state.clone();
+                drop(store);
+                let path_for_scan = path.clone();
+                tokio::task::spawn_blocking(move || {
+                    known_projects_in(&snapshot, KNOWN_SCAN_DEPTH)
+                        .iter()
+                        .any(|(candidate, _, _)| same_project(&candidate.path, &path_for_scan))
+                })
+                .await
+            };
+            let still_known = match still_known {
+                Ok(known) => known,
+                Err(error) => {
+                    return internal_error(
+                        request.id,
+                        format!("wire revalidation task failed: {error}"),
+                    );
+                }
+            };
+            if !still_known {
+                return invalid_params(
+                    request.id,
+                    format!(
+                        "project at {} is no longer known to the daemon (its registration was removed during the wire); park its parent with projects.park or link it with projects.link first",
+                        path.display()
+                    ),
+                );
+            }
+            let path_for_task = path.clone();
+            let edited = tokio::task::spawn_blocking(move || {
+                env::apply_env_writes(&path_for_task.join(".env"), &writes, None)
+            })
+            .await;
+            let result = match edited {
+                Ok(Ok(result)) => result,
+                Ok(Err(message)) => return internal_error(request.id, message),
+                Err(error) => {
+                    return internal_error(request.id, format!("wire task failed: {error}"));
+                }
+            };
+            let backup = result.backup.map(|path| path.to_string_lossy().into_owned());
+            // Like `db.wire_env`: the result names the
+            // config:clear the operator still owes (cached
+            // config ignores .env changes).
+            let note = "run `php artisan config:clear` in the project so Laravel picks up the new values (cached config ignores .env changes)";
+            Response::success(
+                request.id,
+                json!({
+                    "path": path.display().to_string(),
+                    "keys": result.keys,
+                    "backup": backup,
                     "note": note,
                 }),
             )

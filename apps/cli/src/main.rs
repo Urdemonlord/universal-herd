@@ -39,6 +39,13 @@ enum Command {
         #[command(subcommand)]
         command: DbCommand,
     },
+    /// Manage the Mailpit SMTP sink (protocol 1.13): install,
+    /// start/stop, list and read captured mail, and wire the
+    /// SMTP settings into a Laravel project's `.env`.
+    Mail {
+        #[command(subcommand)]
+        command: MailCommand,
+    },
     /// Detect runtimes installed on this machine and install new ones.
     Runtimes {
         #[command(subcommand)]
@@ -231,6 +238,69 @@ enum DbCommand {
         /// when the service runs.
         #[arg(long)]
         database: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum MailCommand {
+    /// Install Mailpit (download the pinned release, verified
+    /// against the SHA-256 pinned in the daemon source, or use
+    /// the system binary when one is already installed).
+    Install,
+    /// Uninstall Mailpit. The stored mail is kept unless
+    /// `--delete-data` is given.
+    Uninstall {
+        /// Also remove the stored mail database.
+        #[arg(long)]
+        delete_data: bool,
+    },
+    /// Start the Mailpit service (SMTP 2525, web UI 8025).
+    Start,
+    /// Stop the Mailpit service.
+    Stop,
+    /// Show whether Mailpit is installed and running, on which
+    /// ports, and how many messages it holds.
+    Status,
+    /// List captured messages, newest first. `--query` is passed
+    /// to Mailpit search (plain text, or `tag:<name>` to filter
+    /// by the SMTP username tag).
+    List {
+        /// Maximum messages to return.
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Search text, passed to Mailpit search.
+        #[arg(long)]
+        query: Option<String>,
+    },
+    /// Show one captured message, with headers, body, and
+    /// attachment names.
+    Get {
+        /// Message id, as shown by `herd mail list`.
+        id: String,
+    },
+    /// Delete one captured message.
+    Delete {
+        /// Message id, as shown by `herd mail list`.
+        id: String,
+    },
+    /// Delete all captured messages.
+    DeleteAll,
+    /// Show the SMTP host and ports plus the `.env` values a
+    /// Laravel app needs to send mail into Mailpit.
+    Config,
+    /// Write the Mailpit SMTP settings into a Laravel project's
+    /// `.env`: `herd mail wire-env <path> [--username NAME]`.
+    /// Only the mail keys are touched; a backup is taken before
+    /// the first change. The username defaults to the project's
+    /// `APP_NAME`.
+    WireEnv {
+        /// Project path (must be known to the daemon and look
+        /// like Laravel).
+        path: PathBuf,
+        /// SMTP username (the Mailpit inbox tag); defaults to the
+        /// project's `APP_NAME`.
+        #[arg(long)]
+        username: Option<String>,
     },
 }
 
@@ -517,6 +587,48 @@ async fn main() -> Result<()> {
                 params["database"] = json!(database);
             }
             print_call("db.wire_env", params).await
+        }
+        Command::Mail { command: MailCommand::Install } => {
+            print_call("mail.install", json!({})).await
+        }
+        Command::Mail { command: MailCommand::Uninstall { delete_data } } => {
+            print_call("mail.uninstall", json!({"delete_data": delete_data})).await
+        }
+        Command::Mail { command: MailCommand::Start } => print_call("mail.start", json!({})).await,
+        Command::Mail { command: MailCommand::Stop } => print_call("mail.stop", json!({})).await,
+        Command::Mail { command: MailCommand::Status } => {
+            print_call("mail.status", json!({})).await
+        }
+        Command::Mail { command: MailCommand::List { limit, query } } => {
+            let mut params = json!({});
+            if let Some(limit) = limit {
+                params["limit"] = json!(limit);
+            }
+            if let Some(query) = query {
+                params["query"] = json!(query);
+            }
+            print_call("mail.list", params).await
+        }
+        Command::Mail { command: MailCommand::Get { id } } => {
+            print_call("mail.get", json!({"id": id})).await
+        }
+        Command::Mail { command: MailCommand::Delete { id } } => {
+            print_call("mail.delete", json!({"id": id})).await
+        }
+        Command::Mail { command: MailCommand::DeleteAll } => {
+            print_call("mail.delete_all", json!({})).await
+        }
+        Command::Mail { command: MailCommand::Config } => {
+            print_call("mail.config", json!({})).await
+        }
+        Command::Mail { command: MailCommand::WireEnv { path, username } } => {
+            let absolute = std::fs::canonicalize(&path)
+                .with_context(|| format!("cannot access {}", path.display()))?;
+            let mut params = json!({"path": absolute});
+            if let Some(username) = username {
+                params["username"] = json!(username);
+            }
+            print_call("mail.wire_env", params).await
         }
         Command::Runtimes { command: RuntimeCommand::List } => {
             print_call("runtimes.list", json!({})).await
@@ -810,6 +922,51 @@ async fn spawn_inherit(binary: &str, args: &[String]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mail_list_parses_limit_and_query() {
+        let cli =
+            Cli::try_parse_from(["herd", "mail", "list", "--limit", "10", "--query", "tag:shop"])
+                .expect("parse must succeed");
+        let Command::Mail { command: MailCommand::List { limit, query } } = cli.command else {
+            panic!("expected Mail List")
+        };
+        assert_eq!(limit, Some(10));
+        assert_eq!(query.as_deref(), Some("tag:shop"));
+    }
+
+    #[test]
+    fn mail_wire_env_parses_path_and_username() {
+        let cli =
+            Cli::try_parse_from(["herd", "mail", "wire-env", "/tmp/shop", "--username", "shop"])
+                .expect("parse must succeed");
+        let Command::Mail { command: MailCommand::WireEnv { path, username } } = cli.command else {
+            panic!("expected Mail WireEnv")
+        };
+        assert_eq!(path, PathBuf::from("/tmp/shop"));
+        assert_eq!(username.as_deref(), Some("shop"));
+    }
+
+    #[test]
+    fn mail_delete_all_and_get_parse() {
+        let cli = Cli::try_parse_from(["herd", "mail", "delete-all"]).expect("parse must succeed");
+        assert!(matches!(cli.command, Command::Mail { command: MailCommand::DeleteAll }));
+        let cli =
+            Cli::try_parse_from(["herd", "mail", "get", "abc123"]).expect("parse must succeed");
+        let Command::Mail { command: MailCommand::Get { id } } = cli.command else {
+            panic!("expected Mail Get")
+        };
+        assert_eq!(id, "abc123");
+    }
+
+    #[test]
+    fn mail_uninstall_delete_data_defaults_off() {
+        let cli = Cli::try_parse_from(["herd", "mail", "uninstall"]).expect("parse must succeed");
+        let Command::Mail { command: MailCommand::Uninstall { delete_data } } = cli.command else {
+            panic!("expected Mail Uninstall")
+        };
+        assert!(!delete_data);
+    }
 
     #[test]
     fn php_help_flag_is_forwarded_to_the_child() {
