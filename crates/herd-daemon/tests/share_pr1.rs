@@ -1,0 +1,555 @@
+//! End-to-end tests for Share (v0.4.0, `share.*`) against a
+//! real daemon served on a port 0 listener, with the state file
+//! pointed at a temp dir. Follows the `db_v1.rs` / `mail_pr1.rs`
+//! pattern: a `Client` speaking JSON-RPC over TCP, one test
+//! function per flow.
+//!
+//! No test here touches the network, except the env-gated live
+//! tests (`HERD_LIVE_DOWNLOAD=1` for the pinned download,
+//! `HERD_LIVE_SHARE=1` for a real tunnel, both also `#[ignore]`).
+//! The "installed" state for the offline tests is seeded with
+//! `services.create` (a `share-<site>` service definition
+//! pointing at a fake cloudflared script in the test temp dir),
+//! which exercises exactly the guard the handlers check — the
+//! definition in the `services` table — without downloading
+//! anything. The fake prints the real quick-tunnel log box
+//! (verbatim shape from the sources in `share.rs`) and sleeps
+//! until SIGTERM, so `share.start` parses a URL from it.
+//!
+//! Unix only: the fake binaries are shell scripts, like the
+//! `db_v1.rs` shims.
+
+#![cfg(unix)]
+
+use herd_daemon::{DaemonState, serve};
+use herd_protocol::{Request, Response};
+use serde_json::{Value, json};
+use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+};
+
+struct Client {
+    stream: tokio::net::tcp::OwnedWriteHalf,
+    reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
+    next_id: u64,
+}
+
+impl Client {
+    async fn connect(port: u16) -> Self {
+        let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (read, write) = stream.into_split();
+        Self { stream: write, reader: BufReader::new(read), next_id: 1 }
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Response {
+        let id = self.next_id;
+        self.next_id += 1;
+        let request = Request {
+            jsonrpc: "2.0".into(),
+            id: json!(id),
+            method: method.into(),
+            params,
+            token: Some("test-token".to_string()),
+        };
+        let mut bytes = serde_json::to_vec(&request).unwrap();
+        bytes.push(b'\n');
+        self.stream.write_all(&bytes).await.unwrap();
+        let mut line = String::new();
+        self.reader.read_line(&mut line).await.unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    async fn ok(&mut self, method: &str, params: Value) -> Value {
+        let response = self.call(method, params).await;
+        assert!(response.error.is_none(), "{method} failed: {:?}", response.error);
+        response.result.unwrap()
+    }
+
+    async fn err_code(&mut self, method: &str, params: Value) -> i32 {
+        let response = self.call(method, params).await;
+        response.error.expect("expected an error").code
+    }
+
+    async fn err_message(&mut self, method: &str, params: Value) -> String {
+        let response = self.call(method, params).await;
+        let error = response.error.expect("expected an error");
+        assert_ne!(error.code, 0);
+        error.message
+    }
+}
+
+/// A temp dir that is removed on drop. Same exclusive-name
+/// pattern as `db_v1.rs` (each integration test is its own
+/// crate, so the guard is duplicated per file).
+struct TempDirGuard {
+    path: std::path::PathBuf,
+}
+
+static TEMP_DIR_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        for _ in 0..100 {
+            let n = TEMP_DIR_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path =
+                std::env::temp_dir().join(format!("{prefix}-{}-{nanos}-{n}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self { path },
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("cannot create temp dir {}: {error}", path.display()),
+            }
+        }
+        panic!("cannot create an exclusive temp dir for {prefix}");
+    }
+
+    fn path(&self) -> &std::path::PathBuf {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+async fn start_daemon(config_dir: &std::path::Path) -> (Client, u16) {
+    let state = DaemonState::load(config_dir).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let serve_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        serve(listener, serve_state, "test-token".to_string()).await.unwrap();
+    });
+    (Client::connect(port).await, port)
+}
+
+/// A fake project: an `artisan` file + a Laravel `composer.json`
+/// make the daemon know it (same shape as `mail_pr1.rs`), and
+/// parking the parent gives it the auto-domain `<name>.test`.
+fn make_project(root: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let project = root.join(name);
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("artisan"), "<?php // fake artisan\n").unwrap();
+    fs::write(project.join("composer.json"), r#"{"require": {"laravel/framework": "^12.0"}}"#)
+        .unwrap();
+    project
+}
+
+/// A fake cloudflared: `--version` prints the real 2026.12.0
+/// line; `tunnel ...` records its argv to `argv_path`, prints
+/// the real quick-tunnel log box with `host`, then sleeps until
+/// SIGTERM. The host and argv path are baked into the script
+/// (no env vars: tests in one process run in parallel threads,
+/// so a shared env var would race).
+fn write_fake_cloudflared(
+    path: &std::path::Path,
+    host: &str,
+    argv_path: &std::path::Path,
+) -> std::path::PathBuf {
+    let script = format!(
+        "#!/bin/sh\n\
+        if [ \"$1\" = \"--version\" ]; then\n\
+        \x20 echo \"cloudflared version 2026.12.0 (built 2026-12-03-14:52 UTC)\"\n\
+        \x20 exit 0\n\
+        fi\n\
+        printf '%s\\n' \"$@\" > '{argv}'\n\
+        printf '%s\\n' \"2026-12-08T05:00:00Z INF Requesting new quick Tunnel on trycloudflare.com...\"\n\
+        printf '%s\\n' \"2026-12-08T05:00:01Z INF |  Your quick Tunnel has been created! Visit it at (it may take some time to be reachable):  |\"\n\
+        printf '%s\\n' \"2026-12-08T05:00:01Z INF |  https://{host}.trycloudflare.com  |\"\n\
+        exec sleep 3600\n",
+        argv = argv_path.display(),
+        host = host,
+    );
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    path.to_path_buf()
+}
+
+/// A fake cloudflared that exits at once (rc=1) on any `tunnel`
+/// invocation, while still answering `--version`: the start
+/// must fail with the log named, and the definition must stay.
+fn write_failing_fake_cloudflared(path: &std::path::Path) -> std::path::PathBuf {
+    let script = "#!/bin/sh\n\
+        if [ \"$1\" = \"--version\" ]; then\n\
+        \x20 echo \"cloudflared version 2026.12.0 (built 2026-12-03-14:52 UTC)\"\n\
+        \x20 exit 0\n\
+        fi\n\
+        echo \"fake cloudflared: refusing to tunnel\" >&2\n\
+        exit 1\n";
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    path.to_path_buf()
+}
+
+/// Park `sites` under the config temp dir and make one project
+/// there, so the daemon knows `myapp.test`.
+async fn known_myapp(client: &mut Client, config: &TempDirGuard) -> std::path::PathBuf {
+    let sites = config.path().join("sites");
+    fs::create_dir_all(&sites).unwrap();
+    client.ok("projects.park", json!({"path": sites.to_string_lossy()})).await;
+    make_project(&sites, "myapp")
+}
+
+/// Seed a `share-myapp-test` definition pointing at the fake
+/// binary placed where the daemon-managed binary lives
+/// (`<config>/cloudflared/cloudflared`), with the exact argv
+/// `share.start` would build for an unsecured site. This is the
+/// seed the production flow writes, minus the download.
+async fn seed_share_def(client: &mut Client, config: &TempDirGuard, fake: &std::path::Path) {
+    let cloudflared_dir = config.path().join("cloudflared");
+    fs::create_dir_all(&cloudflared_dir).unwrap();
+    let managed = cloudflared_dir.join("cloudflared");
+    fs::copy(fake, &managed).unwrap();
+    fs::set_permissions(&managed, fs::Permissions::from_mode(0o755)).unwrap();
+    client
+        .ok(
+            "services.create",
+            json!({
+                "name": "share-myapp-test",
+                "command": managed.to_string_lossy(),
+                "args": ["tunnel", "--url", "http://127.0.0.1:80",
+                         "--http-host-header", "myapp.test",
+                         "--grace-period", "1s", "--no-autoupdate"],
+                "workdir": cloudflared_dir.to_string_lossy(),
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn share_status_uninstalled_and_protocol() {
+    let config = TempDirGuard::new("herd-share-status");
+    let (mut client, _port) = start_daemon(config.path()).await;
+
+    let status = client.ok("system.status", json!({})).await;
+    assert_eq!(status["protocol"], "1.14");
+
+    let status = client.ok("share.status", json!({})).await;
+    assert_eq!(status["provider"], "cloudflared");
+    assert_eq!(status["installed"], false);
+    assert!(status["version"].is_null(), "no version when not installed");
+
+    let listed = client.ok("share.list", json!({})).await;
+    assert_eq!(listed["shares"], json!([]), "no shares at boot");
+
+    // Nothing sharing: every site method is a caller error.
+    assert_eq!(client.err_code("share.url", json!({"site": "myapp.test"})).await, -32602);
+    let message = client.err_message("share.url", json!({"site": "myapp.test"})).await;
+    assert!(message.contains("not being shared"), "{message}");
+
+    // A missing site is a caller error, not a crash; a
+    // malformed site is refused before any lookup.
+    assert_eq!(client.err_code("share.start", json!({})).await, -32602);
+    assert_eq!(client.err_code("share.start", json!({"site": "MYAPP.test"})).await, -32602);
+    assert_eq!(client.err_code("share.start", json!({"site": "no-dot"})).await, -32602);
+    assert_eq!(client.err_code("share.stop", json!({})).await, -32602);
+    // Stopping a site that was never shared is idempotent.
+    let stopped = client.ok("share.stop", json!({"site": "myapp.test"})).await;
+    assert_eq!(stopped["sharing"], false);
+}
+
+#[tokio::test]
+async fn share_start_stop_end_to_end_with_fake() {
+    let config = TempDirGuard::new("herd-share-e2e");
+    let (mut client, _port) = start_daemon(config.path()).await;
+    known_myapp(&mut client, &config).await;
+
+    let argv_path = config.path().join("fake-argv.txt");
+    let fake = write_fake_cloudflared(
+        &config.path().join("fake-cloudflared"),
+        "kingston-inside-best-graphic",
+        &argv_path,
+    );
+    seed_share_def(&mut client, &config, &fake).await;
+
+    let started = client.ok("share.start", json!({"site": "myapp.test"})).await;
+    assert_eq!(started["site"], "myapp.test");
+    assert_eq!(started["provider"], "cloudflared");
+    assert_eq!(started["url"], "https://kingston-inside-best-graphic.trycloudflare.com");
+    assert!(started["dashboard"].is_null(), "cloudflared has no dashboard");
+
+    // Idempotent start: the same URL, no second tunnel.
+    let again = client.ok("share.start", json!({"site": "myapp.test"})).await;
+    assert_eq!(again["url"], started["url"]);
+
+    // The fake recorded the exact argv the handler built.
+    let argv = fs::read_to_string(&argv_path).unwrap();
+    assert!(argv.contains("tunnel\n"), "{argv}");
+    assert!(argv.contains("http://127.0.0.1:80\n"), "{argv}");
+    assert!(argv.contains("myapp.test\n"), "{argv}");
+    assert!(argv.contains("--no-autoupdate\n"), "{argv}");
+
+    let listed = client.ok("share.list", json!({})).await;
+    let shares = listed["shares"].as_array().unwrap();
+    assert_eq!(shares.len(), 1);
+    assert_eq!(shares[0]["site"], "myapp.test");
+    assert_eq!(shares[0]["url"], started["url"]);
+    assert!(shares[0]["started_at"].as_u64().unwrap() > 0);
+
+    let fetched = client.ok("share.url", json!({"site": "myapp.test"})).await;
+    assert_eq!(fetched["url"], started["url"]);
+
+    // The seeded binary is the managed one, so status reports
+    // it installed with the fake's version.
+    let status = client.ok("share.status", json!({})).await;
+    assert_eq!(status["installed"], true);
+    assert_eq!(status["version"], "2026.12.0");
+
+    // Stop: the share is gone, the definition and the log go
+    // with it (a stopped share leaves nothing behind), and the
+    // binary stays for the next start.
+    let stopped = client.ok("share.stop", json!({"site": "myapp.test"})).await;
+    assert_eq!(stopped["site"], "myapp.test");
+    assert_eq!(stopped["sharing"], false);
+    let listed = client.ok("share.list", json!({})).await;
+    assert_eq!(listed["shares"], json!([]));
+    assert_eq!(client.err_code("share.url", json!({"site": "myapp.test"})).await, -32602);
+    let services = client.ok("services.list", json!({})).await;
+    let names: Vec<&str> = services["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    assert!(!names.contains(&"share-myapp-test"), "stop must remove the def: {names:?}");
+    assert!(
+        !config.path().join("logs").join("share-myapp-test.log").exists(),
+        "stop must remove the log"
+    );
+    assert!(
+        config.path().join("cloudflared").join("cloudflared").exists(),
+        "stop must keep the binary"
+    );
+
+    // Idempotent stop.
+    let stopped = client.ok("share.stop", json!({"site": "myapp.test"})).await;
+    assert_eq!(stopped["sharing"], false);
+}
+
+#[tokio::test]
+async fn share_start_refuses_unknown_site_and_expose_params() {
+    let config = TempDirGuard::new("herd-share-refuse");
+    let (mut client, _port) = start_daemon(config.path()).await;
+    known_myapp(&mut client, &config).await;
+
+    // An unknown domain is a caller error naming the fix.
+    let message = client.err_message("share.start", json!({"site": "ghost.test"})).await;
+    assert!(message.contains("not known"), "{message}");
+
+    // Expose-only provider and params are refused, never
+    // silently ignored (a caller that asked for a subdomain
+    // must know it did not get one).
+    let message = client
+        .err_message("share.start", json!({"site": "myapp.test", "provider": "expose"}))
+        .await;
+    assert!(message.contains("unknown provider"), "{message}");
+    for field in ["server", "subdomain", "basic_auth"] {
+        let params = json!({"site": "myapp.test", field: "x"});
+        let message = client.err_message("share.start", params).await;
+        assert!(message.contains("not supported by provider cloudflared"), "{message}");
+        assert!(message.contains(field), "{message}");
+    }
+    // A provider of the wrong JSON type is refused too.
+    assert_eq!(
+        client.err_code("share.start", json!({"site": "myapp.test", "provider": 3})).await,
+        -32602
+    );
+    // A malformed --allowed-mail entry is refused before any
+    // tunnel is spawned.
+    assert_eq!(
+        client
+            .err_code("share.start", json!({"site": "myapp.test", "allowed_mail": ["plain-word"]}))
+            .await,
+        -32602
+    );
+    let message = client
+        .err_message(
+            "share.start",
+            json!({"site": "myapp.test", "allowed_mail": ["user@exa mple.com"]}),
+        )
+        .await;
+    assert!(message.contains("must not contain whitespace"), "{message}");
+}
+
+#[tokio::test]
+async fn share_start_with_allowed_mail_passes_it_to_cloudflared() {
+    let config = TempDirGuard::new("herd-share-mail");
+    let (mut client, _port) = start_daemon(config.path()).await;
+    known_myapp(&mut client, &config).await;
+
+    let argv_path = config.path().join("fake-argv.txt");
+    let fake = write_fake_cloudflared(
+        &config.path().join("fake-cloudflared"),
+        "quiet-marble-otter",
+        &argv_path,
+    );
+    seed_share_def(&mut client, &config, &fake).await;
+
+    // The seeded definition has plain args; the RPC params are
+    // the source of truth, so the handler rebuilds the args
+    // with --allowed-mail before starting.
+    let started = client
+        .ok(
+            "share.start",
+            json!({"site": "myapp.test", "allowed_mail": ["arya@example.test", "*@example.com"]}),
+        )
+        .await;
+    assert_eq!(started["url"], "https://quiet-marble-otter.trycloudflare.com");
+    let argv = fs::read_to_string(&argv_path).unwrap();
+    assert!(argv.contains("--allowed-mail\narya@example.test\n"), "{argv}");
+    assert!(argv.contains("--allowed-mail\n*@example.com\n"), "{argv}");
+
+    // A comma-separated string is the same as an array.
+    client.ok("share.stop", json!({"site": "myapp.test"})).await;
+    seed_share_def(&mut client, &config, &fake).await;
+    let started = client
+        .ok("share.start", json!({"site": "myapp.test", "allowed_mail": "solo@example.test"}))
+        .await;
+    assert_eq!(started["url"], "https://quiet-marble-otter.trycloudflare.com");
+    let argv = fs::read_to_string(&argv_path).unwrap();
+    assert!(argv.contains("--allowed-mail\nsolo@example.test\n"), "{argv}");
+    client.ok("share.stop", json!({"site": "myapp.test"})).await;
+}
+
+#[tokio::test]
+async fn share_start_failure_keeps_the_definition() {
+    let config = TempDirGuard::new("herd-share-start-fail");
+    let (mut client, _port) = start_daemon(config.path()).await;
+    known_myapp(&mut client, &config).await;
+
+    let fake = write_failing_fake_cloudflared(&config.path().join("fake-cloudflared"));
+    seed_share_def(&mut client, &config, &fake).await;
+
+    let response = client.call("share.start", json!({"site": "myapp.test"})).await;
+    let error = response.error.expect("share.start must fail here");
+    assert_ne!(error.code, -32602, "a failed start is a server error, not a caller error");
+    assert!(
+        error.message.contains("share-myapp-test.log"),
+        "the error must name the supervisor log: {}",
+        error.message
+    );
+    let listed = client.ok("share.list", json!({})).await;
+    assert_eq!(listed["shares"], json!([]), "a failed start shares nothing");
+    // The definition stays, like `mail.start`: a failed start is
+    // transient, and destroying it would force a re-provision.
+    let services = client.ok("services.list", json!({})).await;
+    let names: Vec<&str> = services["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    assert!(names.contains(&"share-myapp-test"), "a failed start keeps the def: {names:?}");
+    // A retry fails the same way, not with "not known".
+    let message = client.err_message("share.start", json!({"site": "myapp.test"})).await;
+    assert!(!message.contains("not known"), "{message}");
+}
+
+/// Real download install, env-gated like
+/// `live_mailpit_download_install` in `mail_pr1.rs`: the first
+/// `share.start` provisions the pinned 2026.12.0 asset from
+/// GitHub (SHA-256 verified) and the binary reports that
+/// version. In the sandbox the tunnel itself cannot come up
+/// (the egress proxy blocks `api.trycloudflare.com` with 403),
+/// so the start errors — but the download already happened and
+/// `share.status` proves it. On a machine with real egress the
+/// start succeeds instead; either way the status assertions
+/// below hold. Run manually with
+/// `HERD_LIVE_DOWNLOAD=1 cargo test -- --ignored`.
+#[tokio::test]
+#[ignore]
+async fn live_cloudflared_download_install() {
+    if std::env::var("HERD_LIVE_DOWNLOAD").as_deref() != Ok("1") {
+        return;
+    }
+    let config = TempDirGuard::new("herd-share-live-download");
+    let (mut client, _port) = start_daemon(config.path()).await;
+    known_myapp(&mut client, &config).await;
+
+    let start = client.call("share.start", json!({"site": "myapp.test"})).await;
+    match start.result {
+        Some(result) => {
+            // Real egress: the tunnel came up. Stop it again.
+            assert!(
+                result["url"].as_str().is_some_and(|url| url.ends_with(".trycloudflare.com")),
+                "live tunnel URL: {result}"
+            );
+            let stopped = client.ok("share.stop", json!({"site": "myapp.test"})).await;
+            assert_eq!(stopped["sharing"], false);
+        }
+        None => {
+            // Sandbox: the tunnel cannot reach Cloudflare, but
+            // the error must name the log, not the download.
+            let error = start.error.expect("share.start must answer something");
+            assert!(
+                error.message.contains("share-myapp-test.log"),
+                "the error must name the supervisor log: {}",
+                error.message
+            );
+            assert!(
+                !error.message.contains("SHA-256"),
+                "download must not fail: {}",
+                error.message
+            );
+        }
+    }
+
+    let status = client.ok("share.status", json!({})).await;
+    assert_eq!(status["installed"], true, "the pinned binary must be in place");
+    assert_eq!(status["version"], "2026.12.0");
+    let binary = config.path().join("cloudflared").join("cloudflared");
+    assert!(binary.is_file(), "binary must exist after provision");
+}
+
+/// Full live tunnel: start a real tunnel, fetch its public URL
+/// from this machine, stop it. Needs real egress to Cloudflare
+/// (fails in the sandbox by design — S3). Run explicitly with
+/// `HERD_LIVE_SHARE=1 cargo test -- --ignored
+/// live_cloudflared_tunnel_end_to_end`.
+#[tokio::test]
+#[ignore]
+async fn live_cloudflared_tunnel_end_to_end() {
+    if std::env::var("HERD_LIVE_SHARE").as_deref() != Ok("1") {
+        return;
+    }
+    let config = TempDirGuard::new("herd-share-live-e2e");
+    let (mut client, _port) = start_daemon(config.path()).await;
+    known_myapp(&mut client, &config).await;
+
+    let started = client.ok("share.start", json!({"site": "myapp.test"})).await;
+    let url = started["url"].as_str().expect("share.start must return a URL").to_string();
+    assert!(url.starts_with("https://"), "{url}");
+    assert!(url.ends_with(".trycloudflare.com"), "{url}");
+
+    // The URL must answer from this machine (any HTTP status:
+    // 502 when nothing serves the site yet still proves the
+    // tunnel is live and routing to this machine).
+    let fetched = std::process::Command::new("curl")
+        .args(["-sS", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "30", &url])
+        .output()
+        .expect("cannot run curl");
+    assert!(
+        fetched.status.success(),
+        "curl to the public URL failed: {}",
+        String::from_utf8_lossy(&fetched.stderr)
+    );
+    let code = String::from_utf8_lossy(&fetched.stdout).trim().to_string();
+    assert!(
+        code.chars().all(|c| c.is_ascii_digit()) && !code.is_empty(),
+        "no HTTP status from the public URL: {code}"
+    );
+
+    let listed = client.ok("share.list", json!({})).await;
+    assert_eq!(listed["shares"].as_array().unwrap().len(), 1);
+    let stopped = client.ok("share.stop", json!({"site": "myapp.test"})).await;
+    assert_eq!(stopped["sharing"], false);
+    let listed = client.ok("share.list", json!({})).await;
+    assert_eq!(listed["shares"], json!([]));
+}

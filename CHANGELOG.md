@@ -5,6 +5,36 @@ in spirit: one section per release, grouped by area.
 
 ## [Unreleased]
 
+### Share (G7): Cloudflare Quick Tunnel
+
+- New `share.*` (protocol 1.13 to 1.14, schema stays 3): share a
+  local site on the public internet (`share.start/stop/list/url/
+  status`) plus `herd share ...` / `herd fetch-share-url` CLI
+  and a Share tab in the desktop. One pinned `cloudflared`
+  2026.12.0 binary per site, run as supervisor service
+  `share-<site>` against the local proxy (`http://127.0.0.1:80`
+  with `--http-host-header <site>`, or `https://127.0.0.1:443`
+  with `--no-tls-verify` for secured sites); the public URL is
+  parsed from the tunnel log (`https://<words>.trycloudflare.
+  com`), kept in daemon memory only, and dies with the daemon
+  (no auto-share, no persistence). `--allowed-mail` (email or
+  `*@domain`, repeatable or comma-separated) gates the tunnel
+  behind a one-time PIN; `server` / `subdomain` / `basic_auth`
+  are Expose-only and refused for cloudflared. Provider
+  interface (`ShareProvider`: capabilities + argv) is ready for
+  the Expose follow-up without RPC changes. `share.stop`
+  removes the service definition and log; the binary stays for
+  the next start.
+- Not in this PR: Expose provider (subdomain, basic auth,
+  dashboard, Vite HMR), named tunnels, `share.install` /
+  `share.uninstall`, auto-share. Live-only (spike S3: the
+  sandbox egress proxy blocks `api.trycloudflare.com`): the
+  public URL end-to-end, Host routing, HTTPS sites, the
+  `--allowed-mail` PIN flow, Vite HMR, and the time until the
+  URL appears (the 60 s start timeout is a guess until measured
+  live). The pinned download + SHA-256 verification + version
+  check ARE verified in the sandbox (live download test).
+
 ### Mail (G6): Mailpit SMTP sink
 
 - New `mail.*` (protocol 1.12 to 1.13, schema stays 3): Mailpit

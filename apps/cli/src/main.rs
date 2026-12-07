@@ -46,6 +46,40 @@ enum Command {
         #[command(subcommand)]
         command: MailCommand,
     },
+    /// Share a local site on the public internet through a
+    /// Cloudflare Quick Tunnel (protocol 1.14): `herd share
+    /// <site>` starts the tunnel, `herd share stop <site>`
+    /// stops it, `herd share list` lists running shares.
+    /// With no site, the site of the current directory is used.
+    Share {
+        /// Site to share (a known domain, e.g. `myapp.test`).
+        /// Defaults to the site of the current directory.
+        site: Option<String>,
+        #[command(subcommand)]
+        command: Option<ShareCommand>,
+        /// Tunnel provider (`cloudflared`, the only one in v0.4.0).
+        #[arg(long)]
+        provider: Option<String>,
+        /// Expose server (not supported by cloudflared; refused).
+        #[arg(long)]
+        server: Option<String>,
+        /// Expose subdomain (not supported by cloudflared; refused).
+        #[arg(long)]
+        subdomain: Option<String>,
+        /// Expose basic auth `user:pass` (not supported by
+        /// cloudflared; refused).
+        #[arg(long = "basic-auth")]
+        basic_auth: Option<String>,
+        /// Email addresses or wildcard domains allowed to access
+        /// the tunnel (repeatable, or comma-separated).
+        #[arg(long = "allowed-mail")]
+        allowed_mail: Vec<String>,
+    },
+    /// Print the public URL of a running share.
+    FetchShareUrl {
+        /// Site being shared.
+        site: String,
+    },
     /// Detect runtimes installed on this machine and install new ones.
     Runtimes {
         #[command(subcommand)]
@@ -302,6 +336,19 @@ enum MailCommand {
         #[arg(long)]
         username: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum ShareCommand {
+    /// Stop sharing a site.
+    Stop {
+        /// Site being shared.
+        site: String,
+    },
+    /// List running shares.
+    List,
+    /// Show whether the tunnel binary is installed and its version.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -630,6 +677,39 @@ async fn main() -> Result<()> {
             }
             print_call("mail.wire_env", params).await
         }
+        Command::Share { site, command, provider, server, subdomain, basic_auth, allowed_mail } => {
+            match command {
+                Some(ShareCommand::Stop { site }) => {
+                    print_call("share.stop", json!({"site": site})).await
+                }
+                Some(ShareCommand::List) => print_call("share.list", json!({})).await,
+                Some(ShareCommand::Status) => print_call("share.status", json!({})).await,
+                None => {
+                    let site = match site {
+                        Some(site) => site,
+                        None => resolve_share_site().await?,
+                    };
+                    let mut params = json!({"site": site});
+                    if let Some(provider) = provider {
+                        params["provider"] = json!(provider);
+                    }
+                    if let Some(server) = server {
+                        params["server"] = json!(server);
+                    }
+                    if let Some(subdomain) = subdomain {
+                        params["subdomain"] = json!(subdomain);
+                    }
+                    if let Some(basic_auth) = basic_auth {
+                        params["basic_auth"] = json!(basic_auth);
+                    }
+                    if !allowed_mail.is_empty() {
+                        params["allowed_mail"] = json!(allowed_mail);
+                    }
+                    print_call("share.start", params).await
+                }
+            }
+        }
+        Command::FetchShareUrl { site } => print_call("share.url", json!({"site": site})).await,
         Command::Runtimes { command: RuntimeCommand::List } => {
             print_call("runtimes.list", json!({})).await
         }
@@ -779,6 +859,39 @@ fn canonical_dir(path: &PathBuf) -> Result<PathBuf> {
         anyhow::bail!("{} is not a directory", absolute.display());
     }
     Ok(absolute)
+}
+
+/// Resolve the site for `herd share` with no argument: the
+/// domain of the project in the current directory (or the
+/// project an ancestor directory belongs to), via
+/// `projects.list`. A directory outside any known project is a
+/// caller error naming it. The deepest matching project wins,
+/// so a nested project beats its parent.
+async fn resolve_share_site() -> Result<String> {
+    let cwd = std::env::current_dir().context("cannot read the current directory")?;
+    let absolute =
+        std::fs::canonicalize(&cwd).with_context(|| format!("cannot access {}", cwd.display()))?;
+    let listed = call("projects.list", json!({"max_depth": 3})).await?;
+    let projects = listed["projects"].as_array().cloned().unwrap_or_default();
+    let mut best: Option<(usize, String)> = None;
+    for project in projects {
+        let Some(path) = project["path"].as_str() else { continue };
+        let Some(domain) = project["domain"].as_str() else { continue };
+        let path_buf = PathBuf::from(path);
+        if absolute == path_buf || absolute.starts_with(&path_buf) {
+            let depth = path_buf.components().count();
+            if best.as_ref().map_or(true, |(best_depth, _)| depth > *best_depth) {
+                best = Some((depth, domain.to_string()));
+            }
+        }
+    }
+    match best {
+        Some((_, domain)) => Ok(domain),
+        None => anyhow::bail!(
+            "no site given and the current directory ({}) is not a known project site; pass a site or run herd share inside a parked or linked project",
+            absolute.display()
+        ),
+    }
 }
 
 /// Ask for explicit confirmation before changing the system trust
@@ -966,6 +1079,60 @@ mod tests {
             panic!("expected Mail Uninstall")
         };
         assert!(!delete_data);
+    }
+
+    #[test]
+    fn share_start_parses_site_and_flags() {
+        let cli = Cli::try_parse_from([
+            "herd",
+            "share",
+            "myapp.test",
+            "--provider",
+            "cloudflared",
+            "--allowed-mail",
+            "arya@example.test",
+            "--allowed-mail",
+            "*@example.com",
+        ])
+        .expect("parse must succeed");
+        let Command::Share { site, command, provider, server, subdomain, basic_auth, allowed_mail } =
+            cli.command
+        else {
+            panic!("expected Share")
+        };
+        assert_eq!(site.as_deref(), Some("myapp.test"));
+        assert!(command.is_none());
+        assert_eq!(provider.as_deref(), Some("cloudflared"));
+        assert!(server.is_none());
+        assert!(subdomain.is_none());
+        assert!(basic_auth.is_none());
+        assert_eq!(allowed_mail, vec!["arya@example.test", "*@example.com"]);
+    }
+
+    #[test]
+    fn share_no_args_parses_for_cwd_site() {
+        let cli = Cli::try_parse_from(["herd", "share"]).expect("parse must succeed");
+        let Command::Share { site, command, .. } = cli.command else { panic!("expected Share") };
+        assert!(site.is_none(), "no site means the current directory's site");
+        assert!(command.is_none());
+    }
+
+    #[test]
+    fn share_subcommands_and_fetch_share_url_parse() {
+        let cli = Cli::try_parse_from(["herd", "share", "stop", "myapp.test"])
+            .expect("parse must succeed");
+        let Command::Share { command: Some(ShareCommand::Stop { site }), .. } = cli.command else {
+            panic!("expected Share Stop")
+        };
+        assert_eq!(site, "myapp.test");
+        let cli = Cli::try_parse_from(["herd", "share", "list"]).expect("parse must succeed");
+        assert!(matches!(cli.command, Command::Share { command: Some(ShareCommand::List), .. }));
+        let cli = Cli::try_parse_from(["herd", "share", "status"]).expect("parse must succeed");
+        assert!(matches!(cli.command, Command::Share { command: Some(ShareCommand::Status), .. }));
+        let cli = Cli::try_parse_from(["herd", "fetch-share-url", "myapp.test"])
+            .expect("parse must succeed");
+        let Command::FetchShareUrl { site } = cli.command else { panic!("expected FetchShareUrl") };
+        assert_eq!(site, "myapp.test");
     }
 
     #[test]

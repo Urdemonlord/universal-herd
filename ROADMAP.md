@@ -87,11 +87,11 @@ laptop. The project stays open source (MIT) and follows Pakem
 
 ## v0.4.0 (usulan: the remaining G-features)
 
-- Share (G7). **Usulan**, planned feature, never built.
-  Mail **implemented** in this PR (protocol 1.13): Mailpit SMTP
-  sink with `mail.*` RPC, `herd mail ...` CLI, and a desktop Mail
-  tab (status, message list + detail, config + wire-env). Share
-  (G7) still open.
+- Share (G7). **Implemented** in this PR (protocol 1.14):
+  Cloudflare Quick Tunnel with `share.*` RPC, `herd share ...` /
+  `herd fetch-share-url` CLI, and a desktop Share tab (status,
+  live shares + public URL, Start/Stop, `--allowed-mail`).
+  Expose provider is a follow-up (provider interface ready).
 - Dark theme. **Usulan**, never built.
 - Runtime pin UI (pin is CLI-only today). **Usulan**, never built.
 - Dump viewer for dump()/dd() output. **Usulan**, never built.
