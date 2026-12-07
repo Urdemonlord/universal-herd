@@ -1156,6 +1156,11 @@
       if (gen !== mailGen) return;
       mailTotal = list.total;
       mailMessages = list.messages;
+      // Drop a selection the new list no longer contains: a message
+      // deleted in the Mailpit web UI, evicted by retention, or pushed
+      // out of the top 50 must not keep its detail panel open.
+      const selectedId = mailSelected?.ID;
+      if (selectedId && !mailMessages.some((m) => m.ID === selectedId)) mailSelected = null;
     } catch (e) {
       if (gen !== mailGen) return;
       error = fail(e);
@@ -1171,6 +1176,10 @@
     try {
       const value = await invoke<MailMessage>('mail_get', { id });
       if (gen !== mailDetailGen) return;
+      // A load that ran while this fetch was in flight may have
+      // dropped this message from the list (or emptied it): do not
+      // resurrect a detail the current list no longer contains.
+      if (!mailMessages.some((m) => m.ID === value.ID)) return;
       mailSelected = value;
     } catch (e) {
       if (gen !== mailDetailGen) return;
