@@ -1913,8 +1913,66 @@ pub fn redis_backup(bin_dir: &Path, data_dir: &Path, port: u16, file: &Path) -> 
     // no waiting.
     let active = redis_active_dbfilename(bin_dir, port)?;
     if active != "dump.rdb" {
+        // R9-R1 (BUG-1): the live snapshot is the file the
+        // instance actually saves under, `data_dir/<active>`
+        // (the daemon passes `--dir <data_dir>`, so `dir` is
+        // always the data dir). The message must NOT prescribe
+        // `CONFIG SET dbfilename`: since Redis 7.0 it is a
+        // protected config and the set is refused on the
+        // daemon's default (`enable-protected-configs` is `no`,
+        // immutable at runtime). It must also NOT say
+        // "restart, then back up": restarting with the managed
+        // `dump.rdb` conf drops the live snapshot from the
+        // dataset and the backup would copy a stale file and
+        // report success. The migration saves the live snapshot
+        // first (BGSAVE is not a protected command), then
+        // copies it over `dump.rdb` while stopped.
+        // R10-R1: BGSAVE is async (it forks and replies at once),
+        // so the message must say to wait for it: without the
+        // wait the copy can read a stale file (the shutdown save
+        // is cut by the 3 s SIGKILL on a slow save, and a failed
+        // BGSAVE is invisible otherwise). The check is the one
+        // the backup poll itself uses (`INFO persistence`,
+        // `redis_info_persistence`). Note the BGSAVE-first step
+        // is kept for its checkability, not because stop alone
+        // would lose memory: the SIGTERM shutdown already saves
+        // when save points are configured.
+        // R11-R1: writes landing after the BGSAVE live only in
+        // memory, and the migration RESTARTS from the copy, so
+        // a shutdown save cut by the 3 s SIGKILL would drop
+        // them from the dataset itself (not just the backup).
+        // Pause writers first; resume them once the instance
+        // is started again (writers during the backup itself
+        // are fine, normal point-in-time semantics).
+        // R12-R1: BGSAVE can be refused ("Background save
+        // already in progress", "Another child process is
+        // active"), and the wait below can be satisfied by the
+        // previous save's ok status, so the message must say to
+        // confirm the "Background saving started" reply — and
+        // to stop if the status is err. No LASTSAVE-advance
+        // clause: after an accepted BGSAVE no other save can
+        // complete first (a second BGSAVE is refused while a
+        // child runs, automatic saves are gated on no active
+        // child), and LASTSAVE is second-granular (the daemon's
+        // wait_for_next_second dance would only confuse a
+        // runbook).
+        // R13-CR1: `rdb_last_bgsave_status` still holds the
+        // previous save's status while a new save runs
+        // (`backgroundSaveDoneHandlerDisk`, src/rdb.c), so the
+        // err fail-fast only triggers once no save is running —
+        // the daemon's own poll conditions it on `!in_progress`
+        // the same way.
+        // R13-CR3: the effective `dbfilename` can come from an
+        // included file (last-wins), and this check does not
+        // know which file defines it — so the message says to
+        // put the edit at the end of the file, after any
+        // include lines, where it always wins.
+        let live = data_dir.join(&active);
+        let dump = data_dir.join("dump.rdb");
         return Err(format!(
-            "the running instance saves under dbfilename {active:?}, not dump.rdb; a backup would copy a stale dump.rdb. Migrate the live snapshot first (CONFIG SET dbfilename dump.rdb, then BGSAVE), or restart the instance with the managed configuration, then back up again"
+            "the running instance saves under dbfilename {active:?}, not dump.rdb; a backup would copy a stale dump.rdb. Stop the application writing to this instance first (pause writes), so no write lands after the snapshot. Save the live snapshot first (BGSAVE) and confirm it replies 'Background saving started', then wait until INFO persistence shows rdb_bgsave_in_progress:0 and rdb_last_bgsave_status:ok; once rdb_bgsave_in_progress is 0, if it shows rdb_last_bgsave_status:err, the save failed, do not continue. Stop the instance, copy {} to {}, set dbfilename dump.rdb in the configuration (at the end of the file, after any include lines), start the instance, resume writes, then back up again",
+            live.display(),
+            dump.display()
         ));
     }
     wait_for_next_second(before);
@@ -2768,8 +2826,53 @@ pub fn redis_restore_active_matches_conf(
     let active = redis_active_dbfilename(bin_dir, port)?;
     let conf = redis_conf_dbfilename(data_dir)?.unwrap_or_else(|| "dump.rdb".to_string());
     if active != conf {
+        // R9-R2 (BUG-1): no `CONFIG SET dbfilename` here —
+        // since Redis 7.0 it is a protected config and the set
+        // is refused on the daemon's default.
+        let conf_path = data_dir.join("redis.conf");
+        if active == "dump.rdb" {
+            // The live snapshot already is `dump.rdb`: the
+            // restart loads it, so no copy is needed and a
+            // failed start has no "set back" fallback to give
+            // (the conf already names the live file).
+            // R13-CR3: the edit placement qualifier applies
+            // here too — the effective value can come from an
+            // include.
+            return Err(format!(
+                "the running instance saves under dbfilename {active:?}, but the configuration it would restart from names {conf:?}; restoring dump.rdb would not touch the live snapshot, and a rollback would put back a stale file. Stop the instance, set dbfilename dump.rdb in {} (at the end of the file, after any include lines), start the instance, then restore again",
+                conf_path.display()
+            ));
+        }
+        // R10-R2/R10-CU3: the live snapshot lives in another
+        // file. A restart alone would orphan it: the preflight
+        // then passes, but a rollback puts back a stale
+        // `dump.rdb` while the RPC claims the previous data was
+        // restored (the hole R7-R5 already named). Copy it over
+        // `dump.rdb` while stopped, so the rollback baseline is
+        // the live snapshot. And if the existing `dump.rdb`
+        // cannot be loaded, the restart fails and `db restore`
+        // refuses a stopped service, so name the live file and
+        // the way back so the operator is not stranded.
+        // R11-CU3: the copy is preceded by a checked save, so
+        // the rollback baseline is deterministically the live
+        // snapshot (and the file exists at all): without it the
+        // copy's currency depends on the shutdown save, which
+        // only happens when save points are configured — an
+        // unproven assumption for an operator-edited conf.
+        // R12-R1: same reply confirmation + err fail-fast as
+        // the backup message (a refused BGSAVE leaves the
+        // previous save's ok status in place).
+        // R13-CR1/R13-CR3: same scoped err fail-fast and
+        // include-aware edit placement as the backup message.
+        let live = data_dir.join(&active);
+        let dump = data_dir.join("dump.rdb");
         return Err(format!(
-            "the running instance saves under dbfilename {active:?}, but the configuration it would restart from names {conf:?}; restoring dump.rdb would not touch the live snapshot, and a rollback would put back a stale file. Migrate the live snapshot first (CONFIG SET dbfilename dump.rdb, then BGSAVE), or restart the instance with the managed configuration, then restore again"
+            "the running instance saves under dbfilename {active:?}, but the configuration it would restart from names {conf:?}; restoring dump.rdb would not touch the live snapshot, and a rollback would put back a stale file. Save the live snapshot first (BGSAVE) and confirm it replies 'Background saving started', then wait until INFO persistence shows rdb_bgsave_in_progress:0 and rdb_last_bgsave_status:ok; once rdb_bgsave_in_progress is 0, if it shows rdb_last_bgsave_status:err, the save failed, do not continue. Stop the instance, copy {} to {}, set dbfilename dump.rdb in {} (at the end of the file, after any include lines), start the instance, then restore again. If the instance does not start after the restart, set dbfilename back to {active:?} in {} (at the end of the file, after any include lines) and start it again; the live snapshot is still in {}",
+            live.display(),
+            dump.display(),
+            conf_path.display(),
+            conf_path.display(),
+            live.display()
         ));
     }
     Ok(())
@@ -2781,15 +2884,94 @@ pub fn redis_restore_aof_check(data_dir: &Path) -> Result<(), String> {
     if let Some(name) = &dbfilename
         && name != "dump.rdb"
     {
+        // R9-R3 (BUG-1): no `CONFIG SET dbfilename` here —
+        // since Redis 7.0 it is a protected config and the set
+        // is refused on the daemon's default. The live file's
+        // name is not known here (this check only reads the
+        // conf), so the message tells the operator to read it
+        // with `CONFIG GET dbfilename` while the instance is
+        // still running — after the stop there is no instance
+        // to ask (R11-CR3). R10-CU3: the copy IS needed.
+        // Without it a rollback after a failed restore puts
+        // back a stale `dump.rdb` (the hole R7-R5 named).
+        // R10-CR2: a restart that fails on an unloadable
+        // `dump.rdb` strands the operator, so the message gives
+        // the way back. R11-CU3: the copy is preceded by the
+        // same checked save as the other restore message.
+        // R12-CR2: when the same conf also enables AOF, the
+        // migration restart loads the AOF, not the copy
+        // (loadDataFromDisk loads the AOF first when appendonly
+        // is on, and the RDB only otherwise), so the message
+        // must also say to set `appendonly no` — otherwise the
+        // operator wastes a restart and is refused again on the
+        // next attempt, and with no AOF files yet the restart
+        // starts empty.
+        let conf_edit = if enabled {
+            "set dbfilename dump.rdb and appendonly no in the configuration (at the end of the file, after any include lines; with AOF on, the restart loads the AOF, not dump.rdb)"
+        } else {
+            "set dbfilename dump.rdb in the configuration (at the end of the file, after any include lines)"
+        };
+        // R13-CR2/R13-CR4: the fallback must name the live
+        // snapshot (noted via CONFIG GET), not the conf's
+        // previous value — in the mismatch case the previous
+        // value is the stale file. And it must NOT restore
+        // `appendonly yes` for the recovery restart: with no
+        // AOF files on disk the restart would start empty
+        // (`loadDataFromDisk` skips the RDB branch when AOF is
+        // on). So appendonly stays off here, and the message
+        // names the safe re-enablement instead (CONFIG SET on
+        // the running instance first, which rewrites the AOF
+        // from memory, then the conf).
+        // R15-CR1: the re-enablement timing must be explicit —
+        // "later" alone lets the operator do the conf edit
+        // before the recovery restart, which would start the
+        // instance empty (no AOF files -> the RDB branch is
+        // skipped). Both steps wait until the instance is
+        // running again.
+        let fallback_edit = if enabled {
+            "set dbfilename back to the live snapshot's name you noted earlier (CONFIG GET dbfilename) in the configuration (at the end of the file, after any include lines) and start it again. Appendonly stays off for this restart; only after the instance is running again, turn it back on: enable it on the running instance first (CONFIG SET appendonly yes), then set appendonly yes in the configuration (at the end of the file, after any include lines)"
+        } else {
+            "set dbfilename back to the live snapshot's name you noted earlier (CONFIG GET dbfilename) in the configuration (at the end of the file, after any include lines) and start it again"
+        };
+        // R14-CR1: the forward edit turns AOF off, and the
+        // fallback only names the way back on for the FAILED
+        // restart — after a successful restore nothing tells
+        // the operator to turn AOF back on, so their deliberate
+        // `appendonly yes` is silently lost (the conf is never
+        // rewritten on reuse). Name the safe re-enablement here
+        // too (CONFIG SET on the running instance first, then
+        // the conf — same order as the fallback).
+        let reenable = if enabled {
+            ". After the restore succeeds, turn AOF back on: enable it on the running instance first (CONFIG SET appendonly yes), then set appendonly yes in the configuration (at the end of the file, after any include lines)"
+        } else {
+            ""
+        };
+        // R15-CR2: the restart can succeed while the restore
+        // itself fails (the daemon rolls back and the service is
+        // running again) — neither the success sentence ("After
+        // the restore succeeds") nor the fallback ("If the
+        // instance does not start after the restart") covers
+        // that outcome, so the operator's deliberate `appendonly
+        // yes` would be silently lost there too. Name the same
+        // safe re-enablement for it, once the instance is
+        // running again.
+        let restore_failed = if enabled {
+            ". If the restart succeeds but the restore itself fails, turn AOF back on the same way once the instance is running again: enable it on the running instance first (CONFIG SET appendonly yes), then set appendonly yes in the configuration (at the end of the file, after any include lines)"
+        } else {
+            ""
+        };
+        let dump = data_dir.join("dump.rdb");
         return Err(format!(
-            "{} sets dbfilename to {name}; a restore only replaces dump.rdb, and Redis would load {name} instead. The live snapshot lives in the file the instance was started with. Editing the conf alone does not move it. Migrate it first (CONFIG SET dbfilename dump.rdb, then BGSAVE), or restart the instance with the managed configuration, then restore again",
-            conf.display()
+            "{} sets dbfilename to {name}; a restore only replaces dump.rdb, and Redis would load {name} instead. The live snapshot lives in the file the instance was started with. Editing the conf alone does not move it. While the instance is still running, save the live snapshot (BGSAVE) and confirm it replies 'Background saving started', then wait until INFO persistence shows rdb_bgsave_in_progress:0 and rdb_last_bgsave_status:ok (once rdb_bgsave_in_progress is 0, if it shows rdb_last_bgsave_status:err, the save failed, do not continue), and note the live snapshot's name (CONFIG GET dbfilename). Stop the instance, copy that file (in {}) to {} unless it already is dump.rdb, {conf_edit}, start the instance, then restore again{reenable}. If the instance does not start after the restart, {fallback_edit}{restore_failed}",
+            conf.display(),
+            data_dir.display(),
+            dump.display()
         ));
     }
     if enabled {
         return Err(format!(
             "{} enables AOF (appendonly yes); a restore only replaces dump.rdb, and Redis would \
-             load the AOF instead. Set appendonly no in the conf, then restore again",
+             load the AOF instead. Set appendonly no in the conf (at the end of the file, after any include lines), then restore again. After the restore succeeds, turn AOF back on: enable it on the running instance first (CONFIG SET appendonly yes), then set appendonly yes in the conf (at the end of the file, after any include lines)",
             conf.display()
         ));
     }
@@ -4016,6 +4198,63 @@ DROP DATABASE appdb; --",
 
     #[test]
     #[cfg(unix)]
+    fn redis_backup_refusal_message_prescribes_the_file_copy_not_config_set() {
+        // R9-R1 (BUG-1): the refusal must not prescribe
+        // `CONFIG SET dbfilename` — since Redis 7.0 it is a
+        // protected config and the set is refused on the
+        // daemon's default — and must not say "restart, then
+        // back up", which drops the live snapshot from the
+        // dataset. It must name the live snapshot file to
+        // copy and the managed dump it is copied to.
+        let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        let bin = base.join("bin");
+        let data = base.join("data");
+        let state = base.join("state");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        write_fake_redis_cli(&bin, &state, &data);
+        fs::write(state.join("dbfilename"), "custom.rdb").unwrap();
+        let target = base.join("dump.rdb");
+        let err = redis_backup(&bin, &data, 6379, &target).unwrap_err();
+        assert!(!err.contains("CONFIG SET"), "{err}");
+        assert!(err.contains("BGSAVE"), "{err}");
+        // R10-R1: BGSAVE is async, so the message must say to
+        // wait for it to finish (the INFO persistence check the
+        // backup poll itself uses) before stopping.
+        assert!(err.contains("rdb_bgsave_in_progress:0"), "{err}");
+        assert!(err.contains("rdb_last_bgsave_status:ok"), "{err}");
+        // R11-R1: writes landing after the snapshot live only
+        // in memory, and the migration restarts from the copy,
+        // so a shutdown save cut by the 3 s SIGKILL would drop
+        // them from the dataset itself. The message must say to
+        // pause writers first and resume them after the
+        // instance is started again.
+        assert!(err.contains("pause writes"), "{err}");
+        assert!(err.contains("resume writes"), "{err}");
+        // R12-R1: BGSAVE can be refused, and the wait can be
+        // satisfied by the previous save's ok status — the
+        // message must say to confirm the "Background saving
+        // started" reply, and to stop if the status is err.
+        assert!(err.contains("Background saving started"), "{err}");
+        assert!(err.contains("rdb_last_bgsave_status:err"), "{err}");
+        // R13-CR1: the err fail-fast must only trigger once no
+        // save is running — the status still holds the previous
+        // save's status while a new save runs.
+        assert!(err.contains("once rdb_bgsave_in_progress is 0"), "{err}");
+        // R13-CR3: the conf edit must land after any include
+        // lines, or an included dbfilename wins over it.
+        assert!(err.contains("at the end of the file"), "{err}");
+        assert!(err.contains("after any include lines"), "{err}");
+        assert!(err.contains("copy"), "{err}");
+        let live = data.join("custom.rdb").display().to_string();
+        assert!(err.contains(live.as_str()), "{err}");
+        let dump = data.join("dump.rdb").display().to_string();
+        assert!(err.contains(dump.as_str()), "{err}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn redis_restore_active_matches_conf_compares_live_and_restart_names() {
         // R7-R5: the live snapshot and the restart conf must
         // name the same file, or a restore (and its rollback)
@@ -4041,6 +4280,94 @@ DROP DATABASE appdb; --",
         // Both name custom.rdb: the check passes.
         fs::write(state.join("dbfilename"), "custom.rdb").unwrap();
         redis_restore_active_matches_conf(&bin, 6379, &data).unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn redis_restore_active_matches_conf_refusal_message_prescribes_edit_conf_not_config_set() {
+        // R9-R2 (BUG-1): the mismatch refusal must not
+        // prescribe `CONFIG SET dbfilename` (refused since
+        // Redis 7.0 on the daemon's default); it must name
+        // the conf to edit and the stop/edit/start migration.
+        // R10-R2: this is branch 1 (live name already
+        // `dump.rdb`), so the message has no copy step and no
+        // set-back fallback: the live snapshot already is the
+        // managed dump.
+        let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        let bin = base.join("bin");
+        let data = base.join("data");
+        let state = base.join("state");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        write_fake_redis_cli(&bin, &state, &data);
+        fs::write(data.join("redis.conf"), "dbfilename custom.rdb\n").unwrap();
+        let err = redis_restore_active_matches_conf(&bin, 6379, &data).unwrap_err();
+        assert!(!err.contains("CONFIG SET"), "{err}");
+        assert!(err.contains("Stop the instance"), "{err}");
+        assert!(err.contains("set dbfilename dump.rdb"), "{err}");
+        assert!(err.contains("start the instance"), "{err}");
+        assert!(!err.contains("copy"), "{err}");
+        // R13-CR3: even the no-copy branch edits the conf, so
+        // the placement qualifier applies here too.
+        assert!(err.contains("at the end of the file"), "{err}");
+        let conf = data.join("redis.conf").display().to_string();
+        assert!(err.contains(conf.as_str()), "{err}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn redis_restore_active_matches_conf_refusal_copies_live_snapshot_when_not_dump_rdb() {
+        // R10-R2/R10-CU3: branch 2 (live name `custom.rdb`,
+        // conf `dump.rdb`). A restart alone would orphan the
+        // live snapshot and a rollback would put back a stale
+        // `dump.rdb`, so the message must prescribe copying the
+        // live snapshot over `dump.rdb` while stopped. And if
+        // the existing `dump.rdb` cannot be loaded, the restart
+        // fails and `db restore` refuses a stopped service, so
+        // the message must name the live file and the way back.
+        let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        let bin = base.join("bin");
+        let data = base.join("data");
+        let state = base.join("state");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        write_fake_redis_cli(&bin, &state, &data);
+        fs::write(state.join("dbfilename"), "custom.rdb").unwrap();
+        fs::write(data.join("redis.conf"), "dbfilename dump.rdb\n").unwrap();
+        let err = redis_restore_active_matches_conf(&bin, 6379, &data).unwrap_err();
+        assert!(!err.contains("CONFIG SET"), "{err}");
+        assert!(err.contains("Stop the instance"), "{err}");
+        assert!(err.contains("set dbfilename dump.rdb"), "{err}");
+        assert!(err.contains("start the instance"), "{err}");
+        assert!(err.contains("copy"), "{err}");
+        // R11-CU3: the copy must be preceded by a checked save,
+        // so the rollback baseline is deterministically the live
+        // snapshot (and the file exists at all) rather than the
+        // last save of unknown age.
+        assert!(err.contains("BGSAVE"), "{err}");
+        assert!(err.contains("rdb_bgsave_in_progress:0"), "{err}");
+        assert!(err.contains("rdb_last_bgsave_status:ok"), "{err}");
+        // R12-R1: same reply confirmation + err fail-fast as
+        // the backup message.
+        assert!(err.contains("Background saving started"), "{err}");
+        assert!(err.contains("rdb_last_bgsave_status:err"), "{err}");
+        // R13-CR1: same scoped err fail-fast as the backup
+        // message.
+        assert!(err.contains("once rdb_bgsave_in_progress is 0"), "{err}");
+        // R13-CR3: the conf edit and the set-back must land
+        // after any include lines.
+        assert!(err.contains("at the end of the file"), "{err}");
+        assert!(err.contains("after any include lines"), "{err}");
+        let live = data.join("custom.rdb").display().to_string();
+        assert!(err.contains(live.as_str()), "{err}");
+        let dump = data.join("dump.rdb").display().to_string();
+        assert!(err.contains(dump.as_str()), "{err}");
+        assert!(err.contains("does not start after the restart"), "{err}");
+        assert!(err.contains("set dbfilename back to"), "{err}");
+        let conf = data.join("redis.conf").display().to_string();
+        assert!(err.contains(conf.as_str()), "{err}");
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -4254,6 +4581,21 @@ DROP DATABASE appdb; --",
         let err = redis_restore_aof_check(&data).unwrap_err();
         assert!(err.contains("appendonly yes"), "{err}");
         assert!(err.contains("redis.conf"), "{err}");
+        // R14-CR1/R14-CR2: turning AOF off for the migration must
+        // name the success-path re-enablement (same safe order as
+        // the dbfilename fallback), and the conf edit must land
+        // after any include lines. `CONFIG SET appendonly yes` is
+        // legitimate (a modifiable config); only `dbfilename` is
+        // protected.
+        assert!(
+            err.contains(
+                "Set appendonly no in the conf (at the end of the file, after any include lines)"
+            ),
+            "{err}"
+        );
+        assert!(err.contains("After the restore succeeds"), "{err}");
+        assert!(err.contains("turn AOF back on"), "{err}");
+        assert!(!err.contains("CONFIG SET dbfilename"), "{err}");
         // R4-C3 + R4-R2: directive names are case-insensitive
         // in Redis, and the value may be quoted; both enable AOF.
         fs::write(&conf, "APPENDONLY \"yes\"\n").unwrap();
@@ -4684,6 +5026,157 @@ DROP DATABASE appdb; --",
         // A bare dbfilename fails closed.
         fs::write(&conf, "appendonly no\ndbfilename\n").unwrap();
         assert!(redis_restore_aof_check(&data).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn redis_restore_aof_check_dbfilename_refusal_message_prescribes_edit_conf_not_config_set() {
+        // R9-R3 (BUG-1): the dbfilename refusal must not
+        // prescribe `CONFIG SET dbfilename` (refused since
+        // Redis 7.0 on the daemon's default); it must name
+        // the stop/edit/start migration.
+        // R10-CU3: it must also prescribe copying the live
+        // snapshot over `dump.rdb` (found via CONFIG GET
+        // dbfilename: this check does not know the live name),
+        // so a rollback after a failed restore puts back the
+        // live snapshot instead of a stale dump. R10-CR2: it
+        // must give the way back when the restart fails on an
+        // unloadable `dump.rdb`.
+        let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        let data = base.join("data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("redis.conf"), "appendonly no\ndbfilename other.rdb\n").unwrap();
+        let err = redis_restore_aof_check(&data).unwrap_err();
+        assert!(!err.contains("CONFIG SET"), "{err}");
+        assert!(err.contains("Stop the instance"), "{err}");
+        assert!(err.contains("set dbfilename dump.rdb"), "{err}");
+        assert!(err.contains("start the instance"), "{err}");
+        assert!(err.contains("copy"), "{err}");
+        assert!(err.contains("CONFIG GET dbfilename"), "{err}");
+        // R11-CU3: same checked save before the copy as the
+        // other restore message. R11-CR3: the name must be read
+        // while the instance is still running — CONFIG GET needs
+        // a live instance, so it must come before the stop step.
+        assert!(err.contains("BGSAVE"), "{err}");
+        assert!(err.contains("rdb_bgsave_in_progress:0"), "{err}");
+        assert!(err.contains("rdb_last_bgsave_status:ok"), "{err}");
+        // R12-R1: same reply confirmation + err fail-fast as
+        // the other messages.
+        assert!(err.contains("Background saving started"), "{err}");
+        assert!(err.contains("rdb_last_bgsave_status:err"), "{err}");
+        // R13-CR1: same scoped err fail-fast as the other
+        // messages.
+        assert!(err.contains("once rdb_bgsave_in_progress is 0"), "{err}");
+        // R13-CR3: the conf edit must land after any include
+        // lines.
+        assert!(err.contains("at the end of the file"), "{err}");
+        assert!(err.contains("after any include lines"), "{err}");
+        // R12-CR2: with AOF off, the message must not mention
+        // appendonly at all (the AOF sentence is conditional on
+        // the conf enabling it).
+        assert!(!err.contains("appendonly"), "{err}");
+        // R14-CR1: no re-enablement sentence when AOF was never
+        // on (covered by the blanket pin above, pinned explicitly
+        // for the intent).
+        assert!(!err.contains("turn AOF back on"), "{err}");
+        assert!(
+            err.find("CONFIG GET dbfilename").unwrap() < err.find("Stop the instance").unwrap(),
+            "{err}"
+        );
+        let dump = data.join("dump.rdb").display().to_string();
+        assert!(err.contains(dump.as_str()), "{err}");
+        assert!(err.contains("does not start after the restart"), "{err}");
+        // R13-CR4: the fallback must name the live snapshot
+        // (noted via CONFIG GET), not the conf's previous value
+        // — in the mismatch case the previous value is the stale
+        // file that never held the live data.
+        assert!(err.contains("live snapshot's name you noted"), "{err}");
+        assert!(!err.contains("previous value"), "{err}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn redis_restore_aof_check_dbfilename_refusal_mentions_appendonly_when_enabled() {
+        // R12-CR2: when the same conf also enables AOF, the
+        // migration restart loads the AOF, not the copy — so the
+        // dbfilename message must also say to set appendonly no
+        // before the restart.
+        let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        let data = base.join("data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("redis.conf"), "appendonly yes\ndbfilename other.rdb\n").unwrap();
+        let err = redis_restore_aof_check(&data).unwrap_err();
+        // R13-CR2: the blanket "no CONFIG SET" pin is narrowed
+        // here to `CONFIG SET dbfilename` — the fallback names
+        // `CONFIG SET appendonly yes`, which is legitimate:
+        // `appendonly` is a modifiable config, only `dbfilename`
+        // is protected.
+        assert!(!err.contains("CONFIG SET dbfilename"), "{err}");
+        assert!(err.contains("appendonly no"), "{err}");
+        assert!(err.contains("loads the AOF"), "{err}");
+        assert!(err.contains("set dbfilename dump.rdb"), "{err}");
+        // R13-CR2: the fallback must not silently drop AOF: it
+        // keeps appendonly off for the recovery restart and
+        // names the safe re-enablement sequence (CONFIG SET on
+        // the running instance first, then the conf).
+        assert!(err.contains("Appendonly stays off"), "{err}");
+        assert!(err.contains("CONFIG SET appendonly yes"), "{err}");
+        // R13-CR4: the fallback names the live snapshot, not
+        // the previous value.
+        assert!(err.contains("live snapshot's name you noted"), "{err}");
+        assert!(!err.contains("previous value"), "{err}");
+        // R13-CR3: placement qualifier on the conf edit.
+        assert!(err.contains("at the end of the file"), "{err}");
+        // R14-CR1: the success path must also restore AOF — the
+        // fallback only covers the failed restart, and without
+        // this sentence the operator's deliberate `appendonly yes`
+        // is silently lost after a successful restore.
+        assert!(err.contains("After the restore succeeds"), "{err}");
+        assert!(err.contains("turn AOF back on"), "{err}");
+        assert!(err.contains("then set appendonly yes in the configuration"), "{err}");
+        assert!(
+            err.find("After the restore succeeds").unwrap()
+                < err.find("does not start after the restart").unwrap(),
+            "{err}"
+        );
+        // R15-CR1: the fallback re-enablement must wait until
+        // the instance is running again — "later" alone lets
+        // the operator do the conf edit before the recovery
+        // restart, which would start the instance empty.
+        assert!(err.contains("only after the instance is running again"), "{err}");
+        assert!(!err.contains("to turn it back on later"), "{err}");
+        // R15-CR2: the restart can succeed while the restore
+        // itself fails — neither the success sentence nor the
+        // fallback covers that outcome, so the message must name
+        // the re-enablement for it too, after the fallback.
+        assert!(err.contains("If the restart succeeds but the restore itself fails"), "{err}");
+        assert!(err.contains("turn AOF back on the same way"), "{err}");
+        assert!(
+            err.find("If the restart succeeds but the restore itself fails").unwrap()
+                > err.find("does not start after the restart").unwrap(),
+            "{err}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn redis_restore_aof_check_dbfilename_refusal_is_include_aware() {
+        // R13-CR3: the effective dbfilename can come from an
+        // included file (last-wins), and the check does not
+        // know which file defines it — so the message must
+        // tell the operator to put the edit at the end of the
+        // file, after any include lines, where it always wins.
+        let base = std::env::temp_dir().join(format!("herd-db-test-{}", unique_suffix()));
+        let data = base.join("data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("extra.conf"), "dbfilename other.rdb\n").unwrap();
+        fs::write(data.join("redis.conf"), "appendonly no\ninclude extra.conf\n").unwrap();
+        let err = redis_restore_aof_check(&data).unwrap_err();
+        assert!(!err.contains("CONFIG SET"), "{err}");
+        assert!(err.contains("other.rdb"), "{err}");
+        assert!(err.contains("at the end of the file"), "{err}");
+        assert!(err.contains("after any include lines"), "{err}");
         let _ = fs::remove_dir_all(&base);
     }
 
