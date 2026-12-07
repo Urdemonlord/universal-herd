@@ -2923,13 +2923,26 @@ pub fn redis_restore_aof_check(data_dir: &Path) -> Result<(), String> {
         // the running instance first, which rewrites the AOF
         // from memory, then the conf).
         let fallback_edit = if enabled {
-            "set dbfilename back to the live snapshot's name you noted earlier (CONFIG GET dbfilename) in the configuration (at the end of the file, after any include lines) and start it again. Appendonly stays off for this restart; to turn it back on later, enable it on the running instance first (CONFIG SET appendonly yes), then set it in the configuration"
+            "set dbfilename back to the live snapshot's name you noted earlier (CONFIG GET dbfilename) in the configuration (at the end of the file, after any include lines) and start it again. Appendonly stays off for this restart; to turn it back on later, enable it on the running instance first (CONFIG SET appendonly yes), then set appendonly yes in the configuration (at the end of the file, after any include lines)"
         } else {
             "set dbfilename back to the live snapshot's name you noted earlier (CONFIG GET dbfilename) in the configuration (at the end of the file, after any include lines) and start it again"
         };
+        // R14-CR1: the forward edit turns AOF off, and the
+        // fallback only names the way back on for the FAILED
+        // restart — after a successful restore nothing tells
+        // the operator to turn AOF back on, so their deliberate
+        // `appendonly yes` is silently lost (the conf is never
+        // rewritten on reuse). Name the safe re-enablement here
+        // too (CONFIG SET on the running instance first, then
+        // the conf — same order as the fallback).
+        let reenable = if enabled {
+            ". After the restore succeeds, turn AOF back on: enable it on the running instance first (CONFIG SET appendonly yes), then set appendonly yes in the configuration (at the end of the file, after any include lines)"
+        } else {
+            ""
+        };
         let dump = data_dir.join("dump.rdb");
         return Err(format!(
-            "{} sets dbfilename to {name}; a restore only replaces dump.rdb, and Redis would load {name} instead. The live snapshot lives in the file the instance was started with. Editing the conf alone does not move it. While the instance is still running, save the live snapshot (BGSAVE) and confirm it replies 'Background saving started', then wait until INFO persistence shows rdb_bgsave_in_progress:0 and rdb_last_bgsave_status:ok (once rdb_bgsave_in_progress is 0, if it shows rdb_last_bgsave_status:err, the save failed, do not continue), and note the live snapshot's name (CONFIG GET dbfilename). Stop the instance, copy that file (in {}) to {} unless it already is dump.rdb, {conf_edit}, start the instance, then restore again. If the instance does not start after the restart, {fallback_edit}",
+            "{} sets dbfilename to {name}; a restore only replaces dump.rdb, and Redis would load {name} instead. The live snapshot lives in the file the instance was started with. Editing the conf alone does not move it. While the instance is still running, save the live snapshot (BGSAVE) and confirm it replies 'Background saving started', then wait until INFO persistence shows rdb_bgsave_in_progress:0 and rdb_last_bgsave_status:ok (once rdb_bgsave_in_progress is 0, if it shows rdb_last_bgsave_status:err, the save failed, do not continue), and note the live snapshot's name (CONFIG GET dbfilename). Stop the instance, copy that file (in {}) to {} unless it already is dump.rdb, {conf_edit}, start the instance, then restore again{reenable}. If the instance does not start after the restart, {fallback_edit}",
             conf.display(),
             data_dir.display(),
             dump.display()
@@ -2938,7 +2951,7 @@ pub fn redis_restore_aof_check(data_dir: &Path) -> Result<(), String> {
     if enabled {
         return Err(format!(
             "{} enables AOF (appendonly yes); a restore only replaces dump.rdb, and Redis would \
-             load the AOF instead. Set appendonly no in the conf, then restore again",
+             load the AOF instead. Set appendonly no in the conf (at the end of the file, after any include lines), then restore again. After the restore succeeds, turn AOF back on: enable it on the running instance first (CONFIG SET appendonly yes), then set appendonly yes in the conf (at the end of the file, after any include lines)",
             conf.display()
         ));
     }
@@ -4548,6 +4561,21 @@ DROP DATABASE appdb; --",
         let err = redis_restore_aof_check(&data).unwrap_err();
         assert!(err.contains("appendonly yes"), "{err}");
         assert!(err.contains("redis.conf"), "{err}");
+        // R14-CR1/R14-CR2: turning AOF off for the migration must
+        // name the success-path re-enablement (same safe order as
+        // the dbfilename fallback), and the conf edit must land
+        // after any include lines. `CONFIG SET appendonly yes` is
+        // legitimate (a modifiable config); only `dbfilename` is
+        // protected.
+        assert!(
+            err.contains(
+                "Set appendonly no in the conf (at the end of the file, after any include lines)"
+            ),
+            "{err}"
+        );
+        assert!(err.contains("After the restore succeeds"), "{err}");
+        assert!(err.contains("turn AOF back on"), "{err}");
+        assert!(!err.contains("CONFIG SET dbfilename"), "{err}");
         // R4-C3 + R4-R2: directive names are case-insensitive
         // in Redis, and the value may be quoted; both enable AOF.
         fs::write(&conf, "APPENDONLY \"yes\"\n").unwrap();
@@ -5028,6 +5056,10 @@ DROP DATABASE appdb; --",
         // appendonly at all (the AOF sentence is conditional on
         // the conf enabling it).
         assert!(!err.contains("appendonly"), "{err}");
+        // R14-CR1: no re-enablement sentence when AOF was never
+        // on (covered by the blanket pin above, pinned explicitly
+        // for the intent).
+        assert!(!err.contains("turn AOF back on"), "{err}");
         assert!(
             err.find("CONFIG GET dbfilename").unwrap() < err.find("Stop the instance").unwrap(),
             "{err}"
@@ -5076,6 +5108,18 @@ DROP DATABASE appdb; --",
         assert!(!err.contains("previous value"), "{err}");
         // R13-CR3: placement qualifier on the conf edit.
         assert!(err.contains("at the end of the file"), "{err}");
+        // R14-CR1: the success path must also restore AOF — the
+        // fallback only covers the failed restart, and without
+        // this sentence the operator's deliberate `appendonly yes`
+        // is silently lost after a successful restore.
+        assert!(err.contains("After the restore succeeds"), "{err}");
+        assert!(err.contains("turn AOF back on"), "{err}");
+        assert!(err.contains("then set appendonly yes in the configuration"), "{err}");
+        assert!(
+            err.find("After the restore succeeds").unwrap()
+                < err.find("does not start after the restart").unwrap(),
+            "{err}"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 
