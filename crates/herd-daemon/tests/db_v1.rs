@@ -1074,10 +1074,10 @@ async fn db_v2_full_flow_with_fake_redis() {
     // Valkey compat: swap the shims for a Valkey `--version`
     // line and install again; the source records the fallback.
     let valkey_shims = config.path().join("valkey-shims");
-    install_redis_shims(&valkey_shims, "Valkey server v=8.0.2 sha=00000000:0 malloc=libc bits=64");
+    install_redis_shims(&valkey_shims, "Server v=7.2.14 sha=00000000:0 malloc=libc bits=64");
     herd_daemon::db::set_test_redis_bin_dir(&valkey_shims);
     let installed = client.ok("db.install", json!({"type": "redis"})).await;
-    assert_eq!(installed["version"], "8.0.2");
+    assert_eq!(installed["version"], "7.2.14");
     let listed = client.ok("db.list", json!({})).await;
     assert_eq!(listed["databases"][0]["source"], "system-manager-valkey");
     let uninstalled =
