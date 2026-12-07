@@ -1079,15 +1079,25 @@ pub fn redis_system_candidates() -> Vec<PathBuf> {
     candidates
 }
 
+/// Whether a `redis-server --version` line comes from Valkey:
+/// Valkey >= 8.0 prints `Valkey server v=...`, but Valkey 7.2
+/// prints the trademark-scrubbed `Server v=...` with no product
+/// name, while Redis prints `Redis server v=...` in every
+/// version. (BUG-2: the old `contains("Valkey")` check never
+/// matched 7.2, so a 7.2 compat install was recorded as plain
+/// `system-manager`.)
+fn version_output_is_valkey(output: &str) -> bool {
+    output.contains("Valkey") || output.trim_start().starts_with("Server v=")
+}
+
 /// Find a system Redis >= 7.0: probe each candidate bin dir and
 /// return the first whose `redis-server --version` is 7.x or
 /// newer, with its full version and whether it is the Valkey
-/// compat binary (`redis-server --version` prints `Valkey
-/// server v=...` for it). A candidate missing `redis-cli` is
-/// skipped and named in the final error. A candidate whose
-/// version is too old is a hard error, not a skip: a wrong
-/// version on the path must be fixed, not silently passed over
-/// for a second copy elsewhere.
+/// compat binary (see `version_output_is_valkey`). A candidate
+/// missing `redis-cli` is skipped and named in the final error.
+/// A candidate whose version is too old is a hard error, not a
+/// skip: a wrong version on the path must be fixed, not silently
+/// passed over for a second copy elsewhere.
 pub fn detect_redis_system_in(candidates: Vec<PathBuf>) -> Result<(PathBuf, String, bool), String> {
     let mut skipped: Vec<String> = Vec::new();
     for dir in candidates {
@@ -1111,7 +1121,7 @@ pub fn detect_redis_system_in(candidates: Vec<PathBuf>) -> Result<(PathBuf, Stri
                 dir.display()
             ));
         }
-        return Ok((dir, version, output.contains("Valkey")));
+        return Ok((dir, version, version_output_is_valkey(&output)));
     }
     let mut message = format!(
         "no system Redis {REDIS_MIN_MAJOR}.x or newer found; install it first: {}",
@@ -3960,18 +3970,34 @@ DROP DATABASE appdb; --",
         assert_eq!(dir, bin);
         assert_eq!(version, "8.12.1");
         assert!(!is_valkey);
-        // Valkey compat binary: same commands, `Valkey` in the
-        // version line.
+        // Valkey compat binary: same commands, but Valkey 7.2
+        // prints the trademark-scrubbed `Server v=...` with no
+        // product name (BUG-2: the old `contains("Valkey")`
+        // check never matched this shape).
         let valkey_bin = base.join("valkey-bin");
         fs::create_dir_all(&valkey_bin).unwrap();
         write_redis_shim(
             &valkey_bin,
             "redis-server",
-            "#!/bin/sh\necho 'Valkey server v=8.0.2 sha=00000000:0 malloc=libc bits=64'\n",
+            "#!/bin/sh\necho 'Server v=7.2.14 sha=00000000:0 malloc=libc bits=64'\n",
         );
         write_redis_shim(&valkey_bin, "redis-cli", "#!/bin/sh\nexit 0\n");
         let (dir, version, is_valkey) = detect_redis_system_in(vec![valkey_bin.clone()]).unwrap();
         assert_eq!(dir, valkey_bin);
+        assert_eq!(version, "7.2.14");
+        assert!(is_valkey);
+        // Valkey >= 8.0 prints `Valkey server v=...`: the shape
+        // the old check already caught (pin, must stay Valkey).
+        let valkey8_bin = base.join("valkey8-bin");
+        fs::create_dir_all(&valkey8_bin).unwrap();
+        write_redis_shim(
+            &valkey8_bin,
+            "redis-server",
+            "#!/bin/sh\necho 'Valkey server v=8.0.2 sha=00000000:0 malloc=libc bits=64'\n",
+        );
+        write_redis_shim(&valkey8_bin, "redis-cli", "#!/bin/sh\nexit 0\n");
+        let (dir, version, is_valkey) = detect_redis_system_in(vec![valkey8_bin.clone()]).unwrap();
+        assert_eq!(dir, valkey8_bin);
         assert_eq!(version, "8.0.2");
         assert!(is_valkey);
         // Redis 6.x is too old: a hard error, not a skip.
@@ -3987,6 +4013,29 @@ DROP DATABASE appdb; --",
         assert!(err.contains("6.2.6"), "{err}");
         assert!(err.contains("7.x or newer"), "{err}");
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn version_output_is_valkey_matches_both_valkey_shapes() {
+        // Redis prints `Redis server v=...` in every version.
+        assert!(!version_output_is_valkey(
+            "Redis server v=7.0.15 sha=00000000:0 malloc=jemalloc-5.3.0 bits=64"
+        ));
+        assert!(!version_output_is_valkey(
+            "Redis server v=8.12.1 sha=00000000:0 malloc=libc bits=64"
+        ));
+        // Valkey 7.2 prints the trademark-scrubbed `Server v=...`
+        // (BUG-2: no "Valkey" substring at all).
+        assert!(version_output_is_valkey(
+            "Server v=7.2.14 sha=00000000:0 malloc=jemalloc-5.3.0 bits=64"
+        ));
+        // Valkey >= 8.0 prints `Valkey server v=...`.
+        assert!(version_output_is_valkey(
+            "Valkey server v=8.0.2 sha=00000000:0 malloc=libc bits=64"
+        ));
+        assert!(version_output_is_valkey(
+            "Valkey server v=9.1.2 sha=00000000:0 malloc=libc bits=64"
+        ));
     }
 
     #[test]
@@ -4031,14 +4080,14 @@ DROP DATABASE appdb; --",
         write_redis_shim(
             &bin,
             "redis-server",
-            "#!/bin/sh\necho 'Valkey server v=8.0.2 sha=00000000:0 malloc=libc bits=64'\n",
+            "#!/bin/sh\necho 'Server v=7.2.14 sha=00000000:0 malloc=libc bits=64'\n",
         );
         write_redis_shim(&bin, "redis-cli", "#!/bin/sh\nexit 0\n");
         set_test_redis_bin_dir(&bin);
         let config = base.join("config");
         let installed = install_redis_system(&config).unwrap();
         assert_eq!(installed.name, "redis");
-        assert_eq!(installed.version, "8.0.2");
+        assert_eq!(installed.version, "7.2.14");
         assert_eq!(installed.source, SOURCE_SYSTEM_MANAGER_VALKEY);
         assert_eq!(installed.binary_dir, bin);
         assert!(!installed.reused_data_dir);
