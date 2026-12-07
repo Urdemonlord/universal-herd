@@ -344,25 +344,33 @@ pub fn install_mailpit(
 
 /// Read `APP_NAME` from `.env` text: the first `APP_NAME=...`
 /// entry wins; `#` comments and blank lines are skipped; an
-/// `export ` prefix and single/double quotes are honoured. An
-/// empty or missing value is `None` (the caller reports it).
+/// `export` prefix (any whitespace after it, mirroring
+/// `env::parse_entry`) and single/double quotes are honoured; a
+/// trailing comment after a quoted value is ignored. An empty
+/// or missing value is `None` (the caller reports it).
 pub fn env_app_name(env_text: &str) -> Option<String> {
     for raw_line in env_text.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let line = line.strip_prefix("export ").unwrap_or(line);
+        let line = match line.strip_prefix("export") {
+            Some(rest) if rest.starts_with([' ', '\t']) => rest.trim_start(),
+            _ => line,
+        };
         let Some((key, value)) = line.split_once('=') else { continue };
         if key.trim() != "APP_NAME" {
             continue;
         }
         let value = value.trim();
-        let unquoted = if value.len() >= 2
-            && ((value.starts_with('"') && value.ends_with('"'))
-                || (value.starts_with('\'') && value.ends_with('\'')))
-        {
-            &value[1..value.len() - 1]
+        let unquoted = if value.len() >= 2 && (value.starts_with('"') || value.starts_with('\'')) {
+            // Quoted: the content up to the closing quote;
+            // anything after it (a trailing comment) is not
+            // part of the value. Unterminated means this entry
+            // is unusable, so keep looking for a later one.
+            let quote = value.as_bytes()[0] as char;
+            let Some(end) = value[1..].find(quote) else { continue };
+            &value[1..1 + end]
         } else {
             value.split('#').next().unwrap_or("").trim()
         };
@@ -722,26 +730,31 @@ mod tests {
         let config = PathBuf::from("/tmp/herd-test-config");
         let binary = PathBuf::from("/tmp/herd-test-config/mailpit/mailpit");
         let def = mailpit_service_def(&binary, &config);
+        // The joined paths are built with PathBuf::join, like
+        // the production code: on Windows the separator is `\`,
+        // so a literal with `/` would fail there.
+        let db_path = config.join("mailpit").join("mailpit.db").to_string_lossy().into_owned();
+        let workdir = config.join("mailpit").to_string_lossy().into_owned();
         assert_eq!(def.name, "mailpit");
         assert_eq!(def.command, "/tmp/herd-test-config/mailpit/mailpit");
         assert_eq!(
             def.args,
             vec![
-                "--smtp",
-                "127.0.0.1:2525",
-                "--listen",
-                "127.0.0.1:8025",
-                "--database",
-                "/tmp/herd-test-config/mailpit/mailpit.db",
-                "--max",
-                "500",
-                "--smtp-auth-accept-any",
-                "--smtp-auth-allow-insecure",
-                "--tags-username",
+                "--smtp".to_string(),
+                "127.0.0.1:2525".to_string(),
+                "--listen".to_string(),
+                "127.0.0.1:8025".to_string(),
+                "--database".to_string(),
+                db_path,
+                "--max".to_string(),
+                "500".to_string(),
+                "--smtp-auth-accept-any".to_string(),
+                "--smtp-auth-allow-insecure".to_string(),
+                "--tags-username".to_string(),
             ]
         );
         assert_eq!(def.port, Some(8025));
-        assert_eq!(def.workdir.as_deref(), Some("/tmp/herd-test-config/mailpit"));
+        assert_eq!(def.workdir.as_deref(), Some(workdir.as_str()));
         assert_eq!(def.kind.as_deref(), Some("mail"));
     }
 
@@ -839,6 +852,26 @@ mod tests {
         assert_eq!(env_app_name("APP_NAME=first\nAPP_NAME=second\n"), Some("first".to_string()));
         // An unquoted trailing comment is not part of the value.
         assert_eq!(env_app_name("APP_NAME=myapp # the app\n"), Some("myapp".to_string()));
+        // `export` with a tab or two spaces is still the prefix.
+        assert_eq!(env_app_name("export\tAPP_NAME=tab-app\n"), Some("tab-app".to_string()));
+        assert_eq!(env_app_name("export  APP_NAME=two-space\n"), Some("two-space".to_string()));
+        // A trailing comment after a quoted value is ignored,
+        // and `#` inside quotes is part of the value.
+        assert_eq!(
+            env_app_name("APP_NAME=\"quoted-app\" # trailing\n"),
+            Some("quoted-app".to_string())
+        );
+        assert_eq!(
+            env_app_name("APP_NAME='single-app' # trailing\n"),
+            Some("single-app".to_string())
+        );
+        assert_eq!(env_app_name("APP_NAME=\"hash#inside\"\n"), Some("hash#inside".to_string()));
+        // An unterminated quote is unusable; a later valid
+        // entry still wins.
+        assert_eq!(
+            env_app_name("APP_NAME=\"unterminated\nAPP_NAME=later\n"),
+            Some("later".to_string())
+        );
     }
 
     #[test]

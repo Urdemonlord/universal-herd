@@ -198,22 +198,28 @@ async fn mail_install_double_refused_when_definition_exists() {
 
     // Seed "installed" without a download: a `mailpit`
     // definition in the services table is what the install
-    // guard checks.
+    // guard checks. The binary is a file in the test temp
+    // dir, not a system binary: /bin/true does not exist on
+    // every platform (macOS CI), and the point here is only
+    // that uninstall never deletes a binary the daemon did
+    // not download.
+    let fake = config.path().join("fake-true");
+    fs::write(&fake, b"#!/bin/sh\nexit 0\n").unwrap();
     client
-        .ok("services.create", json!({"name": "mailpit", "command": "/bin/true", "port": 8025}))
+        .ok(
+            "services.create",
+            json!({"name": "mailpit", "command": fake.to_string_lossy(), "port": 8025}),
+        )
         .await;
     assert_eq!(client.err_code("mail.install", json!({})).await, -32602);
     let message = client.err_message("mail.install", json!({})).await;
     assert!(message.contains("already installed"), "{message}");
 
     // Uninstall removes the definition but never a binary the
-    // daemon did not download: /bin/true must survive.
+    // daemon did not download: the fake binary must survive.
     let removed = client.ok("mail.uninstall", json!({})).await;
     assert_eq!(removed["removed"], true);
-    assert!(
-        std::path::Path::new("/bin/true").exists(),
-        "uninstall must not delete a system binary"
-    );
+    assert!(fake.exists(), "uninstall must not delete a binary the daemon did not download");
     let status = client.ok("mail.status", json!({})).await;
     assert_eq!(status["installed"], false);
     assert_eq!(client.err_code("mail.uninstall", json!({})).await, -32602);
@@ -267,10 +273,20 @@ async fn mail_wire_env_end_to_end() {
 
     // First wire: all five keys, backup taken once.
     let wired = client.ok("mail.wire_env", json!({"path": project.to_string_lossy()})).await;
-    assert_eq!(wired["path"], project.to_string_lossy().as_ref());
+    // The daemon returns the canonical path (fs::canonicalize
+    // in canonical_dir): on macOS /var is a symlink to
+    // /private/var, so the spelling differs from the input.
+    // Compare canonical forms, like the daemon does.
+    assert_eq!(wired["path"], fs::canonicalize(&project).unwrap().to_string_lossy().as_ref());
     assert_eq!(
         wired["keys"],
         json!(["MAIL_MAILER", "MAIL_HOST", "MAIL_PORT", "MAIL_USERNAME", "MAIL_PASSWORD"])
+    );
+    // Like `db.wire_env`, the result names the config:clear
+    // the operator still owes.
+    assert!(
+        wired["note"].as_str().unwrap().contains("config:clear"),
+        "wire result must name config:clear: {wired}"
     );
     let backup = wired["backup"].as_str().expect("first wire takes a backup");
     assert!(backup.ends_with(".env.universal-herd.bak"), "{backup}");

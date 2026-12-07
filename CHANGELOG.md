@@ -33,8 +33,8 @@ in spirit: one section per release, grouped by area.
   multi-instance, Docker. The `.env` values against a real
   Laravel mailer are still live-only (spike S2 proved the
   transport over raw SMTP, not the Laravel mailer itself);
-  integration against the real Mail daemon is verified by the
-  parent after the patch merges.
+  integration against a real Laravel mailer is verified after
+  the patch merges.
 
 ### Managed database services (v2: Redis)
 

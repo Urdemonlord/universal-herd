@@ -94,8 +94,10 @@ Tidak ada query SQL `WHERE Username = ...`.
 
 ## `mail.uninstall`
 
-Stop dulu bila berjalan, hapus binary + definisi service + file
-log. SQLite Mailpit dipertahankan kecuali `--delete-data`
+Stop dulu bila berjalan, hapus definisi service + file log
+supervisor (`mailpit.log`). Binary dihapus hanya bila
+di-download daemon; binary sistem di PATH dipertahankan.
+SQLite Mailpit dipertahankan kecuali `--delete-data`
 eksplisit (`herd mail uninstall --delete-data`).
 
 ## `mail.list` / `mail.get` / `mail.delete` / `mail.delete_all`
@@ -180,9 +182,8 @@ Isi HTML pesan ditampilkan sebagai teks, bukan dirender.
 - Inbox per proyek (Q2): satu inbox + search/tag saja.
 - Pengaturan retensi (`max_messages` sebagai opsi config).
 - `mail.versions`, multi-instance, Docker.
-- TLS di SMTP (Mailpit tahan TLS opsional, default mati;
-  Herd crash bila TLS diaktifkan tidak sengaja, Mailpit lebih
-  kuat di titik ini).
+- TLS di SMTP (Mailpit mendukung TLS opsional, default mati;
+  di luar v0.4.0: tidak ada opsi TLS di Herd).
 
 ## Yang hanya bisa dites live (macOS / Linux nyata / Windows)
 

@@ -87,7 +87,7 @@ laptop. The project stays open source (MIT) and follows Pakem
 
 ## v0.4.0 (usulan: the remaining G-features)
 
-- Mail (G6) and share (G7). **Usulan**, planned features, never built.
+- Share (G7). **Usulan**, planned feature, never built.
   Mail **implemented** in this PR (protocol 1.13): Mailpit SMTP
   sink with `mail.*` RPC, `herd mail ...` CLI, and a desktop Mail
   tab (status, message list + detail, config + wire-env). Share

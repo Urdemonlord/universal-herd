@@ -1126,20 +1126,32 @@
     mailLoading = true;
     error = '';
     try {
-      const [status, list, config] = await Promise.all([
+      // Status + config first: both always answer while
+      // connected. The list needs a running Mailpit, and
+      // fetching it in the same Promise.all would fail the
+      // whole load (throwing the status away with it) for the
+      // two normal states: not installed, not running. The
+      // status panel + empty state above already say so.
+      const [status, config] = await Promise.all([
         invoke<MailStatus>('mail_status'),
-        invoke<{ total: number; messages: MailMessage[] }>('mail_list', {
-          limit: 50,
-          start: null,
-          query: mailQuery.trim() === '' ? null : mailQuery.trim(),
-        }),
         invoke<MailConfig>('mail_config'),
       ]);
       if (gen !== mailGen) return;
       mailStatus = status;
+      mailConfig = config;
+      if (!status.running) {
+        mailTotal = 0;
+        mailMessages = [];
+        return;
+      }
+      const list = await invoke<{ total: number; messages: MailMessage[] }>('mail_list', {
+        limit: 50,
+        start: null,
+        query: mailQuery.trim() === '' ? null : mailQuery.trim(),
+      });
+      if (gen !== mailGen) return;
       mailTotal = list.total;
       mailMessages = list.messages;
-      mailConfig = config;
     } catch (e) {
       if (gen !== mailGen) return;
       error = fail(e);

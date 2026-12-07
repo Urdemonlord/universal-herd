@@ -4855,13 +4855,20 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 }
             };
             // Stop first; a service that is not running is not
-            // an error here.
-            {
+            // an error here. A stop that fails after the
+            // running check is: like `db.uninstall`, it is
+            // reported instead of leaving a running mailpit
+            // with no definition behind.
+            let log_path = {
                 let mut supervisor = state.supervisor.lock().await;
-                if supervisor.is_running(MAILPIT_SERVICE_NAME) {
-                    let _ = supervisor.stop(MAILPIT_SERVICE_NAME).await;
+                let log_path = supervisor.log_path(MAILPIT_SERVICE_NAME);
+                if supervisor.is_running(MAILPIT_SERVICE_NAME)
+                    && let Err(message) = supervisor.stop(MAILPIT_SERVICE_NAME).await
+                {
+                    return internal_error(request.id, message);
                 }
-            }
+                log_path
+            };
             // The binary goes away only when the daemon
             // downloaded it: a system binary on PATH belongs to
             // the operator, never to this uninstall.
@@ -4877,6 +4884,12 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                         );
                     }
                 }
+            }
+            // The supervisor log goes away with the service, like
+            // `db.uninstall`: a stale mailpit.log would outlive
+            // the install it describes.
+            if let Err(error) = remove_file_if_exists(&log_path) {
+                return internal_error(request.id, error);
             }
             {
                 let mut store = state.store.write().await;
@@ -5332,12 +5345,17 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 }
             };
             let backup = result.backup.map(|path| path.to_string_lossy().into_owned());
+            // Like `db.wire_env`: the result names the
+            // config:clear the operator still owes (cached
+            // config ignores .env changes).
+            let note = "run `php artisan config:clear` in the project so Laravel picks up the new values (cached config ignores .env changes)";
             Response::success(
                 request.id,
                 json!({
                     "path": path.display().to_string(),
                     "keys": result.keys,
                     "backup": backup,
+                    "note": note,
                 }),
             )
         }
