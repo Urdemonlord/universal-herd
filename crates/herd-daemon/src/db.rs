@@ -2922,8 +2922,14 @@ pub fn redis_restore_aof_check(data_dir: &Path) -> Result<(), String> {
         // names the safe re-enablement instead (CONFIG SET on
         // the running instance first, which rewrites the AOF
         // from memory, then the conf).
+        // R15-CR1: the re-enablement timing must be explicit —
+        // "later" alone lets the operator do the conf edit
+        // before the recovery restart, which would start the
+        // instance empty (no AOF files -> the RDB branch is
+        // skipped). Both steps wait until the instance is
+        // running again.
         let fallback_edit = if enabled {
-            "set dbfilename back to the live snapshot's name you noted earlier (CONFIG GET dbfilename) in the configuration (at the end of the file, after any include lines) and start it again. Appendonly stays off for this restart; to turn it back on later, enable it on the running instance first (CONFIG SET appendonly yes), then set appendonly yes in the configuration (at the end of the file, after any include lines)"
+            "set dbfilename back to the live snapshot's name you noted earlier (CONFIG GET dbfilename) in the configuration (at the end of the file, after any include lines) and start it again. Appendonly stays off for this restart; only after the instance is running again, turn it back on: enable it on the running instance first (CONFIG SET appendonly yes), then set appendonly yes in the configuration (at the end of the file, after any include lines)"
         } else {
             "set dbfilename back to the live snapshot's name you noted earlier (CONFIG GET dbfilename) in the configuration (at the end of the file, after any include lines) and start it again"
         };
@@ -2940,9 +2946,23 @@ pub fn redis_restore_aof_check(data_dir: &Path) -> Result<(), String> {
         } else {
             ""
         };
+        // R15-CR2: the restart can succeed while the restore
+        // itself fails (the daemon rolls back and the service is
+        // running again) — neither the success sentence ("After
+        // the restore succeeds") nor the fallback ("If the
+        // instance does not start after the restart") covers
+        // that outcome, so the operator's deliberate `appendonly
+        // yes` would be silently lost there too. Name the same
+        // safe re-enablement for it, once the instance is
+        // running again.
+        let restore_failed = if enabled {
+            ". If the restart succeeds but the restore itself fails, turn AOF back on the same way once the instance is running again: enable it on the running instance first (CONFIG SET appendonly yes), then set appendonly yes in the configuration (at the end of the file, after any include lines)"
+        } else {
+            ""
+        };
         let dump = data_dir.join("dump.rdb");
         return Err(format!(
-            "{} sets dbfilename to {name}; a restore only replaces dump.rdb, and Redis would load {name} instead. The live snapshot lives in the file the instance was started with. Editing the conf alone does not move it. While the instance is still running, save the live snapshot (BGSAVE) and confirm it replies 'Background saving started', then wait until INFO persistence shows rdb_bgsave_in_progress:0 and rdb_last_bgsave_status:ok (once rdb_bgsave_in_progress is 0, if it shows rdb_last_bgsave_status:err, the save failed, do not continue), and note the live snapshot's name (CONFIG GET dbfilename). Stop the instance, copy that file (in {}) to {} unless it already is dump.rdb, {conf_edit}, start the instance, then restore again{reenable}. If the instance does not start after the restart, {fallback_edit}",
+            "{} sets dbfilename to {name}; a restore only replaces dump.rdb, and Redis would load {name} instead. The live snapshot lives in the file the instance was started with. Editing the conf alone does not move it. While the instance is still running, save the live snapshot (BGSAVE) and confirm it replies 'Background saving started', then wait until INFO persistence shows rdb_bgsave_in_progress:0 and rdb_last_bgsave_status:ok (once rdb_bgsave_in_progress is 0, if it shows rdb_last_bgsave_status:err, the save failed, do not continue), and note the live snapshot's name (CONFIG GET dbfilename). Stop the instance, copy that file (in {}) to {} unless it already is dump.rdb, {conf_edit}, start the instance, then restore again{reenable}. If the instance does not start after the restart, {fallback_edit}{restore_failed}",
             conf.display(),
             data_dir.display(),
             dump.display()
@@ -5118,6 +5138,23 @@ DROP DATABASE appdb; --",
         assert!(
             err.find("After the restore succeeds").unwrap()
                 < err.find("does not start after the restart").unwrap(),
+            "{err}"
+        );
+        // R15-CR1: the fallback re-enablement must wait until
+        // the instance is running again — "later" alone lets
+        // the operator do the conf edit before the recovery
+        // restart, which would start the instance empty.
+        assert!(err.contains("only after the instance is running again"), "{err}");
+        assert!(!err.contains("to turn it back on later"), "{err}");
+        // R15-CR2: the restart can succeed while the restore
+        // itself fails — neither the success sentence nor the
+        // fallback covers that outcome, so the message must name
+        // the re-enablement for it too, after the fallback.
+        assert!(err.contains("If the restart succeeds but the restore itself fails"), "{err}");
+        assert!(err.contains("turn AOF back on the same way"), "{err}");
+        assert!(
+            err.find("If the restart succeeds but the restore itself fails").unwrap()
+                > err.find("does not start after the restart").unwrap(),
             "{err}"
         );
         let _ = fs::remove_dir_all(&base);
