@@ -1142,6 +1142,10 @@
       if (!status.running) {
         mailTotal = 0;
         mailMessages = [];
+        // The detail must not outlive the list it came from:
+        // reset, delete, and delete-all all clear the selection
+        // when they empty the list.
+        mailSelected = null;
         return;
       }
       const list = await invoke<{ total: number; messages: MailMessage[] }>('mail_list', {
