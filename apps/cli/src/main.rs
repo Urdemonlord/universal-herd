@@ -880,7 +880,7 @@ async fn resolve_share_site() -> Result<String> {
         let path_buf = PathBuf::from(path);
         if absolute == path_buf || absolute.starts_with(&path_buf) {
             let depth = path_buf.components().count();
-            if best.as_ref().map_or(true, |(best_depth, _)| depth > *best_depth) {
+            if best.as_ref().is_none_or(|(best_depth, _)| depth > *best_depth) {
                 best = Some((depth, domain.to_string()));
             }
         }

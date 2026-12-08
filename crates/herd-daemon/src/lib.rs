@@ -1210,25 +1210,26 @@ async fn mail_start_failure_message(state: &DaemonState, reason: &str) -> String
     message
 }
 
-/// Whether the `share-<site>` tunnel is running right now
-/// with a known URL: the shares map must hold the site AND the
-/// supervisor must still have the process. A map entry whose
-/// process died (a crash, a manual `services.stop`) is stale
-/// and is removed, so `share.list`/`share.url` never report a
-/// dead tunnel. Lock order: shares map first, supervisor
-/// second (see the `shares` field).
-async fn share_is_running(state: &DaemonState, site: &str) -> bool {
+/// The live share record for a site, if any: the shares map
+/// must hold the site AND the supervisor must still have the
+/// process. A map entry whose process died (a crash, a manual
+/// `services.stop`) is stale and is removed, so `share.list`/
+/// `share.url` never report a dead tunnel. The check and the
+/// fetch happen under one shares-lock acquisition: the old
+/// two-step read (ask, then fetch) could return a URL whose
+/// tunnel died between the two locks. Lock order: shares map
+/// first, supervisor second (see the `shares` field).
+async fn share_live_record(state: &DaemonState, site: &str) -> Option<ShareRecord> {
     let name = share::share_service_name(site);
     let mut shares = state.shares.lock().await;
-    if !shares.contains_key(site) {
-        return false;
-    }
+    let record = shares.get(site)?.clone();
     let mut supervisor = state.supervisor.lock().await;
     if supervisor.is_running(&name) {
-        return true;
+        Some(record)
+    } else {
+        shares.remove(site);
+        None
     }
-    shares.remove(site);
-    false
 }
 
 /// Start/readiness failure message for a share: the reason, the
@@ -5476,10 +5477,23 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     .filter(|entry| !entry.is_empty())
                     .collect(),
                 Some(Value::Array(items)) => {
+                    // An array element may itself be
+                    // comma-separated (the CLI sends one array
+                    // element per `--allowed-mail` flag, and a
+                    // flag value may hold commas), and entries
+                    // may carry spaces: split and trim exactly
+                    // like the string branch above.
                     let mut out = Vec::new();
                     for item in items {
                         match item.as_str() {
-                            Some(value) => out.push(value.to_string()),
+                            Some(value) => {
+                                for entry in value.split(',') {
+                                    let entry = entry.trim().to_string();
+                                    if !entry.is_empty() {
+                                        out.push(entry);
+                                    }
+                                }
+                            }
                             None => {
                                 return invalid_params(
                                     request.id,
@@ -5525,25 +5539,54 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             }
             // Idempotent start: a live share returns its URL
             // without spawning a second tunnel.
-            if share_is_running(&state, &site).await {
-                let shares = state.shares.lock().await;
-                if let Some(record) = shares.get(&site) {
-                    return Response::success(
-                        request.id,
-                        json!({
-                            "site": record.site,
-                            "provider": record.provider,
-                            "url": record.url,
-                            "dashboard": Value::Null,
-                        }),
-                    );
-                }
-                // The record vanished between the two locks: a
-                // concurrent stop removed it. Fall through and
-                // start fresh below; the supervisor check next
-                // refuses if the tunnel is still running.
+            if let Some(record) = share_live_record(&state, &site).await {
+                return Response::success(
+                    request.id,
+                    json!({
+                        "site": record.site,
+                        "provider": record.provider,
+                        "url": record.url,
+                        "dashboard": Value::Null,
+                    }),
+                );
             }
             let name = share::share_service_name(&site);
+            // The definition check comes first, before the
+            // supervisor recovery below: dots in a site become
+            // dashes in the service name, so `foo.bar.test` and
+            // `foo-bar.test` share `share-foo-bar-test`, and a
+            // recovery that runs first would hand back the
+            // other site's URL. A definition whose host header
+            // is a different site, or no share tunnel at all,
+            // is refused here.
+            let def = {
+                let store = state.store.read().await;
+                store.service(&name).cloned()
+            };
+            if let Some(def) = &def {
+                match share::service_def_host_header(def).as_deref() {
+                    Some(host) if host == site => {}
+                    Some(host) => {
+                        return invalid_params(
+                            request.id,
+                            format!(
+                                "service {name:?} already exists for site {host:?} (dots in a \
+                                site become dashes in the service name); share names collide"
+                            ),
+                        );
+                    }
+                    None => {
+                        return invalid_params(
+                            request.id,
+                            format!(
+                                "service {name:?} already exists but is not a share tunnel \
+                                (no --http-host-header); remove it with services.remove {name} \
+                                first"
+                            ),
+                        );
+                    }
+                }
+            }
             {
                 let mut supervisor = state.supervisor.lock().await;
                 if supervisor.is_running(&name) {
@@ -5581,34 +5624,6 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                                 ),
                             );
                         }
-                    }
-                }
-            }
-            let def = {
-                let store = state.store.read().await;
-                store.service(&name).cloned()
-            };
-            if let Some(def) = &def {
-                match share::service_def_host_header(def).as_deref() {
-                    Some(host) if host == site => {}
-                    Some(host) => {
-                        return invalid_params(
-                            request.id,
-                            format!(
-                                "service {name:?} already exists for site {host:?} (dots in a \
-                                site become dashes in the service name); share names collide"
-                            ),
-                        );
-                    }
-                    None => {
-                        return invalid_params(
-                            request.id,
-                            format!(
-                                "service {name:?} already exists but is not a share tunnel \
-                                (no --http-host-header); remove it with services.remove {name} \
-                                first"
-                            ),
-                        );
                     }
                 }
             }
@@ -5713,10 +5728,10 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 // it (same rule as `mail.start`).
                 return internal_error(request.id, message);
             }
-            let url_result = {
-                let mut supervisor = state.supervisor.lock().await;
-                share::wait_for_tunnel_url(&mut supervisor, &name).await
-            };
+            // The wait locks the supervisor per poll, never
+            // across the whole wait: a slow tunnel start must
+            // not block every other supervisor operation.
+            let url_result = share::wait_for_tunnel_url(&state.supervisor, &name).await;
             let url = match url_result {
                 Ok(url) => url,
                 Err(error) => {
@@ -5753,6 +5768,40 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             }
             let _share_lock = state.share.lock().await;
             let name = share::share_service_name(&site);
+            // Dots in a site become dashes in the service name,
+            // so `foo.bar.test` and `foo-bar.test` share
+            // `share-foo-bar-test`: refuse to stop another
+            // site's tunnel (or a non-share service that
+            // happens to use the name). No definition means
+            // nothing was ever shared here, and the stop stays
+            // idempotent.
+            {
+                let store = state.store.read().await;
+                if let Some(def) = store.service(&name) {
+                    match share::service_def_host_header(def).as_deref() {
+                        Some(host) if host == site => {}
+                        Some(host) => {
+                            return invalid_params(
+                                request.id,
+                                format!(
+                                    "service {name:?} belongs to site {host:?} (dots in a site \
+                                    become dashes in the service name); stop that site instead"
+                                ),
+                            );
+                        }
+                        None => {
+                            return invalid_params(
+                                request.id,
+                                format!(
+                                    "service {name:?} is not a share tunnel (no \
+                                    --http-host-header); remove it with services.remove {name} \
+                                    first"
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
             let log_path = {
                 let mut supervisor = state.supervisor.lock().await;
                 let log_path = supervisor.log_path(&name);
@@ -5776,12 +5825,19 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 let mut shares = state.shares.lock().await;
                 shares.remove(&site);
             }
+            // A real store error is reported, like
+            // `mail.uninstall`: a failed write must not
+            // silently leave the definition behind. The
+            // definition may legitimately be absent (a stop
+            // for a site that was never shared), so only
+            // remove when it exists.
             {
                 let mut store = state.store.write().await;
-                let _ = store.apply(|s| {
-                    let _ = s.remove_service(&name);
-                    Ok(())
-                });
+                if store.service(&name).is_some()
+                    && let Err(error) = store.apply(|s| s.remove_service(&name))
+                {
+                    return state_error(request.id, error);
+                }
             }
             if let Err(error) = remove_file_if_exists(&log_path) {
                 return internal_error(request.id, error);
@@ -5822,27 +5878,14 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             if let Err(message) = share::validate_share_site(&site) {
                 return invalid_params(request.id, message);
             }
-            if !share_is_running(&state, &site).await {
-                return invalid_params(
+            match share_live_record(&state, &site).await {
+                Some(record) => {
+                    Response::success(request.id, json!({"site": site, "url": record.url}))
+                }
+                None => invalid_params(
                     request.id,
                     format!("site {site:?} is not being shared; start it with share.start"),
-                );
-            }
-            let url = {
-                let shares = state.shares.lock().await;
-                shares.get(&site).map(|record| record.url.clone())
-            };
-            match url {
-                Some(url) => Response::success(request.id, json!({"site": site, "url": url})),
-                None => {
-                    // `share_is_running` said yes, but the record
-                    // is gone: a concurrent stop removed it between
-                    // the two locks.
-                    invalid_params(
-                        request.id,
-                        format!("site {site:?} is not being shared; start it with share.start"),
-                    )
-                }
+                ),
             }
         }
         "share.status" => {

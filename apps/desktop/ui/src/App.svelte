@@ -572,6 +572,7 @@
     mailDetailGen++;
     shareStatus = null;
     shareShares = [];
+    shareLoading = false;
     shareGen++;
   }
 

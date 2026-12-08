@@ -11,12 +11,13 @@ in spirit: one section per release, grouped by area.
   local site on the public internet (`share.start/stop/list/url/
   status`) plus `herd share ...` / `herd fetch-share-url` CLI
   and a Share tab in the desktop. One pinned `cloudflared`
-  2026.12.0 binary per site, run as supervisor service
-  `share-<site>` against the local proxy (`http://127.0.0.1:80`
+  2026.12.0 binary, run as one supervisor service
+  `share-<site>` per site against the local proxy (`http://127.0.0.1:80`
   with `--http-host-header <site>`, or `https://127.0.0.1:443`
   with `--no-tls-verify` for secured sites); the public URL is
   parsed from the tunnel log (`https://<words>.trycloudflare.
-  com`), kept in daemon memory only, and dies with the daemon
+  com`), kept in daemon memory (not in `state.db`), and dies
+  with the daemon
   (no auto-share, no persistence). `--allowed-mail` (email or
   `*@domain`, repeatable or comma-separated) gates the tunnel
   behind a one-time PIN; `server` / `subdomain` / `basic_auth`

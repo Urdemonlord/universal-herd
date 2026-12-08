@@ -627,30 +627,40 @@ pub fn parse_tunnel_url(log_text: &str) -> Option<String> {
 /// Wait for the tunnel URL to appear in the service log (poll
 /// every 250 ms, up to `SHARE_URL_TIMEOUT`). Returns the URL, or
 /// an error naming the log when the process exits first or the
-/// wait times out. The caller stops the service on error.
+/// wait times out. The supervisor is locked once per poll, not
+/// across the whole wait: a slow tunnel start must not block
+/// every other supervisor operation (the old signature took
+/// `&mut Supervisor`, so its caller held the lock for up to
+/// 60 s). The caller stops the service on error.
 pub async fn wait_for_tunnel_url(
-    supervisor: &mut Supervisor,
+    supervisor: &tokio::sync::Mutex<Supervisor>,
     name: &str,
 ) -> Result<String, String> {
     let deadline = tokio::time::Instant::now() + SHARE_URL_TIMEOUT;
     loop {
-        if let Ok(lines) = supervisor.logs(name, 50) {
-            let text = lines.join("\n");
-            if let Some(url) = parse_tunnel_url(&text) {
-                return Ok(url);
-            }
+        let (url, running, log_path) = {
+            let mut supervisor = supervisor.lock().await;
+            let url = supervisor
+                .logs(name, 50)
+                .ok()
+                .and_then(|lines| parse_tunnel_url(&lines.join("\n")));
+            let running = supervisor.is_running(name);
+            (url, running, supervisor.log_path(name))
+        };
+        if let Some(url) = url {
+            return Ok(url);
         }
-        if !supervisor.is_running(name) {
+        if !running {
             return Err(format!(
                 "cloudflared exited before publishing a tunnel URL; check {}",
-                supervisor.log_path(name).display()
+                log_path.display()
             ));
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(format!(
                 "cloudflared did not publish a tunnel URL within {} s; check {}",
                 SHARE_URL_TIMEOUT.as_secs(),
-                supervisor.log_path(name).display()
+                log_path.display()
             ));
         }
         tokio::time::sleep(SHARE_URL_POLL).await;
@@ -665,8 +675,13 @@ pub async fn wait_for_tunnel_url(
 /// `reconcile_pending_installs`: a failed write leaves the
 /// definitions for the next startup and never fails the boot.
 pub fn reconcile_stale_share_defs(store: &mut StateStore) {
+    // Only definitions the share flow created (kind "share"):
+    // `services.create` accepts any name, so a user service
+    // that merely starts with `share-` must survive the boot.
     let _ = store.apply(|s| {
-        s.state.services.retain(|def| !def.name.starts_with(SHARE_SERVICE_PREFIX));
+        s.state.services.retain(|def| {
+            !(def.name.starts_with(SHARE_SERVICE_PREFIX) && def.kind.as_deref() == Some("share"))
+        });
         Ok(())
     });
 }
@@ -951,12 +966,23 @@ mod tests {
                     workdir: None,
                     kind: Some("mail".to_string()),
                 })?;
+                // A user service that merely starts with
+                // `share-` (no share kind) is not ours.
+                s.add_service(ServiceDef {
+                    name: "share-notes".to_string(),
+                    command: "/bin/true".to_string(),
+                    args: vec![],
+                    port: None,
+                    workdir: None,
+                    kind: None,
+                })?;
                 Ok(())
             })
             .unwrap();
         reconcile_stale_share_defs(&mut store);
         assert!(store.service("share-myapp-test").is_none(), "stale share def must go");
         assert!(store.service("mailpit").is_some(), "other services must stay");
+        assert!(store.service("share-notes").is_some(), "a user service named share-* must stay");
         let _ = fs::remove_dir_all(&dir);
     }
 

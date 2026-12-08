@@ -197,12 +197,17 @@ async fn known_myapp(client: &mut Client, config: &TempDirGuard) -> std::path::P
     make_project(&sites, "myapp")
 }
 
-/// Seed a `share-myapp-test` definition pointing at the fake
+/// Seed a `share-<site>` definition pointing at the fake
 /// binary placed where the daemon-managed binary lives
 /// (`<config>/cloudflared/cloudflared`), with the exact argv
 /// `share.start` would build for an unsecured site. This is the
 /// seed the production flow writes, minus the download.
-async fn seed_share_def(client: &mut Client, config: &TempDirGuard, fake: &std::path::Path) {
+async fn seed_share_def_for(
+    client: &mut Client,
+    config: &TempDirGuard,
+    fake: &std::path::Path,
+    site: &str,
+) {
     let cloudflared_dir = config.path().join("cloudflared");
     fs::create_dir_all(&cloudflared_dir).unwrap();
     let managed = cloudflared_dir.join("cloudflared");
@@ -212,15 +217,19 @@ async fn seed_share_def(client: &mut Client, config: &TempDirGuard, fake: &std::
         .ok(
             "services.create",
             json!({
-                "name": "share-myapp-test",
+                "name": format!("share-{}", site.replace('.', "-")),
                 "command": managed.to_string_lossy(),
                 "args": ["tunnel", "--url", "http://127.0.0.1:80",
-                         "--http-host-header", "myapp.test",
+                         "--http-host-header", site,
                          "--grace-period", "1s", "--no-autoupdate"],
                 "workdir": cloudflared_dir.to_string_lossy(),
             }),
         )
         .await;
+}
+
+async fn seed_share_def(client: &mut Client, config: &TempDirGuard, fake: &std::path::Path) {
+    seed_share_def_for(client, config, fake, "myapp.test").await;
 }
 
 #[tokio::test]
@@ -406,6 +415,24 @@ async fn share_start_with_allowed_mail_passes_it_to_cloudflared() {
     assert!(argv.contains("--allowed-mail\narya@example.test\n"), "{argv}");
     assert!(argv.contains("--allowed-mail\n*@example.com\n"), "{argv}");
 
+    // An array element may itself hold commas and spaces
+    // (the CLI sends one element per `--allowed-mail` flag):
+    // each element is split and trimmed like the string form.
+    client.ok("share.stop", json!({"site": "myapp.test"})).await;
+    seed_share_def(&mut client, &config, &fake).await;
+    let started = client
+        .ok(
+            "share.start",
+            json!({"site": "myapp.test", "allowed_mail": ["solo@example.test, duo@example.test ", " trio@example.test"]}),
+        )
+        .await;
+    assert_eq!(started["url"], "https://quiet-marble-otter.trycloudflare.com");
+    let argv = fs::read_to_string(&argv_path).unwrap();
+    assert!(argv.contains("--allowed-mail\nsolo@example.test\n"), "{argv}");
+    assert!(argv.contains("--allowed-mail\nduo@example.test\n"), "{argv}");
+    assert!(argv.contains("--allowed-mail\ntrio@example.test\n"), "{argv}");
+    client.ok("share.stop", json!({"site": "myapp.test"})).await;
+
     // A comma-separated string is the same as an array.
     client.ok("share.stop", json!({"site": "myapp.test"})).await;
     seed_share_def(&mut client, &config, &fake).await;
@@ -416,6 +443,57 @@ async fn share_start_with_allowed_mail_passes_it_to_cloudflared() {
     let argv = fs::read_to_string(&argv_path).unwrap();
     assert!(argv.contains("--allowed-mail\nsolo@example.test\n"), "{argv}");
     client.ok("share.stop", json!({"site": "myapp.test"})).await;
+}
+
+/// Dots in a site become dashes in the service name, so
+/// `foo.bar.test` and `foo-bar.test` collide on
+/// `share-foo-bar-test`. Starting the colliding site must not
+/// adopt the running tunnel's URL, and stopping it must not
+/// stop the real share. (A parked folder cannot produce the
+/// dotted site: `auto_domain` sanitizes `.` to `-`, so both
+/// sites are linked with explicit domains here.)
+#[tokio::test]
+async fn share_dot_dash_collision_is_refused() {
+    let config = TempDirGuard::new("herd-share-collision");
+    let (mut client, _port) = start_daemon(config.path()).await;
+    let sites = config.path().join("sites");
+    fs::create_dir_all(&sites).unwrap();
+    let foo_bar = make_project(&sites, "foo.bar");
+    let foo_dash_bar = make_project(&sites, "foo-bar");
+    client
+        .ok("projects.link", json!({"path": foo_bar.to_string_lossy(), "domain": "foo.bar.test"}))
+        .await;
+    client
+        .ok(
+            "projects.link",
+            json!({"path": foo_dash_bar.to_string_lossy(), "domain": "foo-bar.test"}),
+        )
+        .await;
+
+    let argv_path = config.path().join("fake-argv.txt");
+    let fake = write_fake_cloudflared(
+        &config.path().join("fake-cloudflared"),
+        "brave-velvet-falcon",
+        &argv_path,
+    );
+    seed_share_def_for(&mut client, &config, &fake, "foo.bar.test").await;
+
+    let started = client.ok("share.start", json!({"site": "foo.bar.test"})).await;
+    assert_eq!(started["url"], "https://brave-velvet-falcon.trycloudflare.com");
+
+    // The colliding site must not adopt the running tunnel.
+    assert_eq!(client.err_code("share.start", json!({"site": "foo-bar.test"})).await, -32602);
+    let message = client.err_message("share.start", json!({"site": "foo-bar.test"})).await;
+    assert!(message.contains("collide"), "{message}");
+
+    // Stopping the colliding site must not stop the real one.
+    assert_eq!(client.err_code("share.stop", json!({"site": "foo-bar.test"})).await, -32602);
+    let listed = client.ok("share.list", json!({})).await;
+    let shares = listed["shares"].as_array().unwrap();
+    assert_eq!(shares.len(), 1);
+    assert_eq!(shares[0]["site"], "foo.bar.test");
+
+    client.ok("share.stop", json!({"site": "foo.bar.test"})).await;
 }
 
 #[tokio::test]
