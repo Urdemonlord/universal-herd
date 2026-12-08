@@ -496,6 +496,48 @@ async fn share_dot_dash_collision_is_refused() {
     client.ok("share.stop", json!({"site": "foo.bar.test"})).await;
 }
 
+/// A tunnel that died outside `share.stop` (a crash, or a
+/// direct `services.stop`) leaves its log behind: the
+/// supervisor log is append-only, and the wait returns the
+/// first URL it finds in it. A fresh `share.start` must
+/// return the NEW tunnel's URL, not the dead one.
+#[tokio::test]
+async fn share_restart_after_crash_returns_the_new_url() {
+    let config = TempDirGuard::new("herd-share-stale-log");
+    let (mut client, _port) = start_daemon(config.path()).await;
+    known_myapp(&mut client, &config).await;
+
+    let argv_path = config.path().join("fake-argv.txt");
+    let fake_old = write_fake_cloudflared(
+        &config.path().join("fake-cloudflared-old"),
+        "stale-velvet-falcon",
+        &argv_path,
+    );
+    seed_share_def(&mut client, &config, &fake_old).await;
+    let started = client.ok("share.start", json!({"site": "myapp.test"})).await;
+    assert_eq!(started["url"], "https://stale-velvet-falcon.trycloudflare.com");
+
+    // Kill the tunnel outside `share.stop`: the process dies
+    // and the map entry is pruned, but the log (with the old
+    // URL) survives, exactly like a crash.
+    client.ok("services.stop", json!({"name": "share-myapp-test"})).await;
+
+    // A new tunnel prints a different URL. The definition
+    // points at the managed binary path, so swap its contents
+    // for a fake that prints the fresh URL.
+    let fake_new = write_fake_cloudflared(
+        &config.path().join("fake-cloudflared-new"),
+        "fresh-velvet-falcon",
+        &argv_path,
+    );
+    let managed = config.path().join("cloudflared").join("cloudflared");
+    fs::copy(&fake_new, &managed).unwrap();
+
+    let restarted = client.ok("share.start", json!({"site": "myapp.test"})).await;
+    assert_eq!(restarted["url"], "https://fresh-velvet-falcon.trycloudflare.com");
+    client.ok("share.stop", json!({"site": "myapp.test"})).await;
+}
+
 #[tokio::test]
 async fn share_start_failure_keeps_the_definition() {
     let config = TempDirGuard::new("herd-share-start-fail");

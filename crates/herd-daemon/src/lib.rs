@@ -5712,6 +5712,25 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     }
                 }
             };
+            // The supervisor log is append-only, and the wait
+            // below returns the first URL it finds in the last
+            // 50 lines: a log left by a dead tunnel (crash, a
+            // direct `services.stop`, daemon restart, or a
+            // failed `share.stop`) still holds that tunnel's
+            // URL, and a fresh start would return it instead
+            // of the new tunnel's URL. Remove the stale log
+            // before spawning so the wait can only see this
+            // run's lines. `share.stop` removes the log on its
+            // clean path; this covers every other path.
+            {
+                let log_path = {
+                    let supervisor = state.supervisor.lock().await;
+                    supervisor.log_path(&name)
+                };
+                if let Err(error) = remove_file_if_exists(&log_path) {
+                    return internal_error(request.id, error);
+                }
+            }
             if let Err(error) = {
                 let mut supervisor = state.supervisor.lock().await;
                 supervisor.start(&def).await
