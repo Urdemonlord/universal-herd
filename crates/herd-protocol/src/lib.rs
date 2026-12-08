@@ -18,10 +18,13 @@ use serde_json::Value;
 /// `database` parameter, `db.connection` for redis), and
 /// 1.11 -> 1.12 for the `db.wire_env` method, and 1.12 ->
 /// 1.13 for the `mail.*` methods (Mailpit SMTP sink,
-/// `mail.install`/`mail.wire_env`); see BSD:
+/// `mail.install`/`mail.wire_env`), and 1.13 -> 1.14 for the
+/// `share.*` methods (Cloudflare Quick Tunnel sharing,
+/// `share.start`/`share.stop`/`share.list`/`share.url`/
+/// `share.status`); see BSD:
 /// method or field changes must raise the protocol version, not
 /// just the app version.
-pub const PROTOCOL_VERSION: &str = "1.13";
+pub const PROTOCOL_VERSION: &str = "1.14";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {

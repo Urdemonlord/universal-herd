@@ -32,6 +32,7 @@ use runtimes::{
     runtimes_root,
 };
 use serde_json::{Value, json};
+use share::ShareRecord;
 #[cfg(test)]
 use state::Link;
 use state::{
@@ -40,6 +41,7 @@ use state::{
     validate_service_name,
 };
 use std::{
+    collections::HashMap,
     fs, io,
     path::{Component, Path, PathBuf},
     sync::Arc,
@@ -62,6 +64,7 @@ pub mod install;
 pub mod mail;
 pub mod proxy;
 pub mod runtimes;
+pub mod share;
 pub mod state;
 pub mod supervisor;
 pub mod tls;
@@ -197,6 +200,22 @@ pub struct DaemonState {
     /// does NOT take it: it uses the `wire` lock like
     /// `db.wire_env`, because wiring is config, not lifecycle.
     mail: Mutex<()>,
+    /// Serializes share lifecycle operations: `share.start` and
+    /// `share.stop` both take this lock and hold it through the
+    /// whole handler, so a stop cannot remove the service
+    /// definition while a start is registering it. Lock order:
+    /// this lock before any store, `shares`, or supervisor lock,
+    /// never the reverse, and no handler holds this lock
+    /// together with `db` or `mail`.
+    share: Mutex<()>,
+    /// Live shares, keyed by site: the public URL of each
+    /// running tunnel, in daemon memory only (Q10). A restart
+    /// empties it; no share state is ever written to `state.db`.
+    /// Read briefly by `share.list`/`share.url` (which do NOT
+    /// take the `share` lock); written by `share.start`/`share.stop`
+    /// under that lock. Whenever the map and the supervisor are
+    /// locked together, the order is map first, supervisor second.
+    shares: Mutex<HashMap<String, ShareRecord>>,
     /// The running HTTP proxy (PR-1), if `proxy.start` was called.
     /// Only the proxy handlers touch this slot; the HTTP request
     /// handler never locks it, so it cannot deadlock against the
@@ -224,6 +243,13 @@ impl DaemonState {
         // leaves the marker for the next startup and never fails
         // daemon startup.
         reconcile_pending_installs(dir, &mut store);
+        // Share (v0.4.0, Q10): a tunnel is runtime-only, so a
+        // `share-*` definition without a live process is a
+        // leftover from a previous session. Drop it at boot, so
+        // `services.start` cannot resurrect a tunnel whose URL
+        // died with the old daemon. Best-effort like the
+        // reconcile above.
+        share::reconcile_stale_share_defs(&mut store);
         let supervisor = Supervisor::new(dir.join("logs")).map_err(StateError::Io)?;
         Ok(Arc::new(Self {
             store: RwLock::new(store),
@@ -236,6 +262,8 @@ impl DaemonState {
             db: Mutex::new(()),
             wire: Mutex::new(()),
             mail: Mutex::new(()),
+            share: Mutex::new(()),
+            shares: Mutex::new(HashMap::new()),
             proxy: Mutex::new(None),
             dns: Mutex::new(None),
         }))
@@ -1172,6 +1200,46 @@ async fn mail_start_failure_message(state: &DaemonState, reason: &str) -> String
         let supervisor = state.supervisor.lock().await;
         let path = supervisor.log_path(MAILPIT_SERVICE_NAME);
         let tail = supervisor.logs(MAILPIT_SERVICE_NAME, 10).unwrap_or_default();
+        (path, tail)
+    };
+    let mut message = format!("{reason}; check {}", log_path.display());
+    if !tail.is_empty() {
+        message.push_str("\nlast log lines:\n");
+        message.push_str(&tail.join("\n"));
+    }
+    message
+}
+
+/// The live share record for a site, if any: the shares map
+/// must hold the site AND the supervisor must still have the
+/// process. A map entry whose process died (a crash, a manual
+/// `services.stop`) is stale and is removed, so `share.list`/
+/// `share.url` never report a dead tunnel. The check and the
+/// fetch happen under one shares-lock acquisition: the old
+/// two-step read (ask, then fetch) could return a URL whose
+/// tunnel died between the two locks. Lock order: shares map
+/// first, supervisor second (see the `shares` field).
+async fn share_live_record(state: &DaemonState, site: &str) -> Option<ShareRecord> {
+    let name = share::share_service_name(site);
+    let mut shares = state.shares.lock().await;
+    let record = shares.get(site)?.clone();
+    let mut supervisor = state.supervisor.lock().await;
+    if supervisor.is_running(&name) {
+        Some(record)
+    } else {
+        shares.remove(site);
+        None
+    }
+}
+
+/// Start/readiness failure message for a share: the reason, the
+/// supervisor log path, and the log tail when it says anything
+/// (a tunnel that cannot reach Cloudflare says so there).
+async fn share_start_failure_message(state: &DaemonState, name: &str, reason: &str) -> String {
+    let (log_path, tail) = {
+        let supervisor = state.supervisor.lock().await;
+        let path = supervisor.log_path(name);
+        let tail = supervisor.logs(name, 10).unwrap_or_default();
         (path, tail)
     };
     let mut message = format!("{reason}; check {}", log_path.display());
@@ -5358,6 +5426,521 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     "note": note,
                 }),
             )
+        }
+        "share.start" => {
+            let _share_lock = state.share.lock().await;
+            let site = match required_str(&request, "site") {
+                Ok(site) => site.to_string(),
+                Err(response) => return response,
+            };
+            if let Err(message) = share::validate_share_site(&site) {
+                return invalid_params(request.id, message);
+            }
+            let provider = match request.params.get("provider") {
+                None | Some(Value::Null) => "cloudflared".to_string(),
+                Some(Value::String(value)) => value.clone(),
+                Some(_) => {
+                    return invalid_params(request.id, "params.provider must be a string");
+                }
+            };
+            if provider != "cloudflared" {
+                return invalid_params(
+                    request.id,
+                    format!(
+                        "unknown provider {provider:?}; only \"cloudflared\" is supported \
+                        in v0.4.0 (Expose is a follow-up)"
+                    ),
+                );
+            }
+            // `server` / `subdomain` / `basic_auth` are Expose-only
+            // (design §6.1): refused for cloudflared, never silently
+            // ignored — a caller that asked for a subdomain must
+            // know it did not get one.
+            for field in ["server", "subdomain", "basic_auth"] {
+                if let Some(value) = request.params.get(field)
+                    && !value.is_null()
+                {
+                    return invalid_params(
+                        request.id,
+                        format!(
+                            "params.{field} is not supported by provider cloudflared \
+                            (Expose follow-up); omit it"
+                        ),
+                    );
+                }
+            }
+            let allowed_mail: Vec<String> = match request.params.get("allowed_mail") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::String(value)) => value
+                    .split(',')
+                    .map(|entry| entry.trim().to_string())
+                    .filter(|entry| !entry.is_empty())
+                    .collect(),
+                Some(Value::Array(items)) => {
+                    // An array element may itself be
+                    // comma-separated (the CLI sends one array
+                    // element per `--allowed-mail` flag, and a
+                    // flag value may hold commas), and entries
+                    // may carry spaces: split and trim exactly
+                    // like the string branch above.
+                    let mut out = Vec::new();
+                    for item in items {
+                        match item.as_str() {
+                            Some(value) => {
+                                for entry in value.split(',') {
+                                    let entry = entry.trim().to_string();
+                                    if !entry.is_empty() {
+                                        out.push(entry);
+                                    }
+                                }
+                            }
+                            None => {
+                                return invalid_params(
+                                    request.id,
+                                    "params.allowed_mail must be a string or an array of strings",
+                                );
+                            }
+                        }
+                    }
+                    out
+                }
+                Some(_) => {
+                    return invalid_params(
+                        request.id,
+                        "params.allowed_mail must be a string or an array of strings",
+                    );
+                }
+            };
+            for entry in &allowed_mail {
+                if let Err(message) = share::validate_allowed_mail(entry) {
+                    return invalid_params(request.id, message);
+                }
+            }
+            // The site must be a known domain, and its secured flag
+            // decides the tunnel target. Read under the certs lock,
+            // in the same order as `domains.list`, so a re-secure
+            // in flight cannot make this read a stale record.
+            let (known, secured) = {
+                let _cert_guard = state.certs.lock().await;
+                let store = state.store.read().await;
+                let known = known_domains(&store, KNOWN_SCAN_DEPTH).iter().any(|d| d == &site);
+                let certs = certs_dir(state.config_dir());
+                let secured = store.domain_cert(&site).is_some_and(|_| leaf_exists(&certs, &site));
+                (known, secured)
+            };
+            if !known {
+                return invalid_params(
+                    request.id,
+                    format!(
+                        "site {site:?} is not known to the daemon; park its parent with \
+                        projects.park or link it with projects.link first"
+                    ),
+                );
+            }
+            // Idempotent start: a live share returns its URL
+            // without spawning a second tunnel.
+            if let Some(record) = share_live_record(&state, &site).await {
+                return Response::success(
+                    request.id,
+                    json!({
+                        "site": record.site,
+                        "provider": record.provider,
+                        "url": record.url,
+                        "dashboard": Value::Null,
+                    }),
+                );
+            }
+            let name = share::share_service_name(&site);
+            // The definition check comes first, before the
+            // supervisor recovery below: dots in a site become
+            // dashes in the service name, so `foo.bar.test` and
+            // `foo-bar.test` share `share-foo-bar-test`, and a
+            // recovery that runs first would hand back the
+            // other site's URL. A definition whose host header
+            // is a different site, or no share tunnel at all,
+            // is refused here.
+            let def = {
+                let store = state.store.read().await;
+                store.service(&name).cloned()
+            };
+            if let Some(def) = &def {
+                match share::service_def_host_header(def).as_deref() {
+                    Some(host) if host == site => {}
+                    Some(host) => {
+                        return invalid_params(
+                            request.id,
+                            format!(
+                                "service {name:?} already exists for site {host:?} (dots in a \
+                                site become dashes in the service name); share names collide"
+                            ),
+                        );
+                    }
+                    None => {
+                        return invalid_params(
+                            request.id,
+                            format!(
+                                "service {name:?} already exists but is not a share tunnel \
+                                (no --http-host-header); remove it with services.remove {name} \
+                                first"
+                            ),
+                        );
+                    }
+                }
+            }
+            {
+                let mut supervisor = state.supervisor.lock().await;
+                if supervisor.is_running(&name) {
+                    // A tunnel runs but the map has no URL for it
+                    // (a manual `services.start`, or a stop racing
+                    // this start): recover the URL from the log it
+                    // already printed, instead of spawning a second
+                    // tunnel or reporting a start that never happened.
+                    let url = supervisor
+                        .logs(&name, 50)
+                        .ok()
+                        .and_then(|lines| share::parse_tunnel_url(&lines.join("\n")));
+                    match url {
+                        Some(url) => {
+                            drop(supervisor);
+                            let mut shares = state.shares.lock().await;
+                            shares.insert(site.clone(), ShareRecord::new(&site, &url));
+                            return Response::success(
+                                request.id,
+                                json!({
+                                    "site": site,
+                                    "provider": "cloudflared",
+                                    "url": url,
+                                    "dashboard": Value::Null,
+                                }),
+                            );
+                        }
+                        None => {
+                            return internal_error(
+                                request.id,
+                                format!(
+                                    "a tunnel for site {site:?} is already running but no public \
+                                    URL was found in its log; stop it with services.stop {name} \
+                                    and run share.start again"
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            let target = share::ShareTarget {
+                site: site.clone(),
+                secured,
+                allowed_mail: allowed_mail.clone(),
+            };
+            // Provision the binary (managed, then system, then
+            // pinned download) on a blocking thread, like
+            // `mail.install`: network + file I/O must not stall
+            // the async runtime.
+            let config_dir = state.config_dir().to_path_buf();
+            let existing_binary = def.as_ref().map(|d| PathBuf::from(&d.command));
+            let installed = match tokio::task::spawn_blocking(move || {
+                share::ensure_cloudflared(
+                    &config_dir,
+                    existing_binary.as_deref(),
+                    &RustlsHttpClient::new(),
+                )
+            })
+            .await
+            {
+                Ok(Ok(installed)) => installed,
+                Ok(Err(message)) => return internal_error(request.id, message),
+                Err(error) => {
+                    return internal_error(
+                        request.id,
+                        format!("share provision task failed: {error}"),
+                    );
+                }
+            };
+            if !target.allowed_mail.is_empty() {
+                match share::version_at_least(&installed.version, share::ALLOWED_MAIL_MIN_VERSION) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let (major, minor, patch) = share::ALLOWED_MAIL_MIN_VERSION;
+                        return invalid_params(
+                            request.id,
+                            format!(
+                                "--allowed-mail needs cloudflared {major}.{minor}.{patch} or \
+                                newer (found {})",
+                                installed.version
+                            ),
+                        );
+                    }
+                    Err(message) => return internal_error(request.id, message),
+                }
+            }
+            let def = match def {
+                Some(mut def) => {
+                    // The definition is derived state: the RPC
+                    // params are the source of truth, so the args
+                    // are rebuilt from them (a domain secured after
+                    // the first share, or a different
+                    // `--allowed-mail`, must reach the tunnel).
+                    // The command, workdir, and kind stay.
+                    let args = share::cloudflared_args(&target);
+                    if def.args != args {
+                        let mut store = state.store.write().await;
+                        let update = store.apply(|s| {
+                            if let Some(existing) =
+                                s.state.services.iter_mut().find(|d| d.name == name)
+                            {
+                                existing.args = args.clone();
+                            }
+                            Ok(())
+                        });
+                        if let Err(error) = update {
+                            return state_error(request.id, error);
+                        }
+                        def.args = args;
+                    }
+                    def
+                }
+                None => {
+                    let def = share::cloudflared_service_def(
+                        &installed.path,
+                        state.config_dir(),
+                        &target,
+                    );
+                    let mut store = state.store.write().await;
+                    match store.apply(|s| s.add_service(def.clone())) {
+                        Ok(()) => def,
+                        Err(error) => return state_error(request.id, error),
+                    }
+                }
+            };
+            // The supervisor log is append-only, and the wait
+            // below returns the first URL it finds in the last
+            // 50 lines: a log left by a dead tunnel (crash, a
+            // direct `services.stop`, daemon restart, or a
+            // failed `share.stop`) still holds that tunnel's
+            // URL, and a fresh start would return it instead
+            // of the new tunnel's URL. Remove the stale log
+            // before spawning so the wait can only see this
+            // run's lines. `share.stop` removes the log on its
+            // clean path; this covers every other path.
+            {
+                let log_path = {
+                    let supervisor = state.supervisor.lock().await;
+                    supervisor.log_path(&name)
+                };
+                if let Err(error) = remove_file_if_exists(&log_path) {
+                    return internal_error(request.id, error);
+                }
+            }
+            if let Err(error) = {
+                let mut supervisor = state.supervisor.lock().await;
+                supervisor.start(&def).await
+            } {
+                let message = share_start_failure_message(
+                    &state,
+                    &name,
+                    &format!("could not start cloudflared: {error}"),
+                )
+                .await;
+                // The definition stays: a failed start (a bad flag,
+                // a missing directory) is transient, and destroying
+                // the definition would force a re-provision to retry
+                // it (same rule as `mail.start`).
+                return internal_error(request.id, message);
+            }
+            // The wait locks the supervisor per poll, never
+            // across the whole wait: a slow tunnel start must
+            // not block every other supervisor operation.
+            let url_result = share::wait_for_tunnel_url(&state.supervisor, &name).await;
+            let url = match url_result {
+                Ok(url) => url,
+                Err(error) => {
+                    let mut supervisor = state.supervisor.lock().await;
+                    let _ = supervisor.stop(&name).await;
+                    let message = share_start_failure_message(&state, &name, &error).await;
+                    // The definition stays, same as above: the
+                    // operator fixes the cause and retries
+                    // `share.start`.
+                    return internal_error(request.id, message);
+                }
+            };
+            {
+                let mut shares = state.shares.lock().await;
+                shares.insert(site.clone(), ShareRecord::new(&site, &url));
+            }
+            Response::success(
+                request.id,
+                json!({
+                    "site": site,
+                    "provider": "cloudflared",
+                    "url": url,
+                    "dashboard": Value::Null,
+                }),
+            )
+        }
+        "share.stop" => {
+            let site = match required_str(&request, "site") {
+                Ok(site) => site.to_string(),
+                Err(response) => return response,
+            };
+            if let Err(message) = share::validate_share_site(&site) {
+                return invalid_params(request.id, message);
+            }
+            let _share_lock = state.share.lock().await;
+            let name = share::share_service_name(&site);
+            // Dots in a site become dashes in the service name,
+            // so `foo.bar.test` and `foo-bar.test` share
+            // `share-foo-bar-test`: refuse to stop another
+            // site's tunnel (or a non-share service that
+            // happens to use the name). No definition means
+            // nothing was ever shared here, and the stop stays
+            // idempotent.
+            {
+                let store = state.store.read().await;
+                if let Some(def) = store.service(&name) {
+                    match share::service_def_host_header(def).as_deref() {
+                        Some(host) if host == site => {}
+                        Some(host) => {
+                            return invalid_params(
+                                request.id,
+                                format!(
+                                    "service {name:?} belongs to site {host:?} (dots in a site \
+                                    become dashes in the service name); stop that site instead"
+                                ),
+                            );
+                        }
+                        None => {
+                            return invalid_params(
+                                request.id,
+                                format!(
+                                    "service {name:?} is not a share tunnel (no \
+                                    --http-host-header); remove it with services.remove {name} \
+                                    first"
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            let log_path = {
+                let mut supervisor = state.supervisor.lock().await;
+                let log_path = supervisor.log_path(&name);
+                if supervisor.is_running(&name) {
+                    match supervisor.stop(&name).await {
+                        Ok(_) => {}
+                        Err(error) => return internal_error(request.id, error),
+                    }
+                }
+                log_path
+            };
+            // The share is gone either way: drop the map entry,
+            // the service definition, and the log, so a stopped
+            // share leaves nothing behind. A `share-*` definition
+            // is Herd-managed by definition; the tunnel's URL is
+            // dead the moment the process stops, so a leftover
+            // definition could only be started again with a stale
+            // URL. The binary stays in `<config>/cloudflared/` for
+            // the next `share.start` (no re-download).
+            {
+                let mut shares = state.shares.lock().await;
+                shares.remove(&site);
+            }
+            // A real store error is reported, like
+            // `mail.uninstall`: a failed write must not
+            // silently leave the definition behind. The
+            // definition may legitimately be absent (a stop
+            // for a site that was never shared), so only
+            // remove when it exists.
+            {
+                let mut store = state.store.write().await;
+                if store.service(&name).is_some()
+                    && let Err(error) = store.apply(|s| s.remove_service(&name))
+                {
+                    return state_error(request.id, error);
+                }
+            }
+            if let Err(error) = remove_file_if_exists(&log_path) {
+                return internal_error(request.id, error);
+            }
+            Response::success(request.id, json!({"site": site, "sharing": false}))
+        }
+        "share.list" => {
+            let records = {
+                let shares = state.shares.lock().await;
+                let mut records: Vec<ShareRecord> = shares.values().cloned().collect();
+                records.sort_by(|a, b| a.site.cmp(&b.site));
+                records
+            };
+            let mut supervisor = state.supervisor.lock().await;
+            let mut live = Vec::new();
+            let mut stale = Vec::new();
+            for record in records {
+                if supervisor.is_running(&share::share_service_name(&record.site)) {
+                    live.push(record);
+                } else {
+                    stale.push(record.site);
+                }
+            }
+            drop(supervisor);
+            if !stale.is_empty() {
+                let mut shares = state.shares.lock().await;
+                for site in stale {
+                    shares.remove(&site);
+                }
+            }
+            Response::success(request.id, json!({"shares": live}))
+        }
+        "share.url" => {
+            let site = match required_str(&request, "site") {
+                Ok(site) => site.to_string(),
+                Err(response) => return response,
+            };
+            if let Err(message) = share::validate_share_site(&site) {
+                return invalid_params(request.id, message);
+            }
+            match share_live_record(&state, &site).await {
+                Some(record) => {
+                    Response::success(request.id, json!({"site": site, "url": record.url}))
+                }
+                None => invalid_params(
+                    request.id,
+                    format!("site {site:?} is not being shared; start it with share.start"),
+                ),
+            }
+        }
+        "share.status" => {
+            let config_dir = state.config_dir().to_path_buf();
+            let found =
+                tokio::task::spawn_blocking(move || share::detect_cloudflared(&config_dir)).await;
+            let path = match found {
+                Ok(path) => path,
+                Err(error) => {
+                    return internal_error(
+                        request.id,
+                        format!("share status task failed: {error}"),
+                    );
+                }
+            };
+            let Some(path) = path else {
+                return Response::success(
+                    request.id,
+                    json!({"provider": "cloudflared", "installed": false, "version": Value::Null}),
+                );
+            };
+            let version =
+                tokio::task::spawn_blocking(move || share::cloudflared_version(&path)).await;
+            match version {
+                Ok(Ok(version)) => Response::success(
+                    request.id,
+                    json!({"provider": "cloudflared", "installed": true, "version": version}),
+                ),
+                Ok(Err(_)) => Response::success(
+                    request.id,
+                    json!({"provider": "cloudflared", "installed": true, "version": Value::Null}),
+                ),
+                Err(error) => {
+                    internal_error(request.id, format!("share status task failed: {error}"))
+                }
+            }
         }
         _ => Response::error(request.id, -32601, "method not found"),
     }

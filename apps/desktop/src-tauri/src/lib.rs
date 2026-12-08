@@ -54,7 +54,12 @@ pub fn run() {
             commands::mail_uninstall,
             commands::mail_start,
             commands::mail_stop,
-            commands::mail_wire_env
+            commands::mail_wire_env,
+            commands::share_start,
+            commands::share_stop,
+            commands::share_list,
+            commands::share_url,
+            commands::share_status
         ])
         .build(tauri::generate_context!())
         .expect("error while building Universal Herd desktop application");

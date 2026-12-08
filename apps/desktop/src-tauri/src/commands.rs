@@ -309,6 +309,57 @@ pub async fn mail_wire_env(path: String, username: Option<String>) -> Result<Val
     client::call("mail.wire_env", Value::Object(params)).await.map_err(err_string)
 }
 
+#[tauri::command]
+pub async fn share_start(
+    site: String,
+    provider: Option<String>,
+    server: Option<String>,
+    subdomain: Option<String>,
+    basic_auth: Option<String>,
+    allowed_mail: Option<Vec<String>>,
+) -> Result<Value, String> {
+    // Only the keys the caller gave are sent: a null `provider`
+    // must not override the daemon default.
+    let mut params = serde_json::Map::new();
+    params.insert("site".into(), json!(site));
+    if let Some(provider) = provider.filter(|p| !p.trim().is_empty()) {
+        params.insert("provider".into(), json!(provider));
+    }
+    if let Some(server) = server.filter(|s| !s.trim().is_empty()) {
+        params.insert("server".into(), json!(server));
+    }
+    if let Some(subdomain) = subdomain.filter(|s| !s.trim().is_empty()) {
+        params.insert("subdomain".into(), json!(subdomain));
+    }
+    if let Some(basic_auth) = basic_auth.filter(|b| !b.trim().is_empty()) {
+        params.insert("basic_auth".into(), json!(basic_auth));
+    }
+    if let Some(allowed_mail) = allowed_mail.filter(|m| !m.is_empty()) {
+        params.insert("allowed_mail".into(), json!(allowed_mail));
+    }
+    client::call("share.start", Value::Object(params)).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn share_stop(site: String) -> Result<Value, String> {
+    client::call("share.stop", json!({"site": site})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn share_list() -> Result<Value, String> {
+    client::call("share.list", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn share_url(site: String) -> Result<Value, String> {
+    client::call("share.url", json!({"site": site})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn share_status() -> Result<Value, String> {
+    client::call("share.status", json!({})).await.map_err(err_string)
+}
+
 /// Where the daemon binary lives.
 ///
 /// There is no standalone `herd-daemon` binary in this repo: the

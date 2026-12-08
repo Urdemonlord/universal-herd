@@ -130,6 +130,22 @@
     HTML?: string;
   }
 
+  // `share.status` (protocol 1.14): `version` is null while no
+  // cloudflared binary is installed.
+  interface ShareStatus {
+    provider: string;
+    installed: boolean;
+    version: string | null;
+  }
+  // One live share (`share.list`): the public URL of a running
+  // tunnel, with the Unix seconds it started at.
+  interface ShareRecord {
+    site: string;
+    provider: string;
+    url: string;
+    started_at: number;
+  }
+
   function mailAddress(a?: MailAddress): string {
     if (!a) return '-';
     if (a.Name) return `${a.Name} <${a.Address ?? ''}>`;
@@ -313,6 +329,17 @@
   let wireUsername = $state('');
   let wireResult = $state<{ path: string; keys: string[]; backup: string | null } | null>(null);
 
+  // Share tab (protocol 1.14): loaded when the tab opens, never as
+  // part of the list refresh. The site list comes from `domains`,
+  // which refresh() already loads; this tab only fetches the share
+  // status + live shares. `shareAllowedMail` is one comma-separated
+  // input applied to whichever site is started.
+  let shareStatus = $state<ShareStatus | null>(null);
+  let shareShares = $state<ShareRecord[]>([]);
+  let shareAllowedMail = $state('');
+  let shareLoading = $state(false);
+  let shareGen = 0;
+
   // Lucide-style line icons (24x24, stroke) matching the FigCraft frames.
   // Overview = layout-grid, Projects = folder, Runtimes = package,
   // Services = play, Domains = globe, Containers = layers,
@@ -331,6 +358,8 @@
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>',
     Mail:
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>',
+    Share:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>',
     Containers:
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></svg>',
     Plugins:
@@ -347,6 +376,7 @@
     'Runtimes',
     'Services',
     'Mail',
+    'Share',
     'Domains',
     'Containers',
     'Plugins',
@@ -361,6 +391,7 @@
     Runtimes: { sub: 'Languages and tools available on this machine.' },
     Services: { sub: 'Databases, caches, and background services.' },
     Mail: { sub: 'Captured mail from local apps (Mailpit).' },
+    Share: { sub: 'Share local sites on the public internet (Cloudflare Quick Tunnel).' },
     Domains: { sub: 'Local domains and reverse proxy.' },
     Containers: { sub: 'Docker and Podman containers on this machine.' },
     Plugins: { sub: 'Third-party extensions for Herd.' },
@@ -475,6 +506,7 @@
     active = page;
     notice = '';
     if (page === 'Mail') void loadMail();
+    if (page === 'Share') void loadShare();
   }
 
   function addProject() {
@@ -538,6 +570,10 @@
     mailConfig = null;
     mailGen++;
     mailDetailGen++;
+    shareStatus = null;
+    shareShares = [];
+    shareLoading = false;
+    shareGen++;
   }
 
   // Fetch one list without throwing: a failure becomes a per-list
@@ -1333,6 +1369,99 @@
     }
   }
 
+  // Share tab: fetch status + live shares when the tab opens, and
+  // on manual Refresh. Same generation pattern as loadMail: a load
+  // superseded by a newer one must not apply its results. The site
+  // list comes from `domains` (refresh() loads it); this tab only
+  // needs the share state. A share.start can take a while on first
+  // use (it downloads the pinned cloudflared binary), so Start
+  // stays busy until the URL comes back.
+  async function loadShare() {
+    const gen = ++shareGen;
+    shareLoading = true;
+    error = '';
+    try {
+      const [status, list] = await Promise.all([
+        invoke<ShareStatus>('share_status'),
+        invoke<{ shares: ShareRecord[] }>('share_list'),
+      ]);
+      if (gen !== shareGen) return;
+      shareStatus = status;
+      shareShares = list.shares;
+    } catch (e) {
+      if (gen !== shareGen) return;
+      error = fail(e);
+    } finally {
+      if (gen === shareGen) shareLoading = false;
+    }
+  }
+
+  function shareUrlFor(site: string): string | null {
+    return shareShares.find((s) => s.site === site)?.url ?? null;
+  }
+
+  // One action at a time, same guard as doMailStart. Every action
+  // below reloads the Share tab, so the new status shows.
+  async function doShareStart(site: string) {
+    if (busy) return;
+    busy = `share-start-${site}`;
+    error = '';
+    notice = '';
+    try {
+      const allowed = shareAllowedMail
+        .split(',')
+        .map((m) => m.trim())
+        .filter((m) => m !== '');
+      const started = await invoke<{ url: string }>('share_start', {
+        site,
+        provider: null,
+        server: null,
+        subdomain: null,
+        basic_auth: null,
+        allowed_mail: allowed.length > 0 ? allowed : null,
+      });
+      notice = `Sharing ${site} at ${started.url}`;
+      await loadShare();
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function doShareStop(site: string) {
+    if (busy) return;
+    busy = `share-stop-${site}`;
+    error = '';
+    notice = '';
+    try {
+      await invoke('share_stop', { site });
+      notice = `Stopped sharing ${site}.`;
+      await loadShare();
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function copyShareUrl(url: string) {
+    try {
+      await navigator.clipboard.writeText(url);
+      notice = 'Public URL copied.';
+    } catch (e) {
+      error = fail(e);
+    }
+  }
+
+  async function openShareUrl(url: string) {
+    try {
+      await openUrl(url);
+    } catch (e) {
+      error = fail(e);
+    }
+  }
+
   onMount(() => {
     refresh();
   });
@@ -1902,6 +2031,64 @@
             {/if}
           </div>
         </div>
+      {:else if active === 'Share'}
+        <div class="section-head"><h3><span class="sec-num">01</span>Share</h3><span style="display: flex; align-items: center; gap: 12px;"><span class="sec-side">{connected ? `${shareShares.length} SHARING` : ''}</span><button class="btn-small" onclick={() => void loadShare()} disabled={!connected || shareLoading}>{shareLoading ? 'Loading…' : 'Refresh'}</button></span></div>
+        <div class="panel">
+          <div class="panel-head"><h3>Cloudflare Quick Tunnel</h3><span class="panel-side">{shareStatus ? (shareStatus.installed ? `INSTALLED ${shareStatus.version ?? ''}` : 'NOT INSTALLED') : 'UNKNOWN'}</span></div>
+          {#if shareStatus}
+            <div class="kv-row"><span class="kv-key">Provider</span><span class="kv-val mono">{shareStatus.provider}</span></div>
+            <div class="kv-row"><span class="kv-key">Version</span><span class="kv-val mono">{shareStatus.version ?? '— (not installed)'}</span></div>
+          {:else}
+            <p class="panel-sub">Share status unknown. Open the Share tab to load it.</p>
+          {/if}
+          <p class="panel-sub" style="margin-top: 10px; margin-bottom: 0;">A shared site gets a public trycloudflare.com URL. Anyone with the URL can access the site, and the URL changes every time the tunnel starts. Shares stop when the daemon quits. The first start downloads the pinned cloudflared binary (about 40 MB).</p>
+          <div class="forms-panel" style="margin-top: 16px;">
+            <h4>Access control (optional)</h4>
+            <p>Comma-separated email addresses or wildcard domains allowed to access a tunnel (Cloudflare sends them a one-time PIN). Empty means anyone with the URL can enter.</p>
+            <div class="form-row">
+              <span class="row-label">ALLOWED MAIL</span>
+              <input type="text" placeholder="arya@example.test, *@example.com" bind:value={shareAllowedMail} aria-label="Email addresses allowed to access a shared site, comma-separated" />
+            </div>
+          </div>
+        </div>
+        {#if connected && domains.length === 0}
+          <div class="empty-state">
+            <div class="empty-icon">◎</div>
+            <h2>No domains configured.</h2>
+            <p>Park a project or link a domain first, then share it from here.</p>
+          </div>
+        {:else if connected}
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>Site</th><th>Project</th><th>Secured</th><th>Public URL</th><th>Action</th></tr></thead>
+              <tbody>
+                {#each domains as d (`${d.domain} ${d.project}`)}
+                  <tr>
+                    <td><strong>{d.domain}</strong></td>
+                    <td>{d.project}</td>
+                    <td>{d.secured ? 'Yes' : 'No'}</td>
+                    <td>
+                      {#if shareUrlFor(d.domain)}
+                        <span class="mono">{shareUrlFor(d.domain)}</span>
+                      {:else}
+                        —
+                      {/if}
+                    </td>
+                    <td>
+                      {#if shareUrlFor(d.domain)}
+                        <button class="text-action" onclick={() => { const u = shareUrlFor(d.domain); if (u) void copyShareUrl(u); }}>Copy URL</button>
+                        <button class="text-action" onclick={() => { const u = shareUrlFor(d.domain); if (u) void openShareUrl(u); }}>Open</button>
+                        <button class="text-action" onclick={() => void doShareStop(d.domain)} aria-disabled={busy === `share-stop-${d.domain}`}>{busy === `share-stop-${d.domain}` ? 'Stopping…' : 'Stop'}</button>
+                      {:else}
+                        <button class="text-action" onclick={() => void doShareStart(d.domain)} aria-disabled={busy === `share-start-${d.domain}`}>{busy === `share-start-${d.domain}` ? 'Starting…' : 'Start'}</button>
+                      {/if}
+                    </td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        {/if}
       {:else if active === 'Domains'}
         <div class="section-head"><h3><span class="sec-num">01</span>Local domains</h3></div>
         {#if connected && domains.length === 0}
