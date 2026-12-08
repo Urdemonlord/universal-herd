@@ -599,14 +599,18 @@ impl ShareProvider for CloudflaredProvider {
 /// quick-tunnel box prints the URL as one
 /// `https://<words>.trycloudflare.com` token on its own line
 /// (verified from three independent sources, see the module
-/// docs); the scan takes the first token whose host is exactly
-/// `<labels>.trycloudflare.com`. Other log lines (the
+/// docs); the scan takes the LAST token whose host is exactly
+/// `<labels>.trycloudflare.com`. The log is append-only and
+/// can hold several runs (a tunnel restarted outside `share`
+/// reprints its box into the same file), so only the newest
+/// URL belongs to the live tunnel. Other log lines (the
 /// "Requesting new quick Tunnel" notice, the "Registered tunnel
 /// connection" lines, the disclaimer) contain no such token, so
 /// they cannot false-positive. A token with a path or query is
 /// taken whole; a host like `example.trycloudflare.com.evil.com`
 /// is refused (the suffix must be at the end of the host).
 pub fn parse_tunnel_url(log_text: &str) -> Option<String> {
+    let mut found: Option<String> = None;
     for line in log_text.lines() {
         for (index, _) in line.match_indices("https://") {
             let rest = &line[index..];
@@ -617,11 +621,11 @@ pub fn parse_tunnel_url(log_text: &str) -> Option<String> {
             if !labels.is_empty()
                 && labels.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
             {
-                return Some(token);
+                found = Some(token);
             }
         }
     }
-    None
+    found
 }
 
 /// Wait for the tunnel URL to appear in the service log (poll
@@ -880,10 +884,18 @@ mod tests {
             None
         );
         assert_eq!(parse_tunnel_url(""), None);
-        // The first URL wins (the box is printed once per process).
+        // The LAST URL wins: the log is append-only, so a
+        // restarted tunnel's box lands after the previous run's
+        // box, and only the newest URL belongs to the live
+        // tunnel (the recovery path reads a log that can hold
+        // several runs; the wait path reads a log cleared
+        // before spawn, so it holds one URL either way).
         let two = "INF |  https://first-words.trycloudflare.com  |\n\
             INF |  https://second-words.trycloudflare.com  |\n";
-        assert_eq!(parse_tunnel_url(two).as_deref(), Some("https://first-words.trycloudflare.com"));
+        assert_eq!(
+            parse_tunnel_url(two).as_deref(),
+            Some("https://second-words.trycloudflare.com")
+        );
         // A lookalike host with a longer suffix is refused.
         assert_eq!(
             parse_tunnel_url("INF |  https://example.trycloudflare.com.evil.com  |\n"),

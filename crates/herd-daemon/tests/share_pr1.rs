@@ -538,6 +538,54 @@ async fn share_restart_after_crash_returns_the_new_url() {
     client.ok("share.stop", json!({"site": "myapp.test"})).await;
 }
 
+/// A tunnel that died and was restarted OUTSIDE `share`
+/// (a direct `services.start`) appends its new URL box to the
+/// SAME append-only log, after the dead run's URL. The
+/// recovery path in `share.start` (tunnel running, map has no
+/// record) must return the NEW tunnel's URL, not the first URL
+/// in the log.
+#[tokio::test]
+async fn share_recovery_after_manual_restart_returns_the_new_url() {
+    let config = TempDirGuard::new("herd-share-manual-restart");
+    let (mut client, _port) = start_daemon(config.path()).await;
+    known_myapp(&mut client, &config).await;
+
+    let argv_path = config.path().join("fake-argv.txt");
+    let fake_old = write_fake_cloudflared(
+        &config.path().join("fake-cloudflared-old"),
+        "stale-velvet-falcon",
+        &argv_path,
+    );
+    seed_share_def(&mut client, &config, &fake_old).await;
+    let started = client.ok("share.start", json!({"site": "myapp.test"})).await;
+    assert_eq!(started["url"], "https://stale-velvet-falcon.trycloudflare.com");
+
+    // Kill the tunnel outside `share.stop`, then prune the
+    // dead map entry, exactly like an operator would see after
+    // a crash: the log (with the old URL) survives.
+    client.ok("services.stop", json!({"name": "share-myapp-test"})).await;
+    let listed = client.ok("share.list", json!({})).await;
+    assert_eq!(listed["shares"].as_array().unwrap().len(), 0);
+
+    // Restart the tunnel directly, outside `share`: the new
+    // URL box is appended to the same log, after the old one.
+    // The definition points at the managed binary path, so
+    // swap its contents for a fake that prints the fresh URL.
+    let fake_new = write_fake_cloudflared(
+        &config.path().join("fake-cloudflared-new"),
+        "fresh-velvet-falcon",
+        &argv_path,
+    );
+    let managed = config.path().join("cloudflared").join("cloudflared");
+    fs::copy(&fake_new, &managed).unwrap();
+    client.ok("services.start", json!({"name": "share-myapp-test"})).await;
+
+    // Recovery must return the new tunnel's URL.
+    let recovered = client.ok("share.start", json!({"site": "myapp.test"})).await;
+    assert_eq!(recovered["url"], "https://fresh-velvet-falcon.trycloudflare.com");
+    client.ok("share.stop", json!({"site": "myapp.test"})).await;
+}
+
 #[tokio::test]
 async fn share_start_failure_keeps_the_definition() {
     let config = TempDirGuard::new("herd-share-start-fail");
