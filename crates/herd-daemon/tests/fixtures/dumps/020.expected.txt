@@ -1,0 +1,12 @@
+stream resource {@33
+  timed_out: false
+  blocked: true
+  eof: false
+  wrapper_type: "PHP"
+  stream_type: "MEMORY"
+  mode: "w+b"
+  unread_bytes: 0
+  seekable: true
+  uri: "php://memory"
+  options: []
+}

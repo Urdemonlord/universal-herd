@@ -81,7 +81,7 @@ async fn desktop_commands_against_real_daemon() {
     let pid = started["pid"].as_u64().expect("start_daemon returned no pid");
     let _daemon_guard = DaemonGuard { pid };
     let status = daemon_status().await.expect("daemon did not answer after start");
-    assert_eq!(status["protocol"], "1.14");
+    assert_eq!(status["protocol"], "1.15");
     assert_eq!(status["status"], "running");
 
     // Best-effort cleanup of leftovers from an earlier aborted run.

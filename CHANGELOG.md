@@ -5,6 +5,36 @@ in spirit: one section per release, grouped by area.
 
 ## [Unreleased]
 
+### Dumps (G8): dump viewer
+
+- New `dumps.*` (protocol 1.14 to 1.15, schema stays 3): view
+  captured `dump()`/`dd()` output (`dumps.capture/list/clear/
+  status`) plus `herd dumps ...` CLI and a Dumps tab in the
+  desktop. A Rust dump server inside the daemon listens on
+  `127.0.0.1:9912` (base64(serialize([data, context])) per
+  line, PHP serialize() parser + Data tree walker +
+  CliDumper-style text renderer, ported from spike S1 and
+  replay-verified against 24 real Symfony payloads); capture
+  injects `-d auto_prepend_file=<config>/dump-bootstrap.php`
+  into the site's `php -S` invocation (defensive bootstrap:
+  silent return without var-dumper, never calls
+  `VarDumper::register()`, which is private in Symfony 7.3.0).
+  Entries live in a daemon-memory ring buffer (cap 500, clear
+  per request plus a sticky Keep toggle, attributed by source
+  file path, then request Host, else the "unknown" bucket; never
+  in `state.db`). Binary strings render as valid UTF-8 (high
+  bytes as U+00XX), not PHP raw bytes, because JSON-RPC must be
+  valid UTF-8; `kind` is always `"dump"` in v0.4.0 (`dd()` is
+  `dump()` plus `exit(1)`, the wire carries no dd marker).
+- Not in this PR: anything but dump()/dd() (no queries/jobs/
+  logs/HTTP/cache), CLI capture/tinker, state.db persistence,
+  an `env` field in ServiceDef, a native PHP extension.
+  Live-only: real PHP + a real app with var-dumper (serve,
+  capture ON, open a page that dumps), `dd()` killing the page
+  while the entry stays, an app without var-dumper still
+  answering 200, the desktop tab clicked in a real browser,
+  Windows `php -S` end-to-end.
+
 ### Share (G7): Cloudflare Quick Tunnel
 
 - New `share.*` (protocol 1.13 to 1.14, schema stays 3): share a

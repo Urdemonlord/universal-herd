@@ -59,7 +59,11 @@ pub fn run() {
             commands::share_stop,
             commands::share_list,
             commands::share_url,
-            commands::share_status
+            commands::share_status,
+            commands::dumps_capture,
+            commands::dumps_list,
+            commands::dumps_clear,
+            commands::dumps_status
         ])
         .build(tauri::generate_context!())
         .expect("error while building Universal Herd desktop application");

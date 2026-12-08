@@ -1,0 +1,16 @@
+array:3 [
+  "name" => "Arya"
+  "tags" => array:3 [
+    0 => "php"
+    1 => "laravel"
+    2 => "herd"
+  ]
+  "nested" => array:2 [
+    "a" => 1
+    "b" => array:3 [
+      0 => 1
+      1 => 2
+      2 => 3
+    ]
+  ]
+]
