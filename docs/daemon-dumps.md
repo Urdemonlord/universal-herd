@@ -164,7 +164,7 @@ di atas).
 
 - Hanya `dump()`/`dd()` (Q14): bukan queries, jobs, logs,
   HTTP, cache. Itu Insights penuh, di luar scope.
-- CLI capture / tinker (Q17): di luar v0.4.0.
+- Tangkap dump dari proses CLI (`php artisan tinker`, dsb.) (Q17): di luar v0.4.0.
 - Persistensi `state.db` (Q15): entri hilang saat daemon
   restart, sengaja.
 - Field `env` di ServiceDef / skema 4 (Q13): capture

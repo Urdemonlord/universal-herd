@@ -6111,8 +6111,17 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 let update = store.apply(|s| {
                     if let Some(existing) = s.state.services.iter_mut().find(|d| d.name == name) {
                         existing.args = new_args.clone();
+                        Ok(())
+                    } else {
+                        // The service was removed between the read
+                        // above and this write (the stop await in
+                        // between is a long window): fail closed
+                        // instead of silently restarting a service
+                        // the store no longer knows.
+                        Err(StateError::Invalid(format!(
+                            "service {name:?} was removed while toggling capture"
+                        )))
                     }
-                    Ok(())
                 });
                 if let Err(error) = update {
                     return state_error(request.id, error);

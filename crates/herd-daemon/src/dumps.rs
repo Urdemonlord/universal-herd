@@ -59,7 +59,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::io::AsyncBufReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 use tracing::warn;
 
 /// The Symfony VarDumper server port (the `VAR_DUMPER_SERVER`
@@ -342,7 +342,11 @@ impl<'a> Parser<'a> {
     }
 
     fn read_bytes(&mut self, len: usize) -> Result<Vec<u8>, String> {
-        if self.pos + len > self.b.len() {
+        // `len` is attacker-controlled and unbounded (a 20-digit
+        // length is a valid usize): `self.pos + len` overflowed
+        // on it. Compare against the remainder instead, so no
+        // addition can ever overflow.
+        if len > self.b.len().saturating_sub(self.pos) {
             return Err(format!("string of length {len} overruns the payload"));
         }
         let bytes = self.b[self.pos..self.pos + len].to_vec();
@@ -603,7 +607,10 @@ impl<'a> Renderer<'a> {
                 let mut position: i64 = 0;
                 for (k, v) in items {
                     if as_int(k) == 0 && items.len() > 1 {
-                        cut = as_int(v);
+                        // A real Symfony cut is always >= 0; clamp
+                        // a hostile negative one, or `cut as usize`
+                        // below overflows.
+                        cut = as_int(v).max(0);
                     } else {
                         class = as_int(k);
                         position = as_int(v);
@@ -615,7 +622,9 @@ impl<'a> Renderer<'a> {
                 } else {
                     Vec::new()
                 };
-                let total = cut + children.len() as i64;
+                // `cut` is attacker-controlled: saturate, or
+                // i64::MAX overflows the addition (debug panic).
+                let total = cut.saturating_add(children.len() as i64);
                 self.out.push_str(&format!("array:{total} ["));
                 let with_children = !children.is_empty()
                     && (self.tree.max_depth < 0 || (self.depth as i64) < self.tree.max_depth);
@@ -1325,6 +1334,21 @@ pub async fn ensure_dump_server(state: &Arc<DaemonState>) {
 /// the next one. When the listener itself fails, the server is
 /// marked not running so `dumps.status` says so and a later
 /// handler call retries the bind.
+/// Read one dump line from the connection. The read is capped at
+/// MAX_DUMP_LINE_BYTES + 1 buffered bytes (`take`): a client
+/// streaming without a newline must not grow daemon memory
+/// without bound. A plain `read_until` only checks the length
+/// after a whole line arrives, so a newline-less stream grew
+/// the buffer until the connection closed.
+async fn read_dump_line<R>(reader: &mut R, line: &mut Vec<u8>) -> std::io::Result<usize>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    line.clear();
+    let mut limited = reader.take(MAX_DUMP_LINE_BYTES as u64 + 1);
+    limited.read_until(b'\n', line).await
+}
+
 async fn run_dump_server(state: Arc<DaemonState>, listener: tokio::net::TcpListener) {
     loop {
         let stream = match listener.accept().await {
@@ -1342,8 +1366,7 @@ async fn run_dump_server(state: Arc<DaemonState>, listener: tokio::net::TcpListe
             let mut reader = tokio::io::BufReader::new(stream);
             let mut line: Vec<u8> = Vec::new();
             loop {
-                line.clear();
-                match reader.read_until(b'\n', &mut line).await {
+                match read_dump_line(&mut reader, &mut line).await {
                     Ok(0) => return, // EOF: the PHP process went away
                     Ok(_) => {
                         if line.len() > MAX_DUMP_LINE_BYTES {
@@ -1376,7 +1399,11 @@ mod tests {
     /// render the spike recorded (`*.php.txt`, except 021: the
     /// decided UTF-8 divergence, whose expectation is the Rust
     /// render). Expected files end with one newline the
-    /// renderer does not emit; trim it before comparing.
+    /// renderer does not emit; trim it before comparing. A
+    /// Windows checkout turns it into CRLF, so trim both
+    /// endings (the payload side is already immune:
+    /// `parse_payload` strips `\r` before base64-decoding,
+    /// and the `.b64` files carry no trailing newline).
     fn replay(name: &str) {
         let payload = match name {
             "001" => {
@@ -1554,7 +1581,7 @@ mod tests {
         };
         let parsed = parse_payload(payload.as_bytes())
             .unwrap_or_else(|error| panic!("fixture {name} failed to parse: {error}"));
-        assert_eq!(parsed.text, expected.trim_end_matches('\n'), "fixture {name}");
+        assert_eq!(parsed.text, expected.trim_end_matches(['\r', '\n']), "fixture {name}");
     }
 
     #[test]
@@ -1644,6 +1671,91 @@ mod tests {
         let shallow = nested(25);
         let mut parser = Parser::new(shallow.as_bytes());
         assert!(parser.parse().is_ok(), "25 levels must parse");
+    }
+
+    #[test]
+    fn parse_rejects_huge_string_length_without_panicking() {
+        // `read_len` is attacker-controlled and unbounded: a
+        // 20-digit length is a valid usize, and the old
+        // `self.pos + len` check overflowed on it (debug panic;
+        // release wrapped and the slice panicked instead).
+        let mut parser = Parser::new(b"s:18446744073709551615:\"x\";");
+        assert!(parser.parse().is_err(), "huge string length must fail, not panic");
+        // Same hole through the object class-name length.
+        let mut parser = Parser::new(b"O:18446744073709551615:\"Foo\":0:{}");
+        assert!(parser.parse().is_err(), "huge class length must fail, not panic");
+        // And through an array key length.
+        let mut parser = Parser::new(b"a:1:{s:18446744073709551615:\"k\";i:1;}");
+        assert!(parser.parse().is_err(), "huge key length must fail, not panic");
+    }
+
+    #[test]
+    fn render_array_cut_extremes_do_not_panic() {
+        // `cut` is attacker-controlled (a Data-tree int): i64::MAX
+        // used to overflow `cut + children.len()` and a negative
+        // cut used to overflow `len + cut as usize` (both debug
+        // panics; release wrapped to a wrong count instead). A
+        // real Symfony cut is always >= 0, so clamping it and
+        // saturating the total changes no legitimate render.
+        // max_items 0 forces the truncated branch (`limit <
+        // children.len()`), where the second overflow lived.
+        let parser = Parser::new(b"");
+        for cut in [i64::MAX, -1] {
+            let items = vec![(Value::Int(0), Value::Int(cut)), (Value::Int(1), Value::Int(1))];
+            let mut data = HashMap::new();
+            data.insert(1, vec![(Value::Int(0), Value::Str(b"x".to_vec()))]);
+            let tree = DataTree { data, max_depth: 20, max_items: 0 };
+            let mut renderer = Renderer {
+                tree: &tree,
+                out: String::new(),
+                depth: 0,
+                ref_seq: HashMap::new(),
+                ref_next: 0,
+                active_pos: HashMap::new(),
+                rendered_refs: HashSet::new(),
+            };
+            renderer.render_item(&Value::Array(items), &parser);
+            assert!(renderer.out.starts_with("array:"), "{}", renderer.out);
+        }
+    }
+
+    #[test]
+    fn dump_line_read_stops_at_size_cap_without_newline() {
+        // A client streaming past the cap with no newline: the
+        // read must return at the cap, not buffer until a
+        // newline that never comes (the old plain `read_until`
+        // only checked the length after a whole line arrived).
+        // The sender stops just past the cap, so a failing read
+        // holds ~16 MiB, never an unbounded buffer.
+        use tokio::io::AsyncWriteExt;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let (mut client, server) = tokio::io::duplex(64);
+            let mut reader = tokio::io::BufReader::new(server);
+            let mut line = Vec::new();
+            let chunk = vec![b'x'; 8192];
+            let send = tokio::spawn(async move {
+                let mut remaining = MAX_DUMP_LINE_BYTES + 8192;
+                while remaining > 0 {
+                    let n = chunk.len().min(remaining);
+                    if client.write_all(&chunk[..n]).await.is_err() {
+                        return;
+                    }
+                    remaining -= n;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            });
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                read_dump_line(&mut reader, &mut line),
+            )
+            .await;
+            send.abort();
+            let n = result.expect("read must return at the cap, not wait for a newline").unwrap();
+            assert_eq!(n, MAX_DUMP_LINE_BYTES + 1);
+            assert_eq!(line.len(), MAX_DUMP_LINE_BYTES + 1);
+            assert!(!line.ends_with(b"\n"));
+        });
     }
 
     #[test]
