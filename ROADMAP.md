@@ -94,7 +94,10 @@ laptop. The project stays open source (MIT) and follows Pakem
   Expose provider is a follow-up (provider interface ready).
 - Dark theme. **Usulan**, never built.
 - Runtime pin UI (pin is CLI-only today). **Usulan**, never built.
-- Dump viewer for dump()/dd() output. **Usulan**, never built.
+- Dump viewer for dump()/dd() output. **Implemented** in this PR (protocol 1.15):
+  Rust dump server on 127.0.0.1:9912 with `dumps.*` RPC, `herd dumps ...`
+  CLI, and a desktop Dumps tab (status, per-site capture toggle, entries
+  table + detail text, search, Keep toggle, Clear, 2s polling).
 
 ## Later (usulan, no version attached)
 

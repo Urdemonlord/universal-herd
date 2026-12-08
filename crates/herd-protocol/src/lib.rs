@@ -21,10 +21,12 @@ use serde_json::Value;
 /// `mail.install`/`mail.wire_env`), and 1.13 -> 1.14 for the
 /// `share.*` methods (Cloudflare Quick Tunnel sharing,
 /// `share.start`/`share.stop`/`share.list`/`share.url`/
-/// `share.status`); see BSD:
+/// `share.status`), and 1.14 -> 1.15 for the `dumps.*`
+/// methods (dump viewer, `dumps.capture`/`dumps.list`/
+/// `dumps.clear`/`dumps.status`); see BSD:
 /// method or field changes must raise the protocol version, not
 /// just the app version.
-pub const PROTOCOL_VERSION: &str = "1.14";
+pub const PROTOCOL_VERSION: &str = "1.15";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {

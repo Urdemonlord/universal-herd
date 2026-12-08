@@ -132,7 +132,7 @@ async fn system_shutdown_stops_real_daemon() {
     // This literal tracks `PROTOCOL_VERSION` (1.12 since managed
     // databases v2, `.env` wiring); bump it with every protocol bump.
     assert_eq!(
-        status["protocol"], "1.14",
+        status["protocol"], "1.15",
         "stale herd binary: rebuild it with `cargo build -p herd` first"
     );
     let result = client.ok("system.shutdown", json!({})).await;

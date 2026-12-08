@@ -146,6 +146,29 @@
     started_at: number;
   }
 
+  // `dumps.status` (protocol 1.15): `server_error` is null while
+  // the server runs.
+  interface DumpsStatus {
+    server_running: boolean;
+    port: number;
+    sites_capturing: string[];
+    keep_entries: boolean;
+    entries: number;
+    server_error: string | null;
+  }
+  // One captured dump (`dumps.list`): `timestamp` is Unix seconds
+  // (float), `text` is the rendered dump (untrusted text: always
+  // interpolated, never {@html}).
+  interface DumpEntry {
+    id: number;
+    site: string;
+    kind: string;
+    file: string;
+    line: number;
+    text: string;
+    timestamp: number;
+  }
+
   function mailAddress(a?: MailAddress): string {
     if (!a) return '-';
     if (a.Name) return `${a.Name} <${a.Address ?? ''}>`;
@@ -340,6 +363,23 @@
   let shareLoading = $state(false);
   let shareGen = 0;
 
+  // Dumps tab (protocol 1.15): loaded when the tab opens, then
+  // polled every 2s while the tab stays open (dumps arrive at
+  // any time, there is no push channel). The site list comes
+  // from `domains`, which refresh() already loads. `dumpsKeep`
+  // mirrors the daemon flag; it only changes from a server
+  // response, never from the checkbox alone.
+  let dumpsStatus = $state<DumpsStatus | null>(null);
+  let dumpsEntries = $state<DumpEntry[]>([]);
+  let dumpsTotal = $state(0);
+  let dumpsKeep = $state(false);
+  let dumpsSite = $state('');
+  let dumpsSearch = $state('');
+  let dumpsSelected = $state<DumpEntry | null>(null);
+  let dumpsLoading = $state(false);
+  let dumpsGen = 0;
+  let dumpsPoll: ReturnType<typeof setInterval> | null = null;
+
   // Lucide-style line icons (24x24, stroke) matching the FigCraft frames.
   // Overview = layout-grid, Projects = folder, Runtimes = package,
   // Services = play, Domains = globe, Containers = layers,
@@ -360,6 +400,8 @@
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>',
     Share:
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>',
+    Dumps:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>',
     Containers:
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></svg>',
     Plugins:
@@ -377,6 +419,7 @@
     'Services',
     'Mail',
     'Share',
+    'Dumps',
     'Domains',
     'Containers',
     'Plugins',
@@ -392,6 +435,7 @@
     Services: { sub: 'Databases, caches, and background services.' },
     Mail: { sub: 'Captured mail from local apps (Mailpit).' },
     Share: { sub: 'Share local sites on the public internet (Cloudflare Quick Tunnel).' },
+    Dumps: { sub: 'Captured dump() output from local apps.' },
     Domains: { sub: 'Local domains and reverse proxy.' },
     Containers: { sub: 'Docker and Podman containers on this machine.' },
     Plugins: { sub: 'Third-party extensions for Herd.' },
@@ -507,6 +551,12 @@
     notice = '';
     if (page === 'Mail') void loadMail();
     if (page === 'Share') void loadShare();
+    if (page === 'Dumps') {
+      void loadDumps();
+      startDumpsPoll();
+    } else {
+      stopDumpsPoll();
+    }
   }
 
   function addProject() {
@@ -574,6 +624,13 @@
     shareShares = [];
     shareLoading = false;
     shareGen++;
+    stopDumpsPoll();
+    dumpsStatus = null;
+    dumpsEntries = [];
+    dumpsTotal = 0;
+    dumpsSelected = null;
+    dumpsLoading = false;
+    dumpsGen++;
   }
 
   // Fetch one list without throwing: a failure becomes a per-list
@@ -1462,6 +1519,123 @@
     }
   }
 
+  // Dumps tab: fetch status + entries when the tab opens, then
+  // poll every 2s while the tab stays open (same generation
+  // pattern as loadShare). A plain load never sends `keep`, so
+  // it cannot flip the daemon flag by accident; only the Keep
+  // toggle (doDumpsKeep) sends it.
+  function startDumpsPoll() {
+    stopDumpsPoll();
+    dumpsPoll = setInterval(() => {
+      if (active === 'Dumps' && connected) void loadDumps();
+    }, 2000);
+  }
+
+  function stopDumpsPoll() {
+    if (dumpsPoll !== null) {
+      clearInterval(dumpsPoll);
+      dumpsPoll = null;
+    }
+  }
+
+  function formatDumpTime(ts: number): string {
+    if (!ts) return '-';
+    const d = new Date(ts * 1000);
+    return Number.isNaN(d.getTime()) ? '-' : d.toLocaleTimeString();
+  }
+
+  async function loadDumps() {
+    const gen = ++dumpsGen;
+    dumpsLoading = true;
+    error = '';
+    try {
+      const [status, list] = await Promise.all([
+        invoke<DumpsStatus>('dumps_status'),
+        invoke<{ entries: DumpEntry[]; total: number; keep_entries: boolean }>('dumps_list', {
+          site: dumpsSite === '' ? null : dumpsSite,
+          kind: null,
+          search: dumpsSearch.trim() === '' ? null : dumpsSearch.trim(),
+          keep: null,
+        }),
+      ]);
+      if (gen !== dumpsGen) return;
+      dumpsStatus = status;
+      dumpsEntries = list.entries;
+      dumpsTotal = list.total;
+      dumpsKeep = list.keep_entries;
+      // The detail must not outlive the list it came from.
+      if (dumpsSelected && !dumpsEntries.some((e) => e.id === dumpsSelected?.id)) {
+        dumpsSelected = null;
+      }
+    } catch (e) {
+      if (gen !== dumpsGen) return;
+      error = fail(e);
+    } finally {
+      if (gen === dumpsGen) dumpsLoading = false;
+    }
+  }
+
+  // One action at a time, same guard as doShareStart. Every
+  // action below reloads the Dumps tab, so the new status shows.
+  async function doDumpsCapture(site: string, on: boolean) {
+    if (busy) return;
+    busy = `dumps-capture-${site}`;
+    error = '';
+    notice = '';
+    try {
+      await invoke('dumps_capture', { site, on });
+      notice = on ? `Capturing dumps for ${site}.` : `Stopped capturing dumps for ${site}.`;
+      await loadDumps();
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function doDumpsKeep(keep: boolean) {
+    if (busy) return;
+    busy = 'dumps-keep';
+    error = '';
+    try {
+      const list = await invoke<{ entries: DumpEntry[]; total: number; keep_entries: boolean }>(
+        'dumps_list',
+        {
+          site: dumpsSite === '' ? null : dumpsSite,
+          kind: null,
+          search: dumpsSearch.trim() === '' ? null : dumpsSearch.trim(),
+          keep,
+        },
+      );
+      dumpsEntries = list.entries;
+      dumpsTotal = list.total;
+      dumpsKeep = list.keep_entries;
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function doDumpsClear() {
+    if (busy) return;
+    busy = 'dumps-clear';
+    error = '';
+    notice = '';
+    try {
+      const cleared = await invoke<{ cleared: number }>('dumps_clear', {
+        site: dumpsSite === '' ? null : dumpsSite,
+      });
+      notice = `Cleared ${cleared.cleared} dump(s).`;
+      dumpsSelected = null;
+      await loadDumps();
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
   onMount(() => {
     refresh();
   });
@@ -2087,6 +2261,93 @@
                 {/each}
               </tbody>
             </table>
+          </div>
+        {/if}
+      {:else if active === 'Dumps'}
+        <div class="section-head"><h3><span class="sec-num">01</span>Dumps</h3><span style="display: flex; align-items: center; gap: 12px;"><span class="sec-side">{connected ? `${dumpsTotal} DUMP${dumpsTotal === 1 ? '' : 'S'}` : ''}</span><button class="btn-small" onclick={() => void loadDumps()} disabled={!connected || dumpsLoading}>{dumpsLoading ? 'Loading…' : 'Refresh'}</button></span></div>
+        <div class="panel">
+          <div class="panel-head"><h3>Dump server</h3><span class="panel-side">{dumpsStatus ? (dumpsStatus.server_running ? `RUNNING 127.0.0.1:${dumpsStatus.port}` : 'NOT RUNNING') : 'UNKNOWN'}</span></div>
+          {#if dumpsStatus}
+            <div class="kv-row"><span class="kv-key">Server</span><span class="kv-val mono">127.0.0.1:{dumpsStatus.port}</span></div>
+            <div class="kv-row"><span class="kv-key">Capturing</span><span class="kv-val">{dumpsStatus.sites_capturing.length > 0 ? dumpsStatus.sites_capturing.join(', ') : '— (no site)'}</span></div>
+            {#if dumpsStatus.server_error}<div class="kv-row"><span class="kv-key">Error</span><span class="kv-val">{dumpsStatus.server_error}</span></div>{/if}
+          {:else}
+            <p class="panel-sub">Dump status unknown. Open the Dumps tab to load it.</p>
+          {/if}
+          <p class="panel-sub" style="margin-top: 10px; margin-bottom: 0;">Capture makes a site's dump() calls land here instead of printing to the page. The dump server listens on 127.0.0.1:9912. Entries clear when a new request dumps, unless Keep entries is on. dd() sends the dump, then the request dies, so the page shows nothing.</p>
+        </div>
+        {#if connected && domains.length === 0}
+          <div class="empty-state">
+            <div class="empty-icon">◎</div>
+            <h2>No domains configured.</h2>
+            <p>Park a project or link a domain first, then capture its dumps from here.</p>
+          </div>
+        {:else if connected}
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>Site</th><th>Project</th><th>Capturing</th><th>Action</th></tr></thead>
+              <tbody>
+                {#each domains as d (`${d.domain} ${d.project}`)}
+                  <tr>
+                    <td><strong>{d.domain}</strong></td>
+                    <td>{d.project}</td>
+                    <td>{dumpsStatus?.sites_capturing.includes(d.domain) ? 'Yes' : 'No'}</td>
+                    <td>
+                      {#if dumpsStatus?.sites_capturing.includes(d.domain)}
+                        <button class="text-action" onclick={() => void doDumpsCapture(d.domain, false)} aria-disabled={busy === `dumps-capture-${d.domain}`}>{busy === `dumps-capture-${d.domain}` ? 'Stopping…' : 'Stop'}</button>
+                      {:else}
+                        <button class="text-action" onclick={() => void doDumpsCapture(d.domain, true)} aria-disabled={busy === `dumps-capture-${d.domain}`}>{busy === `dumps-capture-${d.domain}` ? 'Starting…' : 'Capture'}</button>
+                      {/if}
+                    </td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        {/if}
+        <div class="toolbar">
+          <select bind:value={dumpsSite} onchange={() => void loadDumps()} aria-label="Filter dumps by site">
+            <option value="">All sites</option>
+            {#each domains as d (d.domain)}<option value={d.domain}>{d.domain}</option>{/each}
+            <option value="unknown">unknown</option>
+          </select>
+          <input class="search-input" type="text" placeholder="⌕  Search dumps..." bind:value={dumpsSearch} onkeydown={(e) => { if (e.key === 'Enter') void loadDumps(); }} aria-label="Search dumps" />
+          <button class="btn-small" onclick={() => void loadDumps()} disabled={!connected || dumpsLoading}>Search</button>
+          <label style="display: flex; gap: 6px; align-items: center; font-size: 12px;"><input type="checkbox" checked={dumpsKeep} onchange={(e) => void doDumpsKeep(e.currentTarget.checked)} /> Keep entries</label>
+          <button class="btn-small" onclick={() => void doDumpsClear()} disabled={!connected || dumpsTotal === 0} aria-disabled={busy === 'dumps-clear'}>{busy === 'dumps-clear' ? 'Clearing…' : 'Clear'}</button>
+        </div>
+        {#if connected && dumpsEntries.length === 0}
+          <div class="empty-state">
+            <div class="empty-icon">≣</div>
+            <h2>No captured dumps.</h2>
+            <p>Turn capture on for a site above, then call dump() in the app to see it here.</p>
+          </div>
+        {:else if connected}
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>Site</th><th>File</th><th>Line</th><th>Dump</th><th>Time</th><th>Action</th></tr></thead>
+              <tbody>
+                {#each dumpsEntries as e (e.id)}
+                  <tr>
+                    <td><strong>{e.site}</strong></td>
+                    <td class="mono">{e.file}</td>
+                    <td>{e.line}</td>
+                    <td><span class="mono">{e.text.length > 80 ? `${e.text.slice(0, 80)}…` : e.text}</span></td>
+                    <td>{formatDumpTime(e.timestamp)}</td>
+                    <td><button class="text-action" onclick={() => { dumpsSelected = e; }}>View</button></td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        {/if}
+        {#if dumpsSelected}
+          <div class="panel">
+            <div class="panel-head"><h3>{dumpsSelected.file}:{dumpsSelected.line}</h3><button class="btn-small" onclick={() => { dumpsSelected = null; }}>Close</button></div>
+            <div class="kv-row"><span class="kv-key">Site</span><span class="kv-val">{dumpsSelected.site}</span></div>
+            <div class="kv-row"><span class="kv-key">Kind</span><span class="kv-val">{dumpsSelected.kind}</span></div>
+            <div class="kv-row"><span class="kv-key">Time</span><span class="kv-val">{formatDumpTime(dumpsSelected.timestamp)}</span></div>
+            <pre class="log-body">{dumpsSelected.text}</pre>
           </div>
         {/if}
       {:else if active === 'Domains'}

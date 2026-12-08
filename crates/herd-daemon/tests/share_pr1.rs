@@ -238,7 +238,7 @@ async fn share_status_uninstalled_and_protocol() {
     let (mut client, _port) = start_daemon(config.path()).await;
 
     let status = client.ok("system.status", json!({})).await;
-    assert_eq!(status["protocol"], "1.14");
+    assert_eq!(status["protocol"], "1.15");
 
     let status = client.ok("share.status", json!({})).await;
     assert_eq!(status["provider"], "cloudflared");

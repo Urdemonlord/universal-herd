@@ -1,0 +1,5 @@
+DemoUser {#10
+  +name: "Arya"
+  +age: 25
+  -secret: "s3cr3t-token"
+}

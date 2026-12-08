@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use herd_protocol::{Request, Response};
 use serde_json::{Value, json};
 use std::{path::PathBuf, time::Duration};
@@ -79,6 +79,15 @@ enum Command {
     FetchShareUrl {
         /// Site being shared.
         site: String,
+    },
+    /// View captured `dump()`/`dd()` output (protocol 1.15):
+    /// `herd dumps capture <site> on|off` toggles capture for a
+    /// site, `herd dumps list` shows the captured dumps, `herd
+    /// dumps clear` empties the ring, `herd dumps status` shows
+    /// whether the dump server is running.
+    Dumps {
+        #[command(subcommand)]
+        command: DumpsCommand,
     },
     /// Detect runtimes installed on this machine and install new ones.
     Runtimes {
@@ -336,6 +345,64 @@ enum MailCommand {
         #[arg(long)]
         username: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum DumpsCommand {
+    /// Toggle dump capture for a site. Capture re-serves the
+    /// site with the dump bootstrap prepended (`on`) or plain
+    /// (`off`).
+    Capture {
+        /// Site to capture (a known domain, e.g. `myapp.test`).
+        site: String,
+        /// `on` or `off`.
+        state: CaptureState,
+    },
+    /// List captured dumps, newest first.
+    List {
+        /// Only entries from this site.
+        #[arg(long)]
+        site: Option<String>,
+        /// Only entries of this type.
+        #[arg(long = "type", value_enum)]
+        kind: Option<DumpKind>,
+        /// Only entries whose text, file, or site contains this.
+        #[arg(long)]
+        search: Option<String>,
+        /// Keep entries when the next request dumps, instead of
+        /// clearing them (the "Keep entries" toggle).
+        #[arg(long, conflicts_with = "no_keep")]
+        keep: bool,
+        /// Clear entries when the next request dumps (the
+        /// default; use after `--keep` to turn it off again).
+        #[arg(long = "no-keep")]
+        no_keep: bool,
+    },
+    /// Clear captured dumps.
+    Clear {
+        /// Only entries from this site (all sites when omitted).
+        #[arg(long)]
+        site: Option<String>,
+    },
+    /// Show whether the dump server is running and which sites
+    /// are capturing.
+    Status,
+}
+
+/// `on` or `off` for `herd dumps capture`.
+#[derive(Clone, Copy, ValueEnum)]
+enum CaptureState {
+    On,
+    Off,
+}
+
+/// The `type` filter for `herd dumps list`. `dd` matches
+/// nothing in v0.4.0: the wire carries no dd marker (`dd()` is
+/// `dump()` plus `exit(1)`), so every entry has kind `dump`.
+#[derive(Clone, Copy, ValueEnum)]
+enum DumpKind {
+    Dump,
+    Dd,
 }
 
 #[derive(Subcommand)]
@@ -710,6 +777,42 @@ async fn main() -> Result<()> {
             }
         }
         Command::FetchShareUrl { site } => print_call("share.url", json!({"site": site})).await,
+        Command::Dumps { command } => match command {
+            DumpsCommand::Capture { site, state } => {
+                let on = matches!(state, CaptureState::On);
+                print_call("dumps.capture", json!({"site": site, "on": on})).await
+            }
+            DumpsCommand::List { site, kind, search, keep, no_keep } => {
+                let mut params = json!({});
+                if let Some(site) = site {
+                    params["site"] = json!(site);
+                }
+                if let Some(kind) = kind {
+                    let kind = match kind {
+                        DumpKind::Dump => "dump",
+                        DumpKind::Dd => "dd",
+                    };
+                    params["type"] = json!(kind);
+                }
+                if let Some(search) = search {
+                    params["search"] = json!(search);
+                }
+                if keep {
+                    params["keep"] = json!(true);
+                } else if no_keep {
+                    params["keep"] = json!(false);
+                }
+                print_call("dumps.list", params).await
+            }
+            DumpsCommand::Clear { site } => {
+                let mut params = json!({});
+                if let Some(site) = site {
+                    params["site"] = json!(site);
+                }
+                print_call("dumps.clear", params).await
+            }
+            DumpsCommand::Status => print_call("dumps.status", json!({})).await,
+        },
         Command::Runtimes { command: RuntimeCommand::List } => {
             print_call("runtimes.list", json!({})).await
         }
@@ -1133,6 +1236,77 @@ mod tests {
             .expect("parse must succeed");
         let Command::FetchShareUrl { site } = cli.command else { panic!("expected FetchShareUrl") };
         assert_eq!(site, "myapp.test");
+    }
+
+    #[test]
+    fn dumps_capture_list_clear_status_parse() {
+        let cli = Cli::try_parse_from(["herd", "dumps", "capture", "myapp.test", "on"])
+            .expect("parse must succeed");
+        let Command::Dumps { command: DumpsCommand::Capture { site, state } } = cli.command else {
+            panic!("expected Dumps Capture")
+        };
+        assert_eq!(site, "myapp.test");
+        assert!(matches!(state, CaptureState::On));
+        let cli = Cli::try_parse_from(["herd", "dumps", "capture", "myapp.test", "off"])
+            .expect("parse must succeed");
+        let Command::Dumps { command: DumpsCommand::Capture { state, .. } } = cli.command else {
+            panic!("expected Dumps Capture")
+        };
+        assert!(matches!(state, CaptureState::Off));
+        let cli = Cli::try_parse_from([
+            "herd",
+            "dumps",
+            "list",
+            "--site",
+            "myapp.test",
+            "--type",
+            "dump",
+            "--search",
+            "hello",
+            "--keep",
+        ])
+        .expect("parse must succeed");
+        let Command::Dumps { command: DumpsCommand::List { site, kind, search, keep, no_keep } } =
+            cli.command
+        else {
+            panic!("expected Dumps List")
+        };
+        assert_eq!(site.as_deref(), Some("myapp.test"));
+        assert!(matches!(kind, Some(DumpKind::Dump)));
+        assert_eq!(search.as_deref(), Some("hello"));
+        assert!(keep);
+        assert!(!no_keep);
+        let cli = Cli::try_parse_from(["herd", "dumps", "list", "--type", "dd", "--no-keep"])
+            .expect("parse must succeed");
+        let Command::Dumps { command: DumpsCommand::List { kind, no_keep, .. } } = cli.command
+        else {
+            panic!("expected Dumps List")
+        };
+        assert!(matches!(kind, Some(DumpKind::Dd)));
+        assert!(no_keep);
+    }
+
+    #[test]
+    fn dumps_clear_and_status_parse() {
+        let cli = Cli::try_parse_from(["herd", "dumps", "clear", "--site", "myapp.test"])
+            .expect("parse must succeed");
+        let Command::Dumps { command: DumpsCommand::Clear { site } } = cli.command else {
+            panic!("expected Dumps Clear")
+        };
+        assert_eq!(site.as_deref(), Some("myapp.test"));
+        let cli = Cli::try_parse_from(["herd", "dumps", "clear"]).expect("parse must succeed");
+        let Command::Dumps { command: DumpsCommand::Clear { site } } = cli.command else {
+            panic!("expected Dumps Clear")
+        };
+        assert!(site.is_none());
+        let cli = Cli::try_parse_from(["herd", "dumps", "status"]).expect("parse must succeed");
+        assert!(matches!(cli.command, Command::Dumps { command: DumpsCommand::Status }));
+    }
+
+    #[test]
+    fn dumps_capture_rejects_bad_state() {
+        assert!(Cli::try_parse_from(["herd", "dumps", "capture", "myapp.test", "maybe"]).is_err());
+        assert!(Cli::try_parse_from(["herd", "dumps", "list", "--keep", "--no-keep"]).is_err());
     }
 
     #[test]

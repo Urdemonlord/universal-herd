@@ -1,0 +1,61 @@
+array:2 [
+  "level" => 24
+  "child" => array:2 [
+    "level" => 23
+    "child" => array:2 [
+      "level" => 22
+      "child" => array:2 [
+        "level" => 21
+        "child" => array:2 [
+          "level" => 20
+          "child" => array:2 [
+            "level" => 19
+            "child" => array:2 [
+              "level" => 18
+              "child" => array:2 [
+                "level" => 17
+                "child" => array:2 [
+                  "level" => 16
+                  "child" => array:2 [
+                    "level" => 15
+                    "child" => array:2 [
+                      "level" => 14
+                      "child" => array:2 [
+                        "level" => 13
+                        "child" => array:2 [
+                          "level" => 12
+                          "child" => array:2 [
+                            "level" => 11
+                            "child" => array:2 [
+                              "level" => 10
+                              "child" => array:2 [
+                                "level" => 9
+                                "child" => array:2 [
+                                  "level" => 8
+                                  "child" => array:2 [
+                                    "level" => 7
+                                    "child" => array:2 [
+                                      "level" => 6
+                                      "child" => array:2 [
+                                        "level" => 5
+                                        "child" => array:2 [ …2]
+                                      ]
+                                    ]
+                                  ]
+                                ]
+                              ]
+                            ]
+                          ]
+                        ]
+                      ]
+                    ]
+                  ]
+                ]
+              ]
+            ]
+          ]
+        ]
+      ]
+    ]
+  ]
+]

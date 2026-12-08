@@ -356,6 +356,48 @@ pub async fn share_url(site: String) -> Result<Value, String> {
 }
 
 #[tauri::command]
+pub async fn dumps_capture(site: String, on: bool) -> Result<Value, String> {
+    client::call("dumps.capture", json!({"site": site, "on": on})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn dumps_list(
+    site: Option<String>,
+    kind: Option<String>,
+    search: Option<String>,
+    keep: Option<bool>,
+) -> Result<Value, String> {
+    let mut params = serde_json::Map::new();
+    if let Some(site) = site.filter(|s| !s.trim().is_empty()) {
+        params.insert("site".into(), json!(site));
+    }
+    if let Some(kind) = kind.filter(|k| !k.trim().is_empty()) {
+        params.insert("type".into(), json!(kind));
+    }
+    if let Some(search) = search.filter(|s| !s.trim().is_empty()) {
+        params.insert("search".into(), json!(search));
+    }
+    if let Some(keep) = keep {
+        params.insert("keep".into(), json!(keep));
+    }
+    client::call("dumps.list", Value::Object(params)).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn dumps_clear(site: Option<String>) -> Result<Value, String> {
+    let mut params = serde_json::Map::new();
+    if let Some(site) = site.filter(|s| !s.trim().is_empty()) {
+        params.insert("site".into(), json!(site));
+    }
+    client::call("dumps.clear", Value::Object(params)).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn dumps_status() -> Result<Value, String> {
+    client::call("dumps.status", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
 pub async fn share_status() -> Result<Value, String> {
     client::call("share.status", json!({})).await.map_err(err_string)
 }

@@ -13,6 +13,7 @@ use db::{
 };
 use directories::ProjectDirs;
 use dns::DnsHandle;
+use dumps::DumpsState;
 use herd_core::{ProjectCandidate, detect_project, scan_projects};
 use herd_protocol::{PROTOCOL_VERSION, Request, Response};
 use install::{
@@ -58,6 +59,7 @@ use tracing::{info, warn};
 pub mod certs;
 pub mod db;
 pub mod dns;
+pub mod dumps;
 pub mod env;
 pub mod gpg;
 pub mod install;
@@ -216,6 +218,12 @@ pub struct DaemonState {
     /// under that lock. Whenever the map and the supervisor are
     /// locked together, the order is map first, supervisor second.
     shares: Mutex<HashMap<String, ShareRecord>>,
+    /// In-memory dump store (v0.4.0, Dumps): ring buffer,
+    /// capture set, and dump-server flag (design Q15). Never
+    /// persisted to `state.db`; a restart empties it. Lock
+    /// order: this lock before any store or supervisor lock,
+    /// never the reverse, like `share`.
+    dumps: Mutex<DumpsState>,
     /// The running HTTP proxy (PR-1), if `proxy.start` was called.
     /// Only the proxy handlers touch this slot; the HTTP request
     /// handler never locks it, so it cannot deadlock against the
@@ -264,6 +272,7 @@ impl DaemonState {
             mail: Mutex::new(()),
             share: Mutex::new(()),
             shares: Mutex::new(HashMap::new()),
+            dumps: Mutex::new(DumpsState::default()),
             proxy: Mutex::new(None),
             dns: Mutex::new(None),
         }))
@@ -271,6 +280,25 @@ impl DaemonState {
 
     pub fn config_dir(&self) -> &Path {
         &self.config_dir
+    }
+
+    /// The in-memory dump store (ring buffer + capture set +
+    /// server flag). The `dumps` module locks it; handlers lock
+    /// it briefly for capture/list/clear/status.
+    pub(crate) fn dumps_state(&self) -> &Mutex<DumpsState> {
+        &self.dumps
+    }
+
+    /// Known projects as (path, domain) pairs, for dump
+    /// attribution (`dumps::attribute_site`). Read under the
+    /// store lock, then the lock is dropped before any
+    /// filesystem work in the caller.
+    pub(crate) async fn known_project_paths(&self) -> Vec<(PathBuf, Option<String>)> {
+        let store = self.store.read().await;
+        known_projects(&store, KNOWN_SCAN_DEPTH)
+            .into_iter()
+            .map(|(project, domain, _)| (project.path, domain))
+            .collect()
     }
 }
 
@@ -305,6 +333,16 @@ pub async fn run() -> Result<()> {
     {
         let state = Arc::clone(&state);
         tokio::spawn(async move { start_autostart_mail(&state).await });
+    }
+    // Dumps (v0.4.0, Q12): the dump server listens on
+    // 127.0.0.1:9912 from boot, so a capture started before any
+    // `dumps.*` call already has somewhere to send to.
+    // Best-effort like the autostarts above: a bind failure
+    // (another daemon holds 9912) is recorded on the dumps
+    // state and reported by `dumps.status`, never a failed boot.
+    {
+        let state = Arc::clone(&state);
+        tokio::spawn(async move { dumps::ensure_dump_server(&state).await });
     }
     info!(port = DEFAULT_PORT, "Universal Herd daemon started");
     serve(listener, state, token).await
@@ -1078,6 +1116,7 @@ fn php_service_def(
     binary: &Path,
     port: u16,
     router: Option<&Path>,
+    capture_bootstrap: Option<&Path>,
 ) -> ServiceDef {
     let docroot = php_docroot(project);
     let mut args = vec![
@@ -1088,6 +1127,12 @@ fn php_service_def(
     ];
     if let Some(router) = router {
         args.push(router.to_string_lossy().into_owned());
+    }
+    // Dumps (v0.4.0, Q13): a capturing site gets the bootstrap
+    // prepended before `-S`, so `dump()` sends to the dump
+    // server instead of printing to the page.
+    if let Some(bootstrap) = capture_bootstrap {
+        args = dumps::args_with_prepend(&args, bootstrap);
     }
     ServiceDef {
         name: php_service_name(domain),
@@ -2789,6 +2834,26 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 }
             };
             let name = php_service_name(&domain);
+            // Dumps (v0.4.0, Q13): a site with capture ON gets
+            // the prepend arg in its `php -S` invocation. Read
+            // before the store write lock below (lock order:
+            // dumps, then store, then supervisor), and write the
+            // bootstrap here so a hand-deleted file cannot leave
+            // a serve with a dangling prepend.
+            let capturing = state.dumps_state().lock().await.is_capturing(&domain);
+            let capture_bootstrap = if capturing {
+                match dumps::ensure_bootstrap(state.config_dir()).await {
+                    Ok(path) => Some(path),
+                    Err(error) => {
+                        return internal_error(
+                            request.id,
+                            format!("cannot write the dump bootstrap: {error}"),
+                        );
+                    }
+                }
+            } else {
+                None
+            };
             if name.len() > MAX_SERVICE_NAME_LEN {
                 return invalid_params(
                     request.id,
@@ -2907,8 +2972,14 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                         let _ = remove_synthesized_router(state.config_dir(), &name);
                         return state_error(request.id, error);
                     }
-                    let def =
-                        php_service_def(&path, &domain, &resolved.binary, port, router.as_deref());
+                    let def = php_service_def(
+                        &path,
+                        &domain,
+                        &resolved.binary,
+                        port,
+                        router.as_deref(),
+                        capture_bootstrap.as_deref(),
+                    );
                     match store.apply(|s| s.add_service(def.clone())) {
                         Ok(()) => match supervisor.start(&def).await {
                             Ok(_) => Ok(()),
@@ -5942,6 +6013,248 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 }
             }
         }
+        "dumps.capture" => {
+            let site = match required_str(&request, "site") {
+                Ok(site) => site.to_string(),
+                Err(response) => return response,
+            };
+            if let Err(message) = share::validate_share_site(&site) {
+                return invalid_params(request.id, message);
+            }
+            let on = match request.params.get("on") {
+                Some(Value::Bool(on)) => *on,
+                _ => return invalid_params(request.id, "params.on must be a boolean"),
+            };
+            // The site must be a known domain, same check as
+            // `share.start`.
+            let known = {
+                let store = state.store.read().await;
+                known_domains(&store, KNOWN_SCAN_DEPTH).iter().any(|d| d == &site)
+            };
+            if !known {
+                return invalid_params(
+                    request.id,
+                    format!(
+                        "site {site:?} is not known to the daemon; park its parent with \
+                        projects.park or link it with projects.link first"
+                    ),
+                );
+            }
+            // The dump server must be up before any capture can
+            // land, and the bootstrap must exist before any
+            // `php -S` is told to prepend it.
+            dumps::ensure_dump_server(&state).await;
+            let bootstrap = match dumps::ensure_bootstrap(state.config_dir()).await {
+                Ok(path) => path,
+                Err(error) => {
+                    return internal_error(
+                        request.id,
+                        format!("cannot write the dump bootstrap: {error}"),
+                    );
+                }
+            };
+            // Already in the wanted state: the running service
+            // (if any) already has the right args.
+            if state.dumps_state().lock().await.is_capturing(&site) == on {
+                return Response::success(request.id, json!({"site": site, "capturing": on}));
+            }
+            // Re-serve: the php service for this site, if one
+            // exists, restarts with/without the prepend. A site
+            // that is not serving yet only records the flag;
+            // its next `projects.serve` reads it (lock order:
+            // dumps, then store, then supervisor).
+            let name = php_service_name(&site);
+            let def = {
+                let store = state.store.read().await;
+                store.service(&name).cloned()
+            };
+            let Some(mut def) = def else {
+                state.dumps_state().lock().await.set_capturing(&site, on);
+                return Response::success(request.id, json!({"site": site, "capturing": on}));
+            };
+            if def.kind.as_deref() != Some("php") {
+                return invalid_params(
+                    request.id,
+                    format!(
+                        "service {name:?} already exists but is not a php service; remove it \
+                        with services.remove {name} first"
+                    ),
+                );
+            }
+            let new_args = if on {
+                dumps::args_with_prepend(&def.args, &bootstrap)
+            } else {
+                dumps::args_without_prepend(&def.args)
+            };
+            if new_args == def.args {
+                state.dumps_state().lock().await.set_capturing(&site, on);
+                return Response::success(request.id, json!({"site": site, "capturing": on}));
+            }
+            let running = {
+                let mut supervisor = state.supervisor.lock().await;
+                supervisor.is_running(&name)
+            };
+            if running {
+                let stopped = {
+                    let mut supervisor = state.supervisor.lock().await;
+                    supervisor.stop(&name).await
+                };
+                if let Err(error) = stopped {
+                    return internal_error(
+                        request.id,
+                        format!("could not stop {name} to toggle capture: {error}"),
+                    );
+                }
+            }
+            {
+                let mut store = state.store.write().await;
+                let update = store.apply(|s| {
+                    if let Some(existing) = s.state.services.iter_mut().find(|d| d.name == name) {
+                        existing.args = new_args.clone();
+                        Ok(())
+                    } else {
+                        // The service was removed between the read
+                        // above and this write (the stop await in
+                        // between is a long window): fail closed
+                        // instead of silently restarting a service
+                        // the store no longer knows.
+                        Err(StateError::Invalid(format!(
+                            "service {name:?} was removed while toggling capture"
+                        )))
+                    }
+                });
+                if let Err(error) = update {
+                    return state_error(request.id, error);
+                }
+            }
+            def.args = new_args;
+            if running {
+                let started = {
+                    let mut supervisor = state.supervisor.lock().await;
+                    supervisor.start(&def).await
+                };
+                if let Err(error) = started {
+                    // The flag stays off: the next capture call
+                    // retries the re-serve instead of reporting
+                    // a capture that is not live. The definition
+                    // keeps the new args, so a plain
+                    // `projects.serve` also retries it.
+                    return internal_error(
+                        request.id,
+                        format!("could not restart {name} with capture toggled: {error}"),
+                    );
+                }
+            }
+            state.dumps_state().lock().await.set_capturing(&site, on);
+            Response::success(request.id, json!({"site": site, "capturing": on}))
+        }
+        "dumps.list" => {
+            dumps::ensure_dump_server(&state).await;
+            let site = match request.params.get("site") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(value)) => Some(value.clone()),
+                Some(_) => {
+                    return invalid_params(request.id, "params.site must be a string");
+                }
+            };
+            let kind = match request.params.get("type") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(value)) if value == "dump" || value == "dd" => {
+                    Some(value.clone())
+                }
+                Some(_) => {
+                    return invalid_params(request.id, "params.type must be \"dump\" or \"dd\"");
+                }
+            };
+            let search = match request.params.get("search") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(value)) => Some(value.clone()),
+                Some(_) => {
+                    return invalid_params(request.id, "params.search must be a string");
+                }
+            };
+            let limit = match request.params.get("limit") {
+                None | Some(Value::Null) => 100,
+                Some(Value::Number(value)) => match value.as_u64() {
+                    Some(value) => (value as usize).clamp(1, 500),
+                    None => {
+                        return invalid_params(request.id, "params.limit must be a number");
+                    }
+                },
+                Some(_) => {
+                    return invalid_params(request.id, "params.limit must be a number");
+                }
+            };
+            // `keep` is the wire for the "Keep entries" toggle
+            // (design Q15): a call that carries it sets the
+            // daemon-side flag, sticky until the next such call.
+            // A call without it leaves the flag untouched.
+            let keep = match request.params.get("keep") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(value)) => Some(*value),
+                Some(_) => {
+                    return invalid_params(request.id, "params.keep must be a boolean");
+                }
+            };
+            let (entries, total, keep_entries) = {
+                let mut dumps = state.dumps_state().lock().await;
+                if let Some(keep) = keep {
+                    dumps.set_keep(keep);
+                }
+                let mut entries = dumps.snapshot();
+                if let Some(site) = &site {
+                    entries.retain(|entry| &entry.site == site);
+                }
+                if let Some(kind) = &kind {
+                    entries.retain(|entry| &entry.kind == kind);
+                }
+                if let Some(search) = &search {
+                    let needle = search.to_lowercase();
+                    entries.retain(|entry| {
+                        entry.text.to_lowercase().contains(&needle)
+                            || entry.file.to_lowercase().contains(&needle)
+                            || entry.site.to_lowercase().contains(&needle)
+                    });
+                }
+                let total = entries.len();
+                entries.truncate(limit);
+                (entries, total, dumps.keep_entries())
+            };
+            Response::success(
+                request.id,
+                json!({"entries": entries, "total": total, "keep_entries": keep_entries}),
+            )
+        }
+        "dumps.clear" => {
+            dumps::ensure_dump_server(&state).await;
+            let site = match request.params.get("site") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(value)) => Some(value.clone()),
+                Some(_) => {
+                    return invalid_params(request.id, "params.site must be a string");
+                }
+            };
+            let cleared = {
+                let mut dumps = state.dumps_state().lock().await;
+                dumps.clear(site.as_deref())
+            };
+            Response::success(request.id, json!({"cleared": cleared}))
+        }
+        "dumps.status" => {
+            dumps::ensure_dump_server(&state).await;
+            let dumps = state.dumps_state().lock().await;
+            Response::success(
+                request.id,
+                json!({
+                    "server_running": dumps.server_running(),
+                    "port": dumps::DUMP_SERVER_PORT,
+                    "sites_capturing": dumps.capturing_sites(),
+                    "keep_entries": dumps.keep_entries(),
+                    "entries": dumps.entry_count(),
+                    "server_error": dumps.server_error(),
+                }),
+            )
+        }
         _ => Response::error(request.id, -32601, "method not found"),
     }
 }
@@ -7836,8 +8149,14 @@ esac
         fs::create_dir_all(project.join("public")).unwrap();
         fs::write(project.join("public").join("index.php"), "<?php echo 1;").unwrap();
         let router = synthesized_router_path(guard.path(), "php-myapp-0test");
-        let def =
-            php_service_def(&project, "myapp.test", Path::new("/usr/bin/php"), 8123, Some(&router));
+        let def = php_service_def(
+            &project,
+            "myapp.test",
+            Path::new("/usr/bin/php"),
+            8123,
+            Some(&router),
+            None,
+        );
         assert_eq!(def.name, "php-myapp-0test");
         assert_eq!(def.command, "/usr/bin/php");
         assert_eq!(def.port, Some(8123));
@@ -7860,7 +8179,8 @@ esac
         let guard = TempDirGuard::new("herd-php-def-norouter");
         let project = guard.path().join("app");
         fs::create_dir_all(&project).unwrap();
-        let def = php_service_def(&project, "myapp.test", Path::new("/usr/bin/php"), 8123, None);
+        let def =
+            php_service_def(&project, "myapp.test", Path::new("/usr/bin/php"), 8123, None, None);
         assert_eq!(
             def.args,
             vec![
@@ -8153,7 +8473,7 @@ http.server.HTTPServer((host, int(port)), Handler).serve_forever()
         // workdir, never started, so the supervisor has no
         // child for it.
         let name = php_service_name("myapp.test");
-        let def = php_service_def(&web, "myapp.test", &fakebin.join("php"), 18080, None);
+        let def = php_service_def(&web, "myapp.test", &fakebin.join("php"), 18080, None, None);
         {
             let mut store = state.store.write().await;
             store.apply(|s| s.add_service(def)).unwrap();
