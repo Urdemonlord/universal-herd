@@ -1399,11 +1399,8 @@ mod tests {
     /// render the spike recorded (`*.php.txt`, except 021: the
     /// decided UTF-8 divergence, whose expectation is the Rust
     /// render). Expected files end with one newline the
-    /// renderer does not emit; trim it before comparing. A
-    /// Windows checkout turns it into CRLF, so trim both
-    /// endings (the payload side is already immune:
-    /// `parse_payload` strips `\r` before base64-decoding,
-    /// and the `.b64` files carry no trailing newline).
+    /// renderer does not emit; trim it before comparing (see
+    /// the CRLF normalization at the assert below).
     fn replay(name: &str) {
         let payload = match name {
             "001" => {
@@ -1581,6 +1578,15 @@ mod tests {
         };
         let parsed = parse_payload(payload.as_bytes())
             .unwrap_or_else(|error| panic!("fixture {name} failed to parse: {error}"));
+        // A Windows checkout turns every LF in the expected file
+        // into CRLF, while the renderer only emits LF: normalize
+        // before comparing (round 1 only trimmed the trailing
+        // newline, and the first multi-line fixture, 006, proved
+        // that insufficient). Only the two-byte sequence is
+        // touched, so fixture 021's decided UTF-8 bytes are
+        // unaffected; the payload side is already immune
+        // (`parse_payload` strips `\r` before base64-decoding).
+        let expected = expected.replace("\r\n", "\n");
         assert_eq!(parsed.text, expected.trim_end_matches(['\r', '\n']), "fixture {name}");
     }
 
@@ -1730,7 +1736,15 @@ mod tests {
         use tokio::io::AsyncWriteExt;
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
-            let (mut client, server) = tokio::io::duplex(64);
+            // The channel capacity is the transfer unit: with the
+            // old 64 bytes, ~16 MiB crossed in ~262,000 handoffs
+            // and took ~2 s in the sandbox, so a slower macOS
+            // runner missed the 10 s timeout (CI job
+            // 147383472188). 8192 matches BufReader's default
+            // capacity, so each fill moves a full buffer; the
+            // cap logic under test is unchanged (the read still
+            // stops at MAX+1 with no newline in sight).
+            let (mut client, server) = tokio::io::duplex(8192);
             let mut reader = tokio::io::BufReader::new(server);
             let mut line = Vec::new();
             let chunk = vec![b'x'; 8192];
