@@ -174,9 +174,10 @@ di atas).
 
 ## Divergensi dari Herd (dicatat jujur)
 
-- `dd()` mengirim dump lalu mati: halaman tidak menampilkan
+- `dd()` mengirim dump lalu request berakhir: halaman tidak menampilkan
   dump (di Herd halaman menampilkan dump). Ini konsekuensi
-  server-side dump: proses mati sebelum merender halaman.
+  server-side dump: request berakhir sebelum merender halaman;
+  proses `php -S` sendiri tetap hidup.
 - String biner dirender UTF-8 valid, bukan byte mentah PHP
   (lihat di atas).
 
@@ -187,8 +188,8 @@ di atas).
   muncul di `dumps.list` dengan site/file:baris benar (tes
   live `#[ignore]` + env-gated di `dumps_pr1.rs`:
   `HERD_LIVE_DUMPS=1 HERD_LIVE_DUMPS_APP=<path>`).
-- `dd()`: dump terkirim, halaman mati (status/proses),
-  entri tetap ada di list.
+- `dd()`: dump terkirim, request berakhir (halaman 500, proses
+  server tetap hidup), entri tetap ada di list.
 - Aplikasi tanpa var-dumper: halaman tetap 200 saat capture
   ON (bootstrap return diam-diam).
 - Dump server mati: halaman tetap 200 (fallback in-page

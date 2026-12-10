@@ -986,7 +986,10 @@ fn php_escape_single_quoted(path: &str) -> String {
 /// The synthesized `php -S` router for a project (PR #36 F4a):
 /// a file that exists under the docroot is served directly by
 /// `php -S` (`return false`), everything else falls through to
-/// the front controller. The docroot is embedded at synthesis
+/// the front controller. Just before the front controller it
+/// requires `auto_prepend_file` when set (Dumps capture, PHP
+/// Bug #64566: `php -S` ignores the prepend when a router
+/// script is given). The docroot is embedded at synthesis
 /// time, escaped for a PHP single-quoted string. `realpath`
 /// resolves symlinks and `..`, and the prefix check keeps the
 /// candidate inside the docroot, so a request path cannot escape
@@ -1026,6 +1029,19 @@ $candidate = strpos($request_path, "\0") !== false || $real_docroot === false
     : realpath($real_docroot . $request_path);
 if ($candidate !== false && is_file($candidate) && strpos($candidate, $real_docroot . DIRECTORY_SEPARATOR) === 0) {{
     return false;
+}}
+// PHP Bug #64566: `php -S` ignores `auto_prepend_file` when a
+// router script is given, so the dump-capture bootstrap (set
+// via `-d auto_prepend_file=...` on the serve command) would
+// never run. Require it here, after the static check: statics
+// return above without running PHP, so this keeps prepend
+// semantics. When capture is off no `-d` flag is set and this
+// is a no-op. `is_file` guards a bootstrap that vanished
+// between serve and request: a plain require would fatal every
+// page of a capturing site, while the guard only drops capture.
+$prepend = ini_get('auto_prepend_file');
+if ($prepend !== '' && $prepend !== false && is_file($prepend)) {{
+    require $prepend;
 }}
 require $docroot . '/index.php';
 "#,
@@ -8015,6 +8031,31 @@ esac
             "{content}"
         );
         assert!(content.contains("myapp.test"), "{content}");
+    }
+
+    #[test]
+    fn synthesized_router_requires_auto_prepend_file_before_front_controller() {
+        // BUG-LIVE-1: `php -S` ignores `auto_prepend_file` when
+        // a router script is given (PHP Bug #64566), so the
+        // dump-capture bootstrap set via `-d` on the serve
+        // command never ran. The router requires it itself,
+        // after the static check (statics return above without
+        // running PHP, so this keeps prepend semantics) and
+        // before the front controller. When capture is off no
+        // `-d` flag is set, `ini_get` is empty, and this is a
+        // no-op. `is_file` guards a bootstrap that vanished
+        // between serve and request: a plain require would
+        // fatal every page of a capturing site.
+        let docroot = Path::new("/srv/myapp/public");
+        let content = synthesized_router_php(docroot, "myapp.test");
+        assert!(content.contains("$prepend = ini_get('auto_prepend_file');"), "{content}");
+        assert!(content.contains("is_file($prepend)"), "{content}");
+        assert!(content.contains("require $prepend;"), "{content}");
+        let static_check = content.find("return false;").unwrap();
+        let prepend_require = content.find("require $prepend;").unwrap();
+        let front_controller = content.find("require $docroot . '/index.php';").unwrap();
+        assert!(static_check < prepend_require, "{content}");
+        assert!(prepend_require < front_controller, "{content}");
     }
 
     #[test]
