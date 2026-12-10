@@ -916,16 +916,24 @@
   // resolve is not an error here: the editor still works, it just
   // shows no resolved binary.
   async function loadPinResolve(p: Project) {
+    // Captured before the await: the selected runtime can change
+    // while the resolve is in flight.
+    const runtime = pinEditRuntime || p.runtime?.runtime;
+    if (!runtime) return;
     try {
-      const runtime = pinEditRuntime || p.runtime?.runtime;
-      if (!runtime) return;
       const res = await invoke<{ binary: string; version: string; via: string }>('runtimes_which', {
         path: p.path,
         runtime,
       });
-      if (pinEditPath === p.path) pinEditResolved = res;
+      // Only apply a result for the runtime that is still selected:
+      // two resolves can overlap when the runtime changes twice
+      // quickly, and the one that finishes last is not necessarily
+      // the newest. `runtimes_which` is a pure function of (path,
+      // runtime), so a result that matches again after flipping
+      // back to the same runtime is still correct.
+      if (pinEditPath === p.path && (pinEditRuntime || p.runtime?.runtime) === runtime) pinEditResolved = res;
     } catch {
-      if (pinEditPath === p.path) pinEditResolved = null;
+      if (pinEditPath === p.path && (pinEditRuntime || p.runtime?.runtime) === runtime) pinEditResolved = null;
     }
   }
 
