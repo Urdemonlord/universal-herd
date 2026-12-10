@@ -24,6 +24,28 @@ export function pinLabel(runtime: PinRuntime | null): string {
   return runtime.version ? `${runtime.runtime} ${runtime.version}` : `${runtime.runtime} · default`;
 }
 
+// Compare two version strings numerically per segment, so
+// "8.10.0" sorts after "8.9.0". A plain `.sort()` is
+// lexicographic (UTF-16 code units) and puts "8.10.0" first.
+// Non-digit parts fall back to `localeCompare`.
+export function compareVersions(a: string, b: string): number {
+  const partsA = a.split(/(\d+)/).filter((p) => p !== '');
+  const partsB = b.split(/(\d+)/).filter((p) => p !== '');
+  const len = Math.max(partsA.length, partsB.length);
+  for (let i = 0; i < len; i += 1) {
+    const x = partsA[i];
+    const y = partsB[i];
+    if (x === undefined) return -1;
+    if (y === undefined) return 1;
+    if (x === y) continue;
+    const nx = Number(x);
+    const ny = Number(y);
+    if (!Number.isNaN(nx) && !Number.isNaN(ny)) return nx - ny;
+    return x.localeCompare(y);
+  }
+  return 0;
+}
+
 // Installed runtimes grouped by name, each with its installed
 // versions, sorted. A runtime can have several versions installed
 // (two PHP builds, say), and the pin dropdown offers all of them.
@@ -37,7 +59,7 @@ export function installedRuntimeOptions(
     byName.set(r.name, versions);
   }
   return [...byName.entries()]
-    .map(([name, versions]) => ({ name, versions: [...versions].sort() }))
+    .map(([name, versions]) => ({ name, versions: [...versions].sort(compareVersions) }))
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 

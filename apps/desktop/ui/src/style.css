@@ -369,7 +369,7 @@ h1 { font-size: 30px; font-weight: 800; letter-spacing: -0.5px; margin: 0; }
 }
 .pin-actions { display: flex; gap: 12px; margin-top: 4px; }
 .pin-note, .pin-resolved, .pin-count { display: block; font-size: 12px; color: var(--ink-muted); margin-top: 4px; }
-.data-table td .kind-tag { margin-left: 8px; }
+.runtime-version .kind-tag { margin-left: 8px; }
 .status-cell { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; }
 .dot { width: 9px; height: 9px; border-radius: 50%; border: 1.5px solid var(--ink); display: inline-block; flex: 0 0 9px; }
 .dot.green { background: var(--success); }

@@ -2119,6 +2119,7 @@
                             bind:value={pinEditRuntime}
                             onchange={() => {
                               pinEditVersion = '';
+                              void loadPinResolve(p);
                             }}
                             aria-label="Runtime to pin"
                           >
@@ -2217,7 +2218,7 @@
                   {@const pinned = pinnedByCount(projects, runtimeDefaults, r.name, r.version)}
                   <tr>
                     <td><strong>{r.display}</strong></td>
-                    <td
+                    <td class="runtime-version"
                       >{r.version}
                       {#if isDefault(runtimeDefaults, r.name, r.version)}<span class="kind-tag">Default</span>{/if}</td
                     >
