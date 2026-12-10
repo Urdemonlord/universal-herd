@@ -16,11 +16,114 @@
   --danger: #c8453c;
   --info: #398bcb;
   --row-line: #e8e4da;
+  --shadow: #171717;
+  --banner-ok-bg: #e9f4ec;
+  --banner-error-bg: #fdf1f0;
+  /* Text on accent backgrounds. --ink flips to light in dark mode,
+     so it cannot serve here: light ink on #ffc928 is 1.35:1. */
+  --on-accent: #171717;
+  /* The sidebar stays dark in both themes (Q22). */
+  --sidebar-bg: #171717;
+  --sidebar-fg: #faf8f2;
+  /* Mid gray, readable on the dark sidebar and on both surfaces.
+     Same value in both themes, so the light theme does not change. */
+  --muted-gray: #a9a79f;
   font-family: Inter, ui-sans-serif, system-ui, sans-serif;
   color: var(--ink);
   background: var(--canvas);
   font-synthesis: none;
   text-rendering: optimizeLegibility;
+}
+/* Dark theme, explicit choice. The same tokens are declared again
+   under prefers-color-scheme below (System mode, no attribute).
+   Duplication is deliberate: CSS cannot set an attribute from a
+   media query, and there is no preprocessor in this project. */
+:root[data-theme="dark"] {
+  --canvas: #1b1917;
+  --surface: #242220;
+  --surface-muted: #35322d;
+  --ink: #f3f0e8;
+  --ink-muted: #a9a79f;
+  --accent: #ffc928;
+  --accent-hover: #eab817;
+  --accent-tint: #4a3a10;
+  --success: #4cc27a;
+  --warning: #d99a20;
+  --danger: #e06a5e;
+  --info: #6aaed6;
+  --row-line: #35322d;
+  --shadow: #000000;
+  --banner-ok-bg: #1e3a26;
+  --banner-error-bg: #3d1f1c;
+  --on-accent: #171717;
+  --sidebar-bg: #171717;
+  --sidebar-fg: #faf8f2;
+  --muted-gray: #a9a79f;
+  color-scheme: dark;
+}
+/* Dark theme, System mode: the OS is dark and no explicit choice
+   is stored, so no data-theme attribute is set. */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --canvas: #1b1917;
+    --surface: #242220;
+    --surface-muted: #35322d;
+    --ink: #f3f0e8;
+    --ink-muted: #a9a79f;
+    --accent: #ffc928;
+    --accent-hover: #eab817;
+    --accent-tint: #4a3a10;
+    --success: #4cc27a;
+    --warning: #d99a20;
+    --danger: #e06a5e;
+    --info: #6aaed6;
+    --row-line: #35322d;
+    --shadow: #000000;
+    --banner-ok-bg: #1e3a26;
+    --banner-error-bg: #3d1f1c;
+    --on-accent: #171717;
+    --sidebar-bg: #171717;
+    --sidebar-fg: #faf8f2;
+    --muted-gray: #a9a79f;
+    color-scheme: dark;
+  }
+}
+/* Explicit Light must win over a dark OS: this block redeclares
+   every light token, so the media query below cannot leak dark
+   values in. Specificity alone is not enough: a rule only wins
+   for the properties it actually declares. */
+:root[data-theme="light"] {
+  --canvas: #f3f0e8;
+  --surface: #faf8f2;
+  --surface-muted: #e8e4da;
+  --ink: #171717;
+  --ink-muted: #66645e;
+  --accent: #ffc928;
+  --accent-hover: #eab817;
+  --accent-tint: #fff3c4;
+  --success: #2f9e59;
+  --warning: #d99a20;
+  --danger: #c8453c;
+  --info: #398bcb;
+  --row-line: #e8e4da;
+  --shadow: #171717;
+  --banner-ok-bg: #e9f4ec;
+  --banner-error-bg: #fdf1f0;
+  --on-accent: #171717;
+  --sidebar-bg: #171717;
+  --sidebar-fg: #faf8f2;
+  --muted-gray: #a9a79f;
+  color-scheme: light;
+}
+/* The logo mark is black (#171717). The sidebar copy is already
+   inverted in both themes. In dark mode the hero and activity
+   copies need the same inversion, or the mark vanishes on dark
+   surfaces. */
+:root[data-theme="dark"] .hero-art img,
+:root[data-theme="dark"] .activity-icon img { filter: invert(1); }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .hero-art img,
+  :root:not([data-theme="light"]) .activity-icon img { filter: invert(1); }
 }
 * { box-sizing: border-box; }
 body { margin: 0; min-width: 980px; min-height: 100vh; background: var(--canvas); }
@@ -34,27 +137,27 @@ input { font-family: inherit; }
 /* ---------- shell ---------- */
 .shell { min-height: 100vh; display: grid; grid-template-columns: 232px 1fr; }
 .sidebar {
-  background: var(--ink); color: var(--surface);
+  background: var(--sidebar-bg); color: var(--sidebar-fg);
   padding: 24px 16px 16px; display: flex; flex-direction: column;
   position: sticky; top: 0; height: 100vh;
 }
 .brand { display: flex; align-items: center; gap: 11px; padding: 0 8px 32px; }
 .brand-logo { width: 35px; height: 35px; display: block; filter: invert(1); }
-.brand strong { display: block; font-size: 15px; font-weight: 700; letter-spacing: -0.3px; color: var(--surface); }
-.brand span { display: block; font: 500 9px 'IBM Plex Mono', monospace; letter-spacing: 0.14em; color: #a9a79f; margin-top: 4px; }
+.brand strong { display: block; font-size: 15px; font-weight: 700; letter-spacing: -0.3px; color: var(--sidebar-fg); }
+.brand span { display: block; font: 500 9px 'IBM Plex Mono', monospace; letter-spacing: 0.14em; color: var(--muted-gray); margin-top: 4px; }
 .workspace-label {
   font: 500 10px 'IBM Plex Mono', monospace; letter-spacing: 0.14em;
-  color: #a9a79f; padding: 0 10px 12px;
+  color: var(--muted-gray); padding: 0 10px 12px;
 }
 nav { display: grid; gap: 4px; }
 nav button {
   border: 0; background: transparent; text-align: left;
-  padding: 11px 12px; border-radius: 2px; color: var(--surface);
+  padding: 11px 12px; border-radius: 2px; color: var(--sidebar-fg);
   font-size: 14px; font-weight: 600; cursor: pointer;
   display: flex; align-items: center; gap: 12px;
 }
 nav button:hover { background: rgba(250, 248, 242, 0.08); }
-nav button.active { background: var(--accent); color: var(--ink); }
+nav button.active { background: var(--accent); color: var(--on-accent); }
 .nav-icon { font-size: 16px; width: 18px; text-align: center; display: inline-flex; align-items: center; justify-content: center; flex: 0 0 18px; }
 .nav-icon svg { width: 17px; height: 17px; display: block; }
 .sidebar-bottom { margin-top: auto; }
@@ -63,8 +166,8 @@ nav button.active { background: var(--accent); color: var(--ink); }
   padding-top: 14px; display: flex; justify-content: space-between; align-items: baseline;
   padding-left: 10px; padding-right: 10px;
 }
-.sidebar-foot strong { font-size: 13px; font-weight: 600; color: var(--surface); }
-.sidebar-foot span { font: 500 10px 'IBM Plex Mono', monospace; letter-spacing: 0.1em; color: #a9a79f; }
+.sidebar-foot strong { font-size: 13px; font-weight: 600; color: var(--sidebar-fg); }
+.sidebar-foot span { font: 500 10px 'IBM Plex Mono', monospace; letter-spacing: 0.1em; color: var(--muted-gray); }
 
 /* ---------- topbar ---------- */
 main { display: flex; flex-direction: column; min-width: 0; }
@@ -89,7 +192,7 @@ main { display: flex; flex-direction: column; min-width: 0; }
 .icon-button:hover { background: var(--surface-muted); }
 .avatar-button {
   width: 40px; height: 40px; border: 2px solid var(--ink); border-radius: 50%;
-  background: var(--accent); color: var(--ink); cursor: pointer;
+  background: var(--accent); color: var(--on-accent); cursor: pointer;
   display: grid; place-items: center; font-size: 15px; font-weight: 800; padding: 0;
 }
 .avatar-button:hover { background: var(--accent-hover); }
@@ -102,7 +205,7 @@ h1 { font-size: 30px; font-weight: 800; letter-spacing: -0.5px; margin: 0; }
 .page-heading p { color: var(--ink-muted); font-size: 13px; margin: 6px 0 0; }
 .heading-actions { display: flex; align-items: center; gap: 12px; flex: 0 0 auto; }
 .ds-tag {
-  display: inline-block; background: var(--accent); color: var(--ink);
+  display: inline-block; background: var(--accent); color: var(--on-accent);
   border: 1.5px solid var(--ink); border-radius: 2px;
   font: 600 11px 'IBM Plex Mono', monospace; letter-spacing: 0.08em;
   padding: 4px 8px; white-space: nowrap;
@@ -112,15 +215,15 @@ h1 { font-size: 30px; font-weight: 800; letter-spacing: -0.5px; margin: 0; }
 .btn-primary, .btn-secondary {
   height: 48px; padding: 0 20px; border: 2px solid var(--ink); border-radius: 2px;
   font-size: 14px; font-weight: 600; cursor: pointer; white-space: nowrap;
-  box-shadow: 4px 4px 0 var(--ink);
+  box-shadow: 4px 4px 0 var(--shadow);
   transition: transform 120ms ease, box-shadow 120ms ease, background 120ms ease;
 }
-.btn-primary { background: var(--accent); color: var(--ink); }
+.btn-primary { background: var(--accent); color: var(--on-accent); }
 .btn-primary:hover { background: var(--accent-hover); }
 .btn-secondary { background: var(--surface); color: var(--ink); }
 .btn-secondary:hover { background: var(--surface-muted); }
-.btn-primary:active, .btn-secondary:active { transform: translate(2px, 2px); box-shadow: 2px 2px 0 var(--ink); }
-.btn-primary:disabled, .btn-secondary:disabled { opacity: 0.55; cursor: not-allowed; transform: none; box-shadow: 4px 4px 0 var(--ink); }
+.btn-primary:active, .btn-secondary:active { transform: translate(2px, 2px); box-shadow: 2px 2px 0 var(--shadow); }
+.btn-primary:disabled, .btn-secondary:disabled { opacity: 0.55; cursor: not-allowed; transform: none; box-shadow: 4px 4px 0 var(--shadow); }
 .btn-small {
   height: 30px; padding: 0 12px; border: 1.5px solid var(--ink); border-radius: 2px;
   background: var(--surface); color: var(--ink);
@@ -147,11 +250,11 @@ h1 { font-size: 30px; font-weight: 800; letter-spacing: -0.5px; margin: 0; }
 .banner strong { font-size: 14px; font-weight: 700; display: block; }
 .banner span { font-size: 13px; color: var(--ink-muted); display: block; margin-top: 2px; line-height: 1.5; }
 .banner-actions { display: flex; gap: 12px; flex: 0 0 auto; }
-.banner-connected { border-left-color: var(--success); background: #e9f4ec; }
+.banner-connected { border-left-color: var(--success); background: var(--banner-ok-bg); }
 .banner-disconnected { border-left-color: var(--accent); }
-.banner-error { border-left-color: var(--danger); background: #fdf1f0; }
+.banner-error { border-left-color: var(--danger); background: var(--banner-error-bg); }
 .banner-error span { color: var(--danger); }
-.banner-notice { border-left-color: var(--success); background: #e9f4ec; }
+.banner-notice { border-left-color: var(--success); background: var(--banner-ok-bg); }
 .banner-notice span { color: var(--ink); }
 .note-panel {
   border: 2px solid var(--ink); border-radius: 4px; border-left-width: 4px;
@@ -221,7 +324,7 @@ h1 { font-size: 30px; font-weight: 800; letter-spacing: -0.5px; margin: 0; }
   width: 28px; height: 28px; flex: 0 0 28px; border: 2px solid var(--ink); border-radius: 50%;
   display: grid; place-items: center; font-size: 12px; font-weight: 700; background: var(--surface);
 }
-.step-circle.done { background: var(--accent); }
+.step-circle.done { background: var(--accent); color: var(--on-accent); }
 .step-body { min-width: 0; flex: 1; }
 .step-body strong { display: block; font-size: 14px; font-weight: 700; }
 .step-body small { display: block; font-size: 12px; color: var(--ink-muted); margin-top: 2px; }
@@ -259,7 +362,7 @@ h1 { font-size: 30px; font-weight: 800; letter-spacing: -0.5px; margin: 0; }
 .status-cell { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; }
 .dot { width: 9px; height: 9px; border-radius: 50%; border: 1.5px solid var(--ink); display: inline-block; flex: 0 0 9px; }
 .dot.green { background: var(--success); }
-.dot.gray { background: #a9a79f; }
+.dot.gray { background: var(--muted-gray); }
 .dot.amber { background: var(--warning); }
 .dot.red { background: var(--danger); }
 .pagination { display: flex; justify-content: space-between; align-items: center; margin: 4px 0 16px; }
@@ -278,7 +381,7 @@ h1 { font-size: 30px; font-weight: 800; letter-spacing: -0.5px; margin: 0; }
   height: 40px; padding: 0 16px; border: 2px solid var(--ink); border-radius: 2px;
   background: var(--surface); color: var(--ink); font-size: 13px; font-weight: 600; cursor: pointer;
 }
-.seg.active { background: var(--accent); }
+.seg.active { background: var(--accent); color: var(--on-accent); }
 .search-input {
   flex: 0 1 320px; min-width: 220px; height: 40px; border: 2px solid var(--ink); border-radius: 2px;
   background: var(--surface); padding: 0 12px; font-size: 13px; color: var(--ink);
@@ -360,7 +463,7 @@ h1 { font-size: 30px; font-weight: 800; letter-spacing: -0.5px; margin: 0; }
   border: 0; background: transparent; text-align: left; padding: 10px 12px; border-radius: 2px;
   font-size: 13px; font-weight: 600; color: var(--ink-muted); cursor: pointer;
 }
-.settings-nav button.active { background: var(--accent); color: var(--ink); }
+.settings-nav button.active { background: var(--accent); color: var(--on-accent); }
 .settings-cards { display: grid; gap: 16px; }
 .kv-row { display: flex; gap: 16px; padding: 8px 0; border-bottom: 1px solid var(--row-line); font-size: 13px; align-items: baseline; }
 .kv-row:last-child { border-bottom: 0; }

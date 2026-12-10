@@ -3,8 +3,25 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#f4f4f1" />
+    <meta name="theme-color" content="#f3f0e8" />
     <title>Universal Herd</title>
+    <!-- Theme before first paint: read the stored choice and set
+         data-theme before the stylesheet applies, so the app never
+         flashes the wrong theme on launch. The app reads the same
+         key (herd-theme) and keeps it in sync. -->
+    <script>
+      (function () {
+        try {
+          var stored = localStorage.getItem('herd-theme');
+          var dark = stored === 'dark' || (stored !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+          if (stored === 'dark' || stored === 'light') {
+            document.documentElement.setAttribute('data-theme', stored);
+          }
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', dark ? '#1b1917' : '#f3f0e8');
+        } catch (e) { /* storage unavailable: stay on the default */ }
+      })();
+    </script>
   </head>
   <body>
     <div id="app"></div>
