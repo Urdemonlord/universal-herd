@@ -65,6 +65,55 @@ pub async fn list_runtimes() -> Result<Value, String> {
     client::call("runtimes.list", json!({})).await.map_err(err_string)
 }
 
+// Runtime pin UI (v0.4.0, Q23-Q27): four one-line wrappers over the
+// daemon RPC that already exists. No new daemon method, no protocol
+// change: the desktop and the CLI read and write the same pins in
+// `state.db`.
+#[tauri::command]
+pub async fn set_runtime(
+    path: String,
+    runtime: String,
+    version: Option<String>,
+) -> Result<Value, String> {
+    let absolute = canonical_dir(&path)?;
+    // A null `version` pins the runtime without a version (the
+    // daemon's `optional_version_param` treats null like a missing
+    // key), so the plain object is enough here.
+    client::call(
+        "projects.set_runtime",
+        json!({"path": absolute, "runtime": runtime, "version": version}),
+    )
+    .await
+    .map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn clear_runtime(path: String) -> Result<Value, String> {
+    // No canonical_dir: clearing must also work after the directory
+    // was deleted (the daemon resolves the stored path without
+    // requiring it to exist).
+    client::call("projects.clear_runtime", json!({"path": path})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn runtimes_use(runtime: String, version: Option<String>) -> Result<Value, String> {
+    // A null `version` clears the global default for this runtime.
+    // No UI control calls this yet (defaults are display-only in
+    // this PR); the command exists so the Runtimes tab can set a
+    // default without a new RPC later.
+    client::call("runtimes.use", json!({"runtime": runtime, "version": version}))
+        .await
+        .map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn runtimes_which(path: String, runtime: String) -> Result<Value, String> {
+    let absolute = canonical_dir(&path)?;
+    client::call("runtimes.which", json!({"path": absolute, "runtime": runtime}))
+        .await
+        .map_err(err_string)
+}
+
 #[tauri::command]
 pub async fn list_services() -> Result<Value, String> {
     client::call("services.list", json!({})).await.map_err(err_string)

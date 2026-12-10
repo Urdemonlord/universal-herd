@@ -4,6 +4,7 @@
   import { openUrl } from '@tauri-apps/plugin-opener';
   import { onMount, tick } from 'svelte';
   import { LOGOS } from './logos';
+  import { installedRuntimeOptions, isDefault, pinLabel, pinnedByCount } from './pin';
 
   interface Project {
     name: string;
@@ -12,7 +13,14 @@
     manifest: string;
     domain: string | null;
     source: string;
-    runtime: { runtime: string; version: string } | null;
+    // The daemon sends `version: null` for a pin without a
+    // version (use the global default); the old `string` type
+    // printed it as `php null`. Fixed by the pin UI (v0.4.0).
+    runtime: { runtime: string; version: string | null } | null;
+    // `serving` is derived from running services (`projects.list`,
+    // design section 5.2): null when the project is not served.
+    // Optional: an older daemon sends no field at all.
+    serving?: { port: number } | null;
   }
   interface Runtime {
     name: string;
@@ -316,6 +324,24 @@
   let busy = $state('');
   let projects = $state<Project[]>([]);
   let runtimes = $state<Runtime[]>([]);
+  // Runtime pin UI (v0.4.0, Q23-Q27): the global default per
+  // runtime, straight from `runtimes.list` (`defaults` maps runtime
+  // name to version). A runtime with no entry has no global default.
+  let runtimeDefaults = $state<Record<string, string>>({});
+  // Path of the project whose pin editor is open in the Projects
+  // table; null means no editor is open. One editor at a time, so
+  // the draft runtime/version below is shared state.
+  let pinEditPath = $state<string | null>(null);
+  let pinEditRuntime = $state('');
+  let pinEditVersion = $state('');
+  // Resolved binary for the pin being edited, from `runtimes.which`
+  // (read-only): shown under the editor when the daemon answers.
+  // Null while loading or when the resolve failed.
+  let pinEditResolved = $state<{ binary: string; version: string; via: string } | null>(null);
+  // Projects whose pin changed while they were serving: the new pin
+  // applies on the next serve, not the running one (Q25). Cleared
+  // for a project once it stops serving.
+  let pinAppliesNextServe = $state<Record<string, boolean>>({});
   let services = $state<Service[]>([]);
   // Selected service for the log panel below the Services table:
   // null means no panel is shown.
@@ -642,6 +668,7 @@
     listErrors = {};
     projects = [];
     runtimes = [];
+    runtimeDefaults = {};
     services = [];
     domains = [];
     dnsStatus = null;
@@ -692,7 +719,7 @@
   async function loadLists(gen: number) {
     const [p, r, s, d, dns, px, rt] = await Promise.all([
       loadList<{ projects: Project[]; parked_paths?: string[] }>('list_projects'),
-      loadList<{ runtimes: Runtime[] }>('list_runtimes'),
+      loadList<{ runtimes: Runtime[]; defaults?: Record<string, string> }>('list_runtimes'),
       loadList<{ services: Service[] }>('list_services'),
       loadList<{ domains: Domain[] }>('list_domains'),
       loadList<DnsStatus>('dns_status'),
@@ -707,9 +734,17 @@
         parkedRoots = p.value.parked_paths;
         hasParkedPaths = true;
       }
+      // A project that stopped serving no longer needs the
+      // "applies on next serve" note (pin UI, Q25).
+      const stillServing = new Set(projects.filter((p) => p.serving).map((p) => p.path));
+      pinAppliesNextServe = Object.fromEntries(
+        Object.entries(pinAppliesNextServe).filter(([path]) => stillServing.has(path)),
+      );
     } else next.projects = p.error;
-    if (r.ok) runtimes = r.value.runtimes;
-    else next.runtimes = r.error;
+    if (r.ok) {
+      runtimes = r.value.runtimes;
+      runtimeDefaults = r.value.defaults ?? {};
+    } else next.runtimes = r.error;
     if (s.ok) services = s.value.services;
     else next.services = s.error;
     if (d.ok) domains = d.value.domains;
@@ -852,6 +887,100 @@
       notice = 'Project linked.';
       if (linkPath === submittedPath) linkPath = '';
       if (linkDomain === submittedDomain) linkDomain = '';
+      await refreshLists();
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  // Runtime pin UI (v0.4.0, Q23-Q27). One editor at a time, in the
+  // Projects row itself; the pin lives in the daemon (`state.db`),
+  // so the CLI and the desktop read and write the same pin.
+  function openPinEditor(p: Project) {
+    pinEditPath = p.path;
+    pinEditResolved = null;
+    const options = installedRuntimeOptions(runtimes);
+    pinEditRuntime = p.runtime?.runtime ?? options[0]?.name ?? '';
+    pinEditVersion = p.runtime?.version ?? '';
+    void loadPinResolve(p);
+  }
+
+  function closePinEditor() {
+    pinEditPath = null;
+    pinEditResolved = null;
+  }
+
+  // Show what the project's current pin resolves to. A failed
+  // resolve is not an error here: the editor still works, it just
+  // shows no resolved binary.
+  async function loadPinResolve(p: Project) {
+    try {
+      const runtime = pinEditRuntime || p.runtime?.runtime;
+      if (!runtime) return;
+      const res = await invoke<{ binary: string; version: string; via: string }>('runtimes_which', {
+        path: p.path,
+        runtime,
+      });
+      if (pinEditPath === p.path) pinEditResolved = res;
+    } catch {
+      if (pinEditPath === p.path) pinEditResolved = null;
+    }
+  }
+
+  async function doSetRuntime(p: Project) {
+    if (busy) return;
+    busy = `pin-${p.path}`;
+    error = '';
+    notice = '';
+    const wasServing = !!p.serving;
+    const runtime = pinEditRuntime;
+    // An empty version means "pin without a version": the daemon
+    // treats a null version as the global default for this runtime.
+    const version = pinEditVersion === '' ? null : pinEditVersion;
+    try {
+      await invoke('set_runtime', { path: p.path, runtime, version });
+      let msg = `Runtime pinned to ${version ? `${runtime} ${version}` : `${runtime} · default`}.`;
+      if (wasServing) {
+        pinAppliesNextServe = { ...pinAppliesNextServe, [p.path]: true };
+        msg += ' Applies on next serve.';
+      }
+      closePinEditor();
+      await refreshLists();
+      // Show the binary the new pin resolves to (read-only, best
+      // effort: a failed resolve must not turn a successful pin
+      // into an error).
+      try {
+        const res = await invoke<{ binary: string; version: string; via: string }>('runtimes_which', {
+          path: p.path,
+          runtime,
+        });
+        notice = `${msg} Resolves to ${res.binary}.`;
+      } catch {
+        notice = msg;
+      }
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function doClearRuntime(p: Project) {
+    if (busy) return;
+    busy = `unpin-${p.path}`;
+    error = '';
+    notice = '';
+    const wasServing = !!p.serving;
+    try {
+      await invoke('clear_runtime', { path: p.path });
+      let msg = 'Runtime pin removed.';
+      if (wasServing) {
+        pinAppliesNextServe = { ...pinAppliesNextServe, [p.path]: true };
+        msg += ' Applies on next serve.';
+      }
+      notice = msg;
       await refreshLists();
     } catch (e) {
       error = fail(e);
@@ -1982,7 +2111,50 @@
                   <tr>
                     <td><strong>{p.name}</strong></td>
                     <td><span class="kind-tag">{p.kind}</span></td>
-                    <td>{p.runtime ? `${p.runtime.runtime} ${p.runtime.version}` : 'Not pinned'}</td>
+                    <td>
+                      {#if pinEditPath === p.path}
+                        {@const options = installedRuntimeOptions(runtimes)}
+                        <div class="pin-editor">
+                          <select
+                            bind:value={pinEditRuntime}
+                            onchange={() => {
+                              pinEditVersion = '';
+                            }}
+                            aria-label="Runtime to pin"
+                          >
+                            {#each options as opt}
+                              <option value={opt.name}>{opt.name}</option>
+                            {/each}
+                          </select>
+                          <select bind:value={pinEditVersion} aria-label="Version to pin">
+                            <option value="">Default (no version)</option>
+                            {#each options.find((o) => o.name === pinEditRuntime)?.versions ?? [] as v}
+                              <option value={v}>{v}</option>
+                            {/each}
+                          </select>
+                          <button class="btn-small" onclick={() => doSetRuntime(p)} disabled={!!busy || !pinEditRuntime}
+                            >Pin</button
+                          >
+                          <button class="btn-small" onclick={closePinEditor} disabled={!!busy}>Cancel</button>
+                          {#if pinEditResolved}
+                            <small class="pin-resolved"
+                              >Resolves to {pinEditResolved.binary} ({pinEditResolved.version}, {pinEditResolved.via})</small
+                            >
+                          {/if}
+                        </div>
+                      {:else}
+                        <div>{pinLabel(p.runtime)}</div>
+                        {#if pinAppliesNextServe[p.path]}<small class="pin-note">Applies on next serve.</small>{/if}
+                        <div class="pin-actions">
+                          <button class="text-action" onclick={() => openPinEditor(p)} disabled={!!busy}
+                            >{p.runtime ? 'Change' : 'Pin'}</button
+                          >
+                          {#if p.runtime}<button class="text-action" onclick={() => doClearRuntime(p)} disabled={!!busy}
+                              >Unpin</button
+                            >{/if}
+                        </div>
+                      {/if}
+                    </td>
                     <td>{p.domain ?? '-'}</td>
                     <td>{p.source}</td>
                     <td class="mono-cell">{p.path}</td>
@@ -2042,11 +2214,20 @@
               <thead><tr><th>Runtime</th><th>Version</th><th>Location</th><th>Installed</th><th>Action</th></tr></thead>
               <tbody>
                 {#each runtimes as r (r.name)}
+                  {@const pinned = pinnedByCount(projects, runtimeDefaults, r.name, r.version)}
                   <tr>
                     <td><strong>{r.display}</strong></td>
-                    <td>{r.version}</td>
+                    <td
+                      >{r.version}
+                      {#if isDefault(runtimeDefaults, r.name, r.version)}<span class="kind-tag">Default</span>{/if}</td
+                    >
                     <td class="mono-cell">{r.path ?? r.binary}</td>
-                    <td><span class="status-cell"><span class="dot green"></span>Installed</span></td>
+                    <td>
+                      <span class="status-cell"><span class="dot green"></span>Installed</span>
+                      {#if pinned > 0}<small class="pin-count"
+                          >Pinned by {pinned} project{pinned === 1 ? '' : 's'}</small
+                        >{/if}
+                    </td>
                     <td>-</td>
                   </tr>
                 {/each}

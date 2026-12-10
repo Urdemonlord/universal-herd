@@ -128,7 +128,7 @@
 * { box-sizing: border-box; }
 body { margin: 0; min-width: 980px; min-height: 100vh; background: var(--canvas); }
 button { font-family: inherit; }
-input { font-family: inherit; }
+input, select { font-family: inherit; }
 /* Keyboard focus must stay visible, including across the Start/Stop
    re-render (the service button is one keyed element, so focus survives). */
 :focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
@@ -359,6 +359,17 @@ h1 { font-size: 30px; font-weight: 800; letter-spacing: -0.5px; margin: 0; }
   display: inline-block; background: var(--surface-muted); color: var(--ink);
   border-radius: 2px; padding: 3px 8px; font-size: 12px; font-weight: 600;
 }
+
+/* ---------- runtime pin (v0.4.0) ---------- */
+.pin-editor { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.pin-editor select {
+  height: 30px; border: 1.5px solid var(--ink); border-radius: 2px;
+  background: var(--surface); padding: 0 8px; font-size: 12px; color: var(--ink);
+  max-width: 150px;
+}
+.pin-actions { display: flex; gap: 12px; margin-top: 4px; }
+.pin-note, .pin-resolved, .pin-count { display: block; font-size: 12px; color: var(--ink-muted); margin-top: 4px; }
+.data-table td .kind-tag { margin-left: 8px; }
 .status-cell { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; }
 .dot { width: 9px; height: 9px; border-radius: 50%; border: 1.5px solid var(--ink); display: inline-block; flex: 0 0 9px; }
 .dot.green { background: var(--success); }
