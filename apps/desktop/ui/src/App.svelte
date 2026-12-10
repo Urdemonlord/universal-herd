@@ -1,5 +1,6 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
+  import { setTheme } from '@tauri-apps/api/app';
   import { openUrl } from '@tauri-apps/plugin-opener';
   import { onMount, tick } from 'svelte';
   import { LOGOS } from './logos';
@@ -266,6 +267,46 @@
 
   let active = $state('Overview');
   let settingsSection = $state('Daemon');
+  // Theme choice (Q18-Q22): 'system' is the default, decided by
+  // Arya 10 Des 2026. Stored in localStorage only, never in the
+  // daemon: it is a desktop preference. The inline init script in
+  // index.html reads the same key before first paint; this state
+  // keeps it in sync from then on.
+  type ThemeChoice = 'light' | 'dark' | 'system';
+  const THEME_KEY = 'herd-theme';
+  function readTheme(): ThemeChoice {
+    try {
+      const saved = localStorage.getItem(THEME_KEY);
+      if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
+    } catch { /* storage unavailable: fall through to the default */ }
+    return 'system';
+  }
+  let theme = $state<ThemeChoice>(readTheme());
+  // Apply one choice to the document, the theme-color meta, and the
+  // native title bar. In System mode no data-theme attribute is
+  // set, so the prefers-color-scheme block in style.css decides.
+  function applyTheme(choice: ThemeChoice) {
+    const root = document.documentElement;
+    const dark =
+      choice === 'dark' ||
+      (choice === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    if (choice === 'dark' || choice === 'light') root.setAttribute('data-theme', choice);
+    else root.removeAttribute('data-theme');
+    document
+      .querySelector('meta[name="theme-color"]')
+      ?.setAttribute('content', dark ? '#1b1917' : '#f3f0e8');
+    // No Tauri runtime in plain browser dev (vite dev): the call
+    // rejects there, and there is no title bar to match. In the app
+    // the permission lives in capabilities/app-theme.json.
+    setTheme(choice === 'system' ? null : choice).catch(() => {});
+  }
+  function setThemeChoice(choice: ThemeChoice) {
+    theme = choice;
+    try {
+      localStorage.setItem(THEME_KEY, choice);
+    } catch { /* storage unavailable: the choice lasts this launch */ }
+    applyTheme(choice);
+  }
   let connected = $state(false);
   let daemonProtocol = $state('');
   let starting = $state(false);
@@ -1637,7 +1678,16 @@
   }
 
   onMount(() => {
+    applyTheme(theme);
+    // In System mode the OS theme can change while the app runs:
+    // follow it without a restart. Manual Light/Dark ignore it.
+    const media = window.matchMedia('(prefers-color-scheme: dark)');
+    const onOsTheme = () => {
+      if (theme === 'system') applyTheme('system');
+    };
+    media.addEventListener('change', onOsTheme);
     refresh();
+    return () => media.removeEventListener('change', onOsTheme);
   });
 </script>
 
@@ -2459,8 +2509,19 @@
               </div>
               <div class="panel">
                 <div class="panel-head"><h3>Appearance</h3></div>
-                <div class="kv-row"><span class="kv-key">Theme</span><span class="kv-val">Light</span></div>
-                <p class="panel-sub" style="margin-top: 10px; margin-bottom: 0;">Dark and System themes are not designed yet.</p>
+                <div class="kv-row">
+                  <span class="kv-key">Theme</span>
+                  <span style="display: flex; gap: 8px;">
+                    {#each ['Light', 'Dark', 'System'] as choice}
+                      <button
+                        class="seg"
+                        class:active={theme === choice.toLowerCase()}
+                        onclick={() => setThemeChoice(choice.toLowerCase() as ThemeChoice)}
+                      >{choice}</button>
+                    {/each}
+                  </span>
+                </div>
+                <p class="panel-sub" style="margin-top: 10px; margin-bottom: 0;">System follows the OS theme. The choice is stored in this app only.</p>
               </div>
             {:else if settingsSection === 'DNS & Proxy'}
               <div class="panel">

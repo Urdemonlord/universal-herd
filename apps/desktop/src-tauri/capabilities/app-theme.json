@@ -1,0 +1,1 @@
+{"description":"Let the desktop UI match the native title bar to the chosen theme (Appearance setting).","identifier":"app-theme","permissions":["core:app:allow-set-app-theme"],"windows":["main"]}
