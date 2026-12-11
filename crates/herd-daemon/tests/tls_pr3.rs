@@ -310,7 +310,7 @@ async fn tls_terminates_and_trust_reports() {
     let mut client = Client::connect(port).await;
 
     let status = client.ok("system.status", json!({})).await;
-    assert_eq!(status["protocol"], "1.15");
+    assert_eq!(status["protocol"], "1.16");
 
     // Trust with no CA yet: install refuses before touching the
     // system store. Uninstall is NOT called here: on Linux it

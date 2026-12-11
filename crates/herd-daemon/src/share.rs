@@ -35,6 +35,52 @@
 //! with 403), the time until the URL appears, Host routing
 //! against the real proxy, an HTTPS site, the `--allowed-mail`
 //! PIN flow, and Vite HMR through the tunnel.
+//!
+//! The second provider is Expose (design section 4.2, Q7):
+//! the pinned PHAR client 3.2.4 run with the resolved PHP
+//! (>= 8.2, the client's composer requirement). Facts verified
+//! against the 3.2.4 source and the real PHAR in the sandbox
+//! (11 Dec 2026):
+//!
+//! - `expose token <TOKEN>` stores the token in
+//!   `~/.expose/config.php`; the config loader
+//!   (`app/Support/ExposeConfig.php`) reads, in order, the
+//!   `EXPOSE_CONFIG_FILE` env var, then `.expose.php` in the
+//!   current directory, then `~/.expose/config.php`. Herd
+//!   isolates its config by running the PHAR with workdir
+//!   `<config>/expose/` and a generated `.expose.php` there
+//!   (mode 0600), so the token never rides in argv and the
+//!   operator's own `~/.expose` is never touched.
+//! - With no token the client starts a browser login flow
+//!   and polls for minutes (`ensureExposeSetup` ->
+//!   `triggerLogin`, proven live in the sandbox: banner,
+//!   "Opening your browser to login...", then a hang). The
+//!   handler therefore refuses an expose start without a
+//!   stored token before spawning anything.
+//! - `expose share http(s)://<site>` is the target shape; the
+//!   client resolves the site through DNS at 127.0.0.1
+//!   (`expose.dns` config default) and connects to the local
+//!   proxy with the site as Host, TLS verification off, so a
+//!   secured site works with Herd's self-signed CA. The
+//!   default subdomain requested is the site slug; the server
+//!   assigns the real one and the client prints a connection
+//!   table with `Public URL` and `Dashboard` rows
+//!   (`app/Client.php`, `CliLogger::renderConnectionTable`).
+//! - The dashboard binds the first free port from 4040
+//!   (`Factory::detectNextAvailablePort`); the printed
+//!   `Dashboard` row carries the real port.
+//! - A free (Hobby) token's own setup sets
+//!   `default_server` to `free` (the EU free server, resolved
+//!   through `https://expose.dev/api/servers`); the generated
+//!   Herd config does the same, and a Pro operator passes
+//!   `server` explicitly. Basic auth is enforced client-side
+//!   (`CheckBasicAuthentication` modifier); whether the
+//!   server also gates it by plan is NOT verified (no live
+//!   token in the sandbox).
+//! - The PHAR also needs the `dom` and `pdo_sqlite` PHP
+//!   extensions at runtime (proven in the sandbox: missing
+//!   `DOMDocument`, then missing sqlite driver), although its
+//!   composer.json only declares `ext-json`.
 
 use crate::install::{
     HttpClient, MAX_EXTRACT_ENTRIES, MAX_EXTRACTED_BYTES, extract_tar_gz_with_limits,
@@ -72,6 +118,26 @@ const SHARE_URL_POLL: Duration = Duration::from_millis(250);
 /// never fit). `--no-autoupdate` keeps the tunnel from
 /// restarting itself with an unpinned version.
 const CLOUDFLARED_GRACE_PERIOD: &str = "1s";
+
+/// Pinned Expose client release. The PHAR lives in the repo at
+/// `builds/expose` (no release assets, no publisher checksum),
+/// so the pin is the tag in the download URL plus the SHA-256
+/// below, computed 11 Dec 2026 from the tag tarball and
+/// confirmed byte-identical against the raw download. The
+/// client needs PHP ^8.2 (its composer.json).
+pub const EXPOSE_VERSION: &str = "3.2.4";
+pub const EXPOSE_PHAR_SHA256: &str =
+    "ddcb38896d911c0e246ad90902ae677cfcf1edf80555b659f3d1d3fe9e4addde";
+/// Only `raw.githubusercontent.com` is ever fetched for the
+/// PHAR (design section 1.5: HTTPS + only hosts in code).
+const EXPOSE_DOWNLOAD_URL: &str =
+    "https://raw.githubusercontent.com/exposedev/expose/3.2.4/builds/expose";
+/// Whole-download deadline (the PHAR is 18 MB).
+const EXPOSE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+/// Largest PHAR accepted (the real one is 18 MB).
+const EXPOSE_MAX_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
+/// Oldest PHP the Expose client runs on (composer `^8.2`).
+pub const EXPOSE_MIN_PHP: (u64, u64, u64) = (8, 2, 0);
 
 /// Base of the pinned release download. Only `github.com` is
 /// ever fetched (design §1.5: HTTPS + only hosts written in code).
@@ -379,6 +445,221 @@ pub fn ensure_cloudflared(
     install_cloudflared(config_dir, client)
 }
 
+/// `<config>/expose`: the managed PHAR and the generated
+/// `.expose.php` live here. It is also the supervisor workdir
+/// for expose tunnels, which is how the client finds the
+/// isolated config (`.expose.php` in the current directory
+/// wins over `~/.expose/config.php`).
+pub fn expose_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join("expose")
+}
+
+/// Absolute path of the daemon-managed Expose PHAR.
+pub fn expose_phar_path(config_dir: &Path) -> PathBuf {
+    expose_dir(config_dir).join("expose.phar")
+}
+
+/// Absolute path of the stored Expose token (mode 0600, the
+/// `daemon.token` pattern, Q11). The token is never written
+/// to `state.db` and never logged.
+pub fn expose_token_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("expose-token")
+}
+
+/// The generated client config the PHAR reads from its
+/// workdir. It carries the token, so it is mode 0600 too.
+pub fn expose_local_config_path(config_dir: &Path) -> PathBuf {
+    expose_dir(config_dir).join(".expose.php")
+}
+
+/// Find an `expose` binary on PATH, if the operator installed
+/// one (Composer global, a manual PHAR). Windows also tries
+/// the `.exe` spelling, like cloudflared detection.
+pub fn detect_system_expose() -> Option<PathBuf> {
+    // Through `runtimes::resolve_command`, not the raw PATH:
+    // same result in production, and tests can prepend a fake
+    // bin dir without mutating the process environment. The
+    // executable bit is checked here: `find_program` only
+    // proves a file exists, and a non-executable `expose` on
+    // PATH must not count as installed.
+    let found = crate::runtimes::resolve_command("expose").or_else(|| {
+        if cfg!(windows) { crate::runtimes::resolve_command("expose.exe") } else { None }
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let executable = fs::metadata(&found)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0);
+        if !executable {
+            return None;
+        }
+    }
+    Some(found)
+}
+
+/// Whether a managed PHAR is in place. `share.status` reports
+/// the pinned version only when the file still hashes to the
+/// pin: the managed PHAR is verified at download, so a match
+/// proves the version without running PHP, and a replaced
+/// file reports no version instead of a false one.
+pub fn managed_expose_version(config_dir: &Path) -> Option<String> {
+    let phar = expose_phar_path(config_dir);
+    if !phar.is_file() {
+        return None;
+    }
+    verify_file_sha256(&phar, EXPOSE_PHAR_SHA256).ok()?;
+    Some(EXPOSE_VERSION.to_string())
+}
+
+/// How an expose tunnel is launched: the managed PHAR run
+/// with the resolved PHP, or a system `expose` binary run
+/// directly (its shebang finds PHP).
+#[derive(Debug, Clone)]
+pub enum ExposeBinary {
+    ManagedPhar(PathBuf),
+    System(PathBuf),
+}
+
+/// Install the Expose client: the daemon-managed PHAR when
+/// one is in place, else a system `expose` on PATH, otherwise
+/// download the pinned PHAR, verify its SHA-256, and move it
+/// into place. Same preference order as cloudflared.
+/// Blocking: call from `spawn_blocking`.
+pub fn install_expose(config_dir: &Path, client: &dyn HttpClient) -> Result<ExposeBinary, String> {
+    // The service definition points the supervisor workdir at
+    // this dir, and the generated `.expose.php` lives here:
+    // create it for every source, not only for a download.
+    let dir = expose_dir(config_dir);
+    fs::create_dir_all(&dir)
+        .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    let managed = expose_phar_path(config_dir);
+    if managed.is_file() && verify_file_sha256(&managed, EXPOSE_PHAR_SHA256).is_ok() {
+        return Ok(ExposeBinary::ManagedPhar(managed));
+    }
+    // A managed PHAR that no longer hashes to the pin is
+    // corrupted or replaced: never run it. It also keeps the
+    // managed preference, so the fix is a fresh pinned
+    // download below, not a silent switch to a system binary.
+    if !managed.is_file()
+        && let Some(system) = detect_system_expose()
+    {
+        return Ok(ExposeBinary::System(system));
+    }
+    let download_path = dir.join(format!(".expose-download-{}", unique_suffix()));
+    if let Err(error) = client.fetch_file(
+        EXPOSE_DOWNLOAD_URL,
+        &download_path,
+        EXPOSE_MAX_DOWNLOAD_BYTES,
+        EXPOSE_DOWNLOAD_TIMEOUT,
+    ) {
+        let _ = fs::remove_file(&download_path);
+        return Err(error);
+    }
+    if let Err(error) = verify_file_sha256(&download_path, EXPOSE_PHAR_SHA256) {
+        let _ = fs::remove_file(&download_path);
+        return Err(error);
+    }
+    let _ = fs::remove_file(&managed);
+    if let Err(error) = fs::rename(&download_path, &managed) {
+        let _ = fs::remove_file(&download_path);
+        return Err(format!(
+            "cannot move {} into {}: {error}",
+            download_path.display(),
+            managed.display()
+        ));
+    }
+    Ok(ExposeBinary::ManagedPhar(managed))
+}
+
+/// Write a secret file with mode 0600 on Unix (the certs
+/// `chmod_0600` pattern), via a temp file in the same
+/// directory plus rename, so a crash never leaves a
+/// half-written token and the final file is never briefly
+/// world-readable. Windows has no std chmod; the file still
+/// lives under the config dir.
+fn write_secret_file(path: &Path, contents: &str) -> Result<(), String> {
+    let dir = path.parent().ok_or_else(|| format!("{} has no parent directory", path.display()))?;
+    fs::create_dir_all(dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    let temp = dir.join(format!(".secret-{}", unique_suffix()));
+    // Create the temp file mode 0600 from the first byte on
+    // Unix: writing first and chmodding after would leave the
+    // token briefly world-readable.
+    let write_result = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp)?;
+        file.write_all(contents.as_bytes())
+    })();
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("cannot write {}: {error}", temp.display()));
+    }
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("cannot move {} into {}: {error}", temp.display(), path.display()));
+    }
+    Ok(())
+}
+
+/// The stored Expose token, if one is set. An absent, empty,
+/// or whitespace-only file means no token.
+pub fn read_expose_token(config_dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(expose_token_path(config_dir)).ok()?;
+    let token = text.trim();
+    if token.is_empty() { None } else { Some(token.to_string()) }
+}
+
+/// Escape a token for a single-quoted PHP string literal.
+fn php_single_quoted(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+/// Regenerate `<config>/expose/.expose.php` from the stored
+/// token. The client merges this over its built-in config:
+/// `auth_token` is the credential, and `default_server` is
+/// `free` because that is what the client's own setup writes
+/// for a free token (the EU free server); a Pro operator
+/// passes `server` per share. Called on every token change
+/// and every expose start, so a hand-deleted file heals.
+pub fn write_expose_local_config(config_dir: &Path) -> Result<(), String> {
+    let token =
+        read_expose_token(config_dir).ok_or_else(|| "no Expose token is stored".to_string())?;
+    let contents = format!(
+        "<?php\n\n// Generated by Herd from the stored Expose token. Do not edit.\nreturn [\n    'auth_token' => '{}',\n    'default_server' => 'free',\n];\n",
+        php_single_quoted(&token)
+    );
+    write_secret_file(&expose_local_config_path(config_dir), &contents)
+}
+
+/// Store the Expose token (mode 0600) and regenerate the
+/// client config from it. The token itself is never returned
+/// or logged by any caller.
+pub fn store_expose_token(config_dir: &Path, token: &str) -> Result<(), String> {
+    write_secret_file(&expose_token_path(config_dir), &format!("{token}\n"))?;
+    write_expose_local_config(config_dir)
+}
+
+/// Remove the stored token and the generated client config.
+/// Absent files are fine: clearing is idempotent.
+pub fn clear_expose_token(config_dir: &Path) -> Result<(), String> {
+    for path in [expose_token_path(config_dir), expose_local_config_path(config_dir)] {
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!("cannot remove {}: {error}", path.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A site name must be a domain the daemon knows (checked by
 /// the handler against `known_domains_in`); this is only the
 /// shape check, run before that lookup: lowercase letters,
@@ -438,6 +719,73 @@ pub fn validate_allowed_mail(entry: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// One Expose label param (`subdomain` or `server`): a single
+/// DNS-style label, lowercase letters, digits and dashes, no
+/// leading or trailing dash, at most 63 characters. Anything
+/// else is refused before it reaches the client argv.
+pub fn validate_expose_label(field: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("params.{field} must not be empty"));
+    }
+    if value.len() > 63 {
+        return Err(format!("params.{field} {value:?} is longer than 63 characters"));
+    }
+    if !value.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+        return Err(format!(
+            "params.{field} {value:?} must use only lowercase letters, digits and '-'"
+        ));
+    }
+    if value.starts_with('-') || value.ends_with('-') {
+        return Err(format!("params.{field} {value:?} must not start or end with '-'"));
+    }
+    Ok(())
+}
+
+/// The Expose `basic_auth` param: `user:pass` with both sides
+/// non-empty (the password may itself contain `:`). Control
+/// characters are refused; the value rides in the client
+/// argv, which is how the upstream CLI takes it too.
+pub fn validate_basic_auth(value: &str) -> Result<(), String> {
+    if value.chars().any(|c| c.is_control()) {
+        return Err("params.basic_auth must not contain control characters".to_string());
+    }
+    match value.split_once(':') {
+        Some((user, pass)) if !user.is_empty() && !pass.is_empty() => Ok(()),
+        _ => Err("params.basic_auth must be user:pass with both sides non-empty".to_string()),
+    }
+}
+
+/// A stored Expose token: no whitespace or control characters
+/// inside (a pasted token with a trailing newline is trimmed
+/// by the handler before this check).
+pub fn validate_expose_token(token: &str) -> Result<(), String> {
+    if token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("params.token must not contain whitespace".to_string());
+    }
+    Ok(())
+}
+
+/// Whether a resolved PHP version string (`8.3.6`, possibly
+/// with a suffix like `8.4.0-dev`) is at least `minimum`.
+/// Unparseable versions are an error, never a silent pass.
+pub fn php_version_at_least(version: &str, minimum: (u64, u64, u64)) -> Result<bool, String> {
+    let numeric: String = version.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    let numeric = numeric.trim_end_matches('.');
+    let mut parts = [0u64; 3];
+    for (index, part) in numeric.split('.').enumerate() {
+        if index >= 3 || part.is_empty() {
+            return Err(format!("version {version:?} is not a dotted PHP version"));
+        }
+        parts[index] = part
+            .parse::<u64>()
+            .map_err(|_| format!("version {version:?} is not a dotted PHP version"))?;
+    }
+    if numeric.is_empty() {
+        return Err(format!("version {version:?} is not a dotted PHP version"));
+    }
+    Ok((parts[0], parts[1], parts[2]) >= minimum)
+}
+
 /// Supervisor service name for one site. Dots are not allowed
 /// in service names (`validate_service_name` allows only
 /// `[a-z0-9-]`), so they become dashes.
@@ -460,14 +808,62 @@ pub fn service_def_host_header(def: &ServiceDef) -> Option<String> {
     None
 }
 
+/// The site a share service definition tunnels, whichever
+/// provider built it: cloudflared carries it in
+/// `--http-host-header`, expose carries it in the
+/// `share http(s)://<site>` target argument. The collision
+/// check in `share.start`/`share.stop` uses it: two domains
+/// that map to the same service name (`foo.bar.test` vs
+/// `foo-bar.test`) must not silently share one tunnel, and a
+/// definition with no readable site is not a share tunnel.
+pub fn service_def_site(def: &ServiceDef) -> Option<String> {
+    if let Some(host) = service_def_host_header(def) {
+        return Some(host);
+    }
+    let mut args = def.args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "share"
+            && let Some(target) = args.next()
+            && let Some(host) =
+                target.strip_prefix("https://").or_else(|| target.strip_prefix("http://"))
+        {
+            let host = host.split('/').next().unwrap_or("");
+            if !host.is_empty() {
+                return Some(host.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// The provider that built a share service definition, read
+/// back from its argv shape: `--http-host-header` means
+/// cloudflared, a `share http(s)://<site>` target means
+/// expose. The recovery path uses it to pick the log parser
+/// for a tunnel restarted outside `share`.
+pub fn service_def_provider(def: &ServiceDef) -> Option<&'static str> {
+    if service_def_host_header(def).is_some() {
+        return Some("cloudflared");
+    }
+    if service_def_site(def).is_some() {
+        return Some("expose");
+    }
+    None
+}
+
 /// Everything the tunnel argv needs, already validated by the
-/// handler: the site, whether it is HTTPS-secured, and the
-/// `--allowed-mail` entries (empty means no access control).
+/// handler: the site, whether it is HTTPS-secured, the
+/// cloudflared `--allowed-mail` entries (empty means no
+/// access control), and the expose-only `server` /
+/// `subdomain` / `basic_auth` options.
 #[derive(Debug, Clone)]
 pub struct ShareTarget {
     pub site: String,
     pub secured: bool,
     pub allowed_mail: Vec<String>,
+    pub server: Option<String>,
+    pub subdomain: Option<String>,
+    pub basic_auth: Option<String>,
 }
 
 /// The exact cloudflared command line (design §4.1): the local
@@ -522,6 +918,66 @@ pub fn cloudflared_service_def(
     }
 }
 
+/// The exact Expose client arguments after the binary (and
+/// after the PHAR path for the managed client): `share` the
+/// site URL itself, so the client resolves it through local
+/// DNS (127.0.0.1, where the Herd DNS forwarder answers) and
+/// connects to the local proxy with the site as Host, TLS
+/// verification off for a secured site. `--no-interaction`
+/// and `--no-ansi` keep the supervisor log plain and free of
+/// prompts. The token is not here: it rides in the generated
+/// `.expose.php` in the workdir.
+pub fn expose_args(target: &ShareTarget) -> Vec<String> {
+    let mut args = vec![
+        "share".to_string(),
+        if target.secured {
+            format!("https://{}", target.site)
+        } else {
+            format!("http://{}", target.site)
+        },
+    ];
+    if let Some(subdomain) = &target.subdomain {
+        args.push(format!("--subdomain={subdomain}"));
+    }
+    if let Some(server) = &target.server {
+        args.push(format!("--server={server}"));
+    }
+    if let Some(basic_auth) = &target.basic_auth {
+        args.push(format!("--basicAuth={basic_auth}"));
+    }
+    args.push("--no-interaction".to_string());
+    args.push("--no-ansi".to_string());
+    args
+}
+
+/// Service definition for one site's expose tunnel. `command`
+/// is the resolved PHP binary with the PHAR path as first
+/// argument (managed), or a system `expose` binary with no
+/// prefix. Workdir is `<config>/expose`, where the generated
+/// `.expose.php` carries the token. `port: None`: the
+/// dashboard port is the client's own (first free from 4040),
+/// not a Herd readiness port.
+pub fn expose_service_def(
+    command: &Path,
+    phar: Option<&Path>,
+    config_dir: &Path,
+    target: &ShareTarget,
+) -> ServiceDef {
+    let mut args = Vec::new();
+    if let Some(phar) = phar {
+        args.push(phar.to_string_lossy().into_owned());
+    }
+    args.extend(expose_args(target));
+    ServiceDef {
+        name: share_service_name(&target.site),
+        command: command.to_string_lossy().into_owned(),
+        args,
+        port: None,
+        workdir: Some(expose_dir(config_dir).to_string_lossy().into_owned()),
+        kind: Some("share".to_string()),
+    }
+}
+
 /// One live share, held in daemon memory only (Q10): a restart
 /// empties it, and no share state is ever written to `state.db`.
 #[derive(Debug, Clone, Serialize)]
@@ -534,10 +990,10 @@ pub struct ShareRecord {
 }
 
 impl ShareRecord {
-    pub fn new(site: &str, url: &str) -> Self {
+    pub fn new(site: &str, provider: &str, url: &str) -> Self {
         Self {
             site: site.to_string(),
-            provider: "cloudflared".to_string(),
+            provider: provider.to_string(),
             url: url.to_string(),
             started_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -595,6 +1051,46 @@ impl ShareProvider for CloudflaredProvider {
     }
 }
 
+/// The Expose driver: subdomain, basic auth, and Vite HMR
+/// handling are what it adds over cloudflared (design
+/// section 4.2); `--allowed-mail` is cloudflared-only.
+pub struct ExposeProvider;
+
+impl ShareProvider for ExposeProvider {
+    fn name(&self) -> &'static str {
+        "expose"
+    }
+
+    fn supports_subdomain(&self) -> bool {
+        true
+    }
+
+    fn supports_basic_auth(&self) -> bool {
+        true
+    }
+
+    fn supports_vite(&self) -> bool {
+        true
+    }
+
+    fn supports_allowed_mail(&self) -> bool {
+        false
+    }
+
+    fn tunnel_args(&self, target: &ShareTarget) -> Vec<String> {
+        expose_args(target)
+    }
+}
+
+/// The provider driver for a validated provider name.
+pub fn provider_for(name: &str) -> Option<Box<dyn ShareProvider>> {
+    match name {
+        "cloudflared" => Some(Box::new(CloudflaredProvider)),
+        "expose" => Some(Box::new(ExposeProvider)),
+        _ => None,
+    }
+}
+
 /// Parse the public URL out of supervisor log text. The
 /// quick-tunnel box prints the URL as one
 /// `https://<words>.trycloudflare.com` token on its own line
@@ -628,6 +1124,100 @@ pub fn parse_tunnel_url(log_text: &str) -> Option<String> {
     found
 }
 
+/// Strip ANSI escape sequences from one log line. The Expose
+/// client renders its connection table through Termwind,
+/// which can emit colour codes even with `--no-ansi` on some
+/// paths, and clears the terminal with `ESC c` at startup;
+/// the parsers below must not depend on either.
+fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // CSI sequence: ESC [ params final-byte. A lone
+            // two-byte escape (ESC c terminal reset, etc.)
+            // needs no skip beyond its second byte.
+            if let Some('[') = chars.next() {
+                for next in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&next) {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Parse the public URL out of an Expose supervisor log. The
+/// client prints a connection table whose `Public URL` row
+/// carries `https://<subdomain>.<server-host>` (or a custom
+/// domain); only a token on that labelled row counts, so a
+/// trycloudflare URL or the dashboard row can never
+/// false-positive here. The LAST labelled URL wins, like the
+/// cloudflared parser: the log is append-only and a restarted
+/// tunnel appends a fresh table.
+pub fn parse_expose_url(log_text: &str) -> Option<String> {
+    let mut found: Option<String> = None;
+    for line in log_text.lines() {
+        let line = strip_ansi(line);
+        let Some(rest) = line.split("Public URL").nth(1) else { continue };
+        for (index, _) in rest.match_indices("https://") {
+            let token: String = rest[index..]
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != '|')
+                .collect::<String>()
+                .trim_end_matches([')', '.', ','])
+                .to_string();
+            let host = token.strip_prefix("https://").unwrap_or("").split('/').next().unwrap_or("");
+            if host.contains('.')
+                && host.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-')
+                })
+                && !host.starts_with(['.', '-'])
+                && !host.ends_with(['.', '-'])
+            {
+                found = Some(token);
+            }
+        }
+    }
+    found
+}
+
+/// Parse the dashboard URL out of an Expose supervisor log:
+/// the connection table's `Dashboard` row carries
+/// `http://127.0.0.1:<port>` with the first free port from
+/// 4040. Last labelled row wins, same as the URL parser.
+pub fn parse_expose_dashboard(log_text: &str) -> Option<String> {
+    let mut found: Option<String> = None;
+    for line in log_text.lines() {
+        let line = strip_ansi(line);
+        let Some(rest) = line.split("Dashboard").nth(1) else { continue };
+        for (index, _) in rest.match_indices("http://127.0.0.1:") {
+            let token: String =
+                rest[index..].chars().take_while(|c| !c.is_whitespace() && *c != '|').collect();
+            let port = token.strip_prefix("http://127.0.0.1:").unwrap_or("");
+            if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+                found = Some(token);
+            }
+        }
+    }
+    found
+}
+
+/// The public URL in a tunnel log, parsed with the parser of
+/// the provider that owns the tunnel. The parsers are kept
+/// apart on purpose: a cloudflared log must not satisfy the
+/// expose parser and the other way round.
+pub fn parse_share_url(provider: &str, log_text: &str) -> Option<String> {
+    match provider {
+        "expose" => parse_expose_url(log_text),
+        _ => parse_tunnel_url(log_text),
+    }
+}
+
 /// Wait for the tunnel URL to appear in the service log (poll
 /// every 250 ms, up to `SHARE_URL_TIMEOUT`). Returns the URL, or
 /// an error naming the log when the process exits first or the
@@ -639,30 +1229,34 @@ pub fn parse_tunnel_url(log_text: &str) -> Option<String> {
 pub async fn wait_for_tunnel_url(
     supervisor: &tokio::sync::Mutex<Supervisor>,
     name: &str,
-) -> Result<String, String> {
+    provider: &str,
+) -> Result<(String, Option<String>), String> {
     let deadline = tokio::time::Instant::now() + SHARE_URL_TIMEOUT;
     loop {
-        let (url, running, log_path) = {
+        let (found, running, log_path) = {
             let mut supervisor = supervisor.lock().await;
-            let url = supervisor
-                .logs(name, 50)
-                .ok()
-                .and_then(|lines| parse_tunnel_url(&lines.join("\n")));
+            let found = supervisor.logs(name, 50).ok().and_then(|lines| {
+                let text = lines.join("\n");
+                parse_share_url(provider, &text).map(|url| (url, parse_expose_dashboard(&text)))
+            });
             let running = supervisor.is_running(name);
-            (url, running, supervisor.log_path(name))
+            (found, running, supervisor.log_path(name))
         };
-        if let Some(url) = url {
-            return Ok(url);
+        if let Some((url, dashboard)) = found {
+            // Only expose has a dashboard; never report one
+            // for cloudflared even if its log mentions the word.
+            let dashboard = if provider == "expose" { dashboard } else { None };
+            return Ok((url, dashboard));
         }
         if !running {
             return Err(format!(
-                "cloudflared exited before publishing a tunnel URL; check {}",
+                "{provider} exited before publishing a tunnel URL; check {}",
                 log_path.display()
             ));
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(format!(
-                "cloudflared did not publish a tunnel URL within {} s; check {}",
+                "{provider} did not publish a tunnel URL within {} s; check {}",
                 SHARE_URL_TIMEOUT.as_secs(),
                 log_path.display()
             ));
@@ -771,8 +1365,14 @@ mod tests {
     fn service_def_uses_the_proxy_target_and_share_kind() {
         let config = PathBuf::from("/tmp/herd-test-config");
         let binary = PathBuf::from("/tmp/herd-test-config/cloudflared/cloudflared");
-        let target =
-            ShareTarget { site: "myapp.test".to_string(), secured: false, allowed_mail: vec![] };
+        let target = ShareTarget {
+            site: "myapp.test".to_string(),
+            secured: false,
+            allowed_mail: vec![],
+            server: None,
+            subdomain: None,
+            basic_auth: None,
+        };
         let def = cloudflared_service_def(&binary, &config, &target);
         let workdir = config.join("cloudflared").to_string_lossy().into_owned();
         assert_eq!(def.name, "share-myapp-test");
@@ -799,6 +1399,9 @@ mod tests {
             site: "secure.test".to_string(),
             secured: true,
             allowed_mail: vec!["arya@example.test".to_string(), "*@example.com".to_string()],
+            server: None,
+            subdomain: None,
+            basic_auth: None,
         };
         let def = cloudflared_service_def(&binary, &config, &target);
         assert_eq!(def.name, "share-secure-test");
@@ -1006,8 +1609,262 @@ mod tests {
         assert!(!provider.supports_basic_auth());
         assert!(!provider.supports_vite());
         assert!(provider.supports_allowed_mail());
-        let target =
-            ShareTarget { site: "myapp.test".to_string(), secured: false, allowed_mail: vec![] };
+        let target = ShareTarget {
+            site: "myapp.test".to_string(),
+            secured: false,
+            allowed_mail: vec![],
+            server: None,
+            subdomain: None,
+            basic_auth: None,
+        };
         assert_eq!(provider.tunnel_args(&target), cloudflared_args(&target));
+    }
+
+    #[test]
+    fn expose_provider_capabilities_and_args() {
+        let provider = ExposeProvider;
+        assert_eq!(provider.name(), "expose");
+        assert!(provider.supports_subdomain());
+        assert!(provider.supports_basic_auth());
+        assert!(provider.supports_vite());
+        assert!(!provider.supports_allowed_mail());
+        assert!(provider_for("cloudflared").is_some());
+        assert!(provider_for("expose").is_some());
+        assert!(provider_for("ngrok").is_none());
+
+        let target = ShareTarget {
+            site: "myapp.test".to_string(),
+            secured: false,
+            allowed_mail: vec![],
+            server: None,
+            subdomain: None,
+            basic_auth: None,
+        };
+        assert_eq!(
+            expose_args(&target),
+            vec![
+                "share".to_string(),
+                "http://myapp.test".to_string(),
+                "--no-interaction".to_string(),
+                "--no-ansi".to_string(),
+            ]
+        );
+        let target = ShareTarget {
+            site: "secure.test".to_string(),
+            secured: true,
+            allowed_mail: vec![],
+            server: Some("eu-1".to_string()),
+            subdomain: Some("my-app".to_string()),
+            basic_auth: Some("arya:secret".to_string()),
+        };
+        assert_eq!(
+            provider.tunnel_args(&target),
+            vec![
+                "share".to_string(),
+                "https://secure.test".to_string(),
+                "--subdomain=my-app".to_string(),
+                "--server=eu-1".to_string(),
+                "--basicAuth=arya:secret".to_string(),
+                "--no-interaction".to_string(),
+                "--no-ansi".to_string(),
+            ]
+        );
+        // The token never rides in argv.
+        assert!(!expose_args(&target).iter().any(|arg| arg.contains("--auth=")));
+    }
+
+    #[test]
+    fn expose_service_def_uses_php_phar_and_isolated_workdir() {
+        let config = PathBuf::from("/tmp/herd-test-config");
+        let php = PathBuf::from("/usr/bin/php");
+        let phar = expose_phar_path(&config);
+        let target = ShareTarget {
+            site: "myapp.test".to_string(),
+            secured: false,
+            allowed_mail: vec![],
+            server: None,
+            subdomain: None,
+            basic_auth: None,
+        };
+        let def = expose_service_def(&php, Some(&phar), &config, &target);
+        assert_eq!(def.name, "share-myapp-test");
+        assert_eq!(def.command, "/usr/bin/php");
+        assert_eq!(def.args[0], phar.to_string_lossy());
+        assert_eq!(def.args[1], "share");
+        assert_eq!(def.args[2], "http://myapp.test");
+        assert_eq!(def.workdir.as_deref(), Some(expose_dir(&config).to_string_lossy().as_ref()));
+        assert_eq!(def.kind.as_deref(), Some("share"));
+        assert_eq!(service_def_site(&def).as_deref(), Some("myapp.test"));
+        assert_eq!(service_def_provider(&def), Some("expose"));
+
+        // A system expose binary carries no PHAR prefix.
+        let system = PathBuf::from("/usr/local/bin/expose");
+        let def = expose_service_def(&system, None, &config, &target);
+        assert_eq!(def.args[0], "share");
+        assert_eq!(service_def_site(&def).as_deref(), Some("myapp.test"));
+
+        // The cloudflared shape reads back as cloudflared.
+        let def = cloudflared_service_def(&PathBuf::from("/bin/cloudflared"), &config, &target);
+        assert_eq!(service_def_site(&def).as_deref(), Some("myapp.test"));
+        assert_eq!(service_def_provider(&def), Some("cloudflared"));
+    }
+
+    #[test]
+    fn expose_url_parses_the_connection_table() {
+        // Shape from Client.php + CliLogger::renderConnectionTable:
+        // banner, then labelled rows. ANSI codes included: the
+        // parser must not depend on --no-ansi taking effect.
+        let log = "\u{1b}c  > Expose\n  Shared site               http://myapp.test\n  Dashboard                 http://127.0.0.1:4040\n  Public URL                \u{1b}[1mhttps://myapp.sharedwithexpose.com\u{1b}[22m\n";
+        assert_eq!(parse_expose_url(log).as_deref(), Some("https://myapp.sharedwithexpose.com"));
+        assert_eq!(parse_expose_dashboard(log).as_deref(), Some("http://127.0.0.1:4040"));
+        // Dashboard port is the first free from 4040, not fixed.
+        let log = "  Dashboard                 http://127.0.0.1:4043\n  Public URL                https://abc-123.sharedwithexpose.com\n";
+        assert_eq!(parse_expose_dashboard(log).as_deref(), Some("http://127.0.0.1:4043"));
+        // Last table wins: a restarted tunnel appends a new one.
+        let two = "  Public URL                https://first.sharedwithexpose.com\n  Public URL                https://second.sharedwithexpose.com\n";
+        assert_eq!(parse_expose_url(two).as_deref(), Some("https://second.sharedwithexpose.com"));
+        // No labelled row, no URL: the banner and error lines
+        // from the real no-token / fake-token sandbox runs.
+        assert_eq!(parse_expose_url("  > Expose\nCould not connect to the server.\n"), None);
+        assert_eq!(parse_expose_url(""), None);
+        // Cross-provider false positives are refused both ways.
+        let cloudflared_log = "INF |  https://quiet-marble-otter.trycloudflare.com  |\n";
+        assert_eq!(parse_expose_url(cloudflared_log), None);
+        assert_eq!(parse_share_url("expose", cloudflared_log), None);
+        let expose_log = "  Public URL                https://myapp.sharedwithexpose.com\n";
+        assert_eq!(parse_tunnel_url(expose_log), None);
+        assert_eq!(
+            parse_share_url("cloudflared", expose_log),
+            None,
+            "an expose table must not satisfy the cloudflared parser"
+        );
+        assert_eq!(
+            parse_share_url("expose", expose_log).as_deref(),
+            Some("https://myapp.sharedwithexpose.com")
+        );
+        // Trailing punctuation from surrounding prose is not
+        // part of the URL.
+        for suffix in [")", ".", ",", ")."] {
+            let log = format!("  Public URL  https://myapp.sharedwithexpose.com{suffix}\n");
+            assert_eq!(
+                parse_expose_url(&log).as_deref(),
+                Some("https://myapp.sharedwithexpose.com"),
+                "suffix {suffix:?}"
+            );
+        }
+    }
+
+    /// An HttpClient that always fails and counts fetches: the
+    /// install tests must never touch the network.
+    struct FailingClient {
+        fetches: std::sync::atomic::AtomicUsize,
+    }
+
+    impl HttpClient for FailingClient {
+        fn fetch_bytes(
+            &self,
+            _url: &str,
+            _max_bytes: u64,
+            _timeout: Duration,
+        ) -> Result<Vec<u8>, String> {
+            Err("offline in test".to_string())
+        }
+
+        fn fetch_file(
+            &self,
+            _url: &str,
+            _dest: &Path,
+            _max_bytes: u64,
+            _timeout: Duration,
+        ) -> Result<(), String> {
+            self.fetches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("offline in test".to_string())
+        }
+    }
+
+    #[test]
+    fn install_expose_never_runs_a_corrupt_managed_phar() {
+        let dir =
+            std::env::temp_dir().join(format!("herd-expose-install-test-{}", unique_suffix()));
+        let expose = expose_dir(&dir);
+        fs::create_dir_all(&expose).unwrap();
+        // A managed PHAR that does not hash to the pin.
+        fs::write(expose_phar_path(&dir), b"corrupt phar").unwrap();
+        let client = FailingClient { fetches: std::sync::atomic::AtomicUsize::new(0) };
+        let result = install_expose(&dir, &client);
+        assert!(result.is_err(), "corrupt PHAR must not be returned: {result:?}");
+        assert_eq!(
+            client.fetches.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "mismatch must attempt a fresh pinned download"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expose_param_validation() {
+        validate_expose_label("subdomain", "my-app").unwrap();
+        validate_expose_label("server", "eu-1").unwrap();
+        validate_expose_label("server", "free").unwrap();
+        for bad in ["", "-eu", "eu-", "EU-1", "eu_1", "eu.1", "eu 1", "eu/1"] {
+            assert!(validate_expose_label("server", bad).is_err(), "{bad:?} must be refused");
+        }
+        validate_basic_auth("arya:secret").unwrap();
+        validate_basic_auth("arya:p:a:ss").unwrap();
+        for bad in ["", "arya", ":secret", "arya:", "arya:sec\nret"] {
+            assert!(validate_basic_auth(bad).is_err(), "{bad:?} must be refused");
+        }
+        validate_expose_token("abc123").unwrap();
+        assert!(validate_expose_token("abc 123").is_err());
+        assert!(validate_expose_token("abc\n123").is_err());
+    }
+
+    #[test]
+    fn php_version_gate_for_expose() {
+        assert!(php_version_at_least("8.3.6", EXPOSE_MIN_PHP).unwrap());
+        assert!(php_version_at_least("8.2.0", EXPOSE_MIN_PHP).unwrap());
+        assert!(php_version_at_least("8.4.0-dev", EXPOSE_MIN_PHP).unwrap());
+        assert!(!php_version_at_least("8.1.31", EXPOSE_MIN_PHP).unwrap());
+        assert!(!php_version_at_least("7.4.33", EXPOSE_MIN_PHP).unwrap());
+        assert!(php_version_at_least("not-a-version", EXPOSE_MIN_PHP).is_err());
+        assert!(php_version_at_least("", EXPOSE_MIN_PHP).is_err());
+    }
+
+    #[test]
+    fn expose_token_store_clear_and_local_config() {
+        let dir = std::env::temp_dir().join(format!("herd-expose-token-test-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(read_expose_token(&dir), None);
+        store_expose_token(&dir, "tok'en\\with").unwrap();
+        assert_eq!(read_expose_token(&dir).as_deref(), Some("tok'en\\with"));
+        let local = fs::read_to_string(expose_local_config_path(&dir)).unwrap();
+        assert!(local.contains("'auth_token' => 'tok\\'en\\\\with'"), "{local}");
+        assert!(local.contains("'default_server' => 'free'"), "{local}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [expose_token_path(&dir), expose_local_config_path(&dir)] {
+                let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{} must be 0600", path.display());
+            }
+        }
+        clear_expose_token(&dir).unwrap();
+        assert_eq!(read_expose_token(&dir), None);
+        assert!(!expose_token_path(&dir).exists());
+        assert!(!expose_local_config_path(&dir).exists());
+        // Clearing again is idempotent.
+        clear_expose_token(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expose_pin_is_well_formed() {
+        assert_eq!(EXPOSE_PHAR_SHA256.len(), 64);
+        assert!(EXPOSE_PHAR_SHA256.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(
+            EXPOSE_DOWNLOAD_URL.starts_with("https://raw.githubusercontent.com/exposedev/expose/")
+        );
+        assert!(EXPOSE_DOWNLOAD_URL.contains(EXPOSE_VERSION));
+        assert!(EXPOSE_DOWNLOAD_URL.ends_with("/builds/expose"));
     }
 }

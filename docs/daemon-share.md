@@ -1,14 +1,19 @@
-# Daemon share (Cloudflare Quick Tunnel, G7)
+# Daemon share (Cloudflare Quick Tunnel + Expose, G7)
 
-Dokumen ini pasangan `v0.4.0-design.md` §4 dan §6.1: Cloudflare
-Quick Tunnel sebagai cara share site lokal ke internet publik
-(satu binary `cloudflared` statis, tanpa akun, URL acak
-`trycloudflare.com`), dijalankan daemon sebagai service
-`share-<site>` per site, dibaca desktop lewat method `share.*`
-baru. Protocol: **1.14** (naik dari 1.13; method atau field baru
-wajib menaikkan versi protokol, bukan cuma versi aplikasi).
-Skema tetap 3: share hanya hidup di memori daemon, tidak ada
-tabel baru.
+Dokumen ini pasangan `v0.4.0-design.md` §4 dan §6.1: dua
+provider share site lokal ke internet publik. Cloudflare Quick
+Tunnel adalah default (satu binary `cloudflared` statis, tanpa
+akun, URL acak `trycloudflare.com`). Expose (expose.dev)
+adalah provider kedua (Q7): client PHP PHAR + token akun,
+subdomain tetap / basic auth di plan Pro; Vite HMR adalah fitur client, gerbang plan-nya belum terverifikasi. Keduanya
+dijalankan daemon sebagai service `share-<site>` per site,
+dibaca desktop lewat method `share.*`. Protocol: **1.16**
+(1.14 untuk `share.*`, 1.16 untuk provider Expose +
+`share.set_token` + bentuk `share.status` per provider;
+method atau field baru wajib menaikkan versi protokol, bukan
+cuma versi aplikasi). Skema tetap 3: share hanya hidup di
+memori daemon, tidak ada tabel baru. Token Expose adalah
+file, bukan baris database.
 
 ## Method baru
 
@@ -18,12 +23,14 @@ tabel baru.
 | `share.stop` | `site` | `{"site", "sharing": false}` |
 | `share.list` | | `{"shares": [...]}` (share yang sedang jalan, dari memori daemon) |
 | `share.url` | `site` | `{"site", "url"}` (cerminan `herd fetch-share-url`) |
-| `share.status` | | `{"provider", "installed", "version"}` (`version` null bila tidak ter-install) |
+| `share.status` | | `{"cloudflared": {"installed", "version"}, "expose": {"installed", "version", "token_set"}}` (`version` null bila tidak ter-install; status tidak mengunduh apa pun) |
+| `share.set_token` | `token` | `{"stored", "token_set"}` (token kosong menghapus; token tidak pernah dibalas) |
 
 `share.start` bersifat idempotent: site yang sudah sharing
-mengembalikan URL yang sama tanpa spawn tunnel kedua.
-`share.stop` juga idempotent: site yang tidak sharing
-mengembalikan `{"sharing": false}`.
+mengembalikan URL yang sama tanpa spawn tunnel kedua,
+provider apa pun yang diminta (record menyebut provider yang
+sedang jalan). `share.stop` juga idempotent: site yang tidak
+sharing mengembalikan `{"sharing": false}`.
 
 ## `share.start`
 
@@ -92,9 +99,11 @@ Nama service hanya boleh `[a-z0-9-]`, jadi titik di domain
 menjadi dash (`myapp.test` → `share-myapp-test`). Dua domain
 yang sama sesudah pemetaan itu (`foo.bar.test` vs
 `foo-bar.test`) ditangani: bila definisi dengan nama itu sudah
-ada, handler membaca arg `--http-host-header`-nya; bila
-domainnya sama, itu share yang sama; bila beda, -32602
-(tabrakan nama service).
+ada, handler membaca site-nya dari argv (arg
+`--http-host-header` untuk cloudflared, target
+`http(s)://<site>` untuk expose); bila domainnya sama, itu
+share yang sama; bila beda, -32602 (tabrakan nama service).
+Definisi dari provider lain diganti, bukan dipakai ulang.
 
 Share hidup di memori daemon saja (Q10): map `shares`
 (`site` → URL + waktu mulai) tidak pernah ditulis ke
@@ -116,20 +125,92 @@ untuk `share.start` berikutnya (tanpa unduh ulang).
 stop(), supports: {subdomain, basic_auth, vite} }` (desain
 §4.2). Implementasi Rust-nya tipis: trait hanya menjawab
 kapabilitas + membangun argv; lifecycle (spawn, readiness,
-stop, log) tetap milik supervisor + handler, supaya PR
-follow-up Expose hanya mengisi kapabilitas + argv-nya sendiri
-tanpa mengubah method RPC. Cloudflare mengisi `supports`
-dengan: subdomain tidak, basic auth tidak, Vite tidak,
-`--allowed-mail` ya (butuh cloudflared 2026.9.2+; pin
-2026.12.0 memenuhinya).
+stop, log) tetap milik supervisor + handler. Cloudflare
+mengisi `supports` dengan: subdomain tidak, basic auth tidak,
+Vite tidak, `--allowed-mail` ya (butuh cloudflared 2026.9.2+;
+pin 2026.12.0 memenuhinya). Expose mengisi: subdomain ya,
+basic auth ya, Vite ya, allowed-mail tidak.
 
 Param `server` / `subdomain` / `basic_auth` di `share.start`
 adalah Expose-only: untuk provider cloudflared ditolak
--32602, bukan diabaikan diam-diam. Provider selain
-`cloudflared` ditolak -32602 (`"unknown provider ..."`).
-`allowed_mail` menerima string koma-pisah atau array string;
-tiap entri harus alamat email (`user@domain`) atau wildcard
-domain (`*@example.com`).
+-32602, bukan diabaikan diam-diam. `allowed_mail` sebaliknya
+cloudflared-only: untuk provider expose ditolak -32602.
+Provider selain `cloudflared` / `expose` ditolak -32602 dan
+pesannya menyebut keduanya. Nilai `subdomain` / `server`
+harus pola label aman (huruf kecil, angka, dash, tidak diawali
+atau diakhiri dash); `basic_auth` harus `user:pass` dengan
+keduanya tidak kosong. `allowed_mail` menerima string
+koma-pisah atau array string; tiap entri harus alamat email
+(`user@domain`) atau wildcard domain (`*@example.com`).
+
+## Expose
+
+Provider Expose menjalankan client resmi Expose 3.2.4 (PHAR
+PHP, butuh PHP >= 8.2). Provision pola cloudflared: PHAR
+terkelola di `<config>/expose/expose.phar` dulu (pin versi +
+SHA-256 di kode; penerbit tidak menerbitkan checksum, hash
+dihitung dari PHAR tag 3.2.4 dan diverifikasi jalan di PHP
+8.3.6), lalu binary `expose` sistem di PATH, lalu unduh PHAR
+pin dari repo `exposedev/expose` + verifikasi SHA-256. Unduh
+hanya saat `share.start` expose pertama; `share.status`
+tidak mengunduh. PHP dipilih dari resolusi runtime yang ada
+(pin proyek, default global, sistem) dan wajib >= 8.2;
+error-nya menyebut versi yang ketemu. Ekstensi PHP yang
+dipakai client tapi tidak dinyatakan di composer.json-nya:
+`dom` dan `pdo_sqlite` (dashboard lokal). Bila PHP tidak
+punya keduanya, client keluar dengan error dan log
+menyebutnya.
+
+Token wajib sebelum spawn. Tanpa token, client resmi memulai
+alur login browser dan polling menunggu (terbukti di
+sandbox), jadi daemon menolak lebih dulu dengan error yang
+menyebut `herd share token` / Settings. Token disimpan lewat
+`share.set_token` ke `<config>/expose-token` mode 0600,
+tidak pernah masuk `state.db`, tidak pernah di-log, tidak
+pernah dibalas RPC. Token diteruskan ke client lewat file
+config terisolasi `<config>/expose/.expose.php` (mode 0600,
+dibuat ulang dari token tiap start; client membaca
+`.expose.php` di direktori kerjanya, dan workdir service
+adalah `<config>/expose/`). Config Expose pribadi user
+(`~/.expose/config.php`) tidak disentuh. Token tidak pernah
+lewat argv.
+
+Baris perintah (persis):
+
+```text
+php <config>/expose/expose.phar share http://<site>
+  [--subdomain=<label>] [--server=<label>]
+  [--basicAuth=<user:pass>] --no-interaction --no-ansi
+```
+
+Site yang di-secure memakai target `https://<site>` (client
+tidak memverifikasi TLS lokal, jadi CA self-signed Herd
+aman). Client me-resolve `<site>` lewat DNS lokal Herd dan
+menyambung ke proxy dengan Host site itu, sama seperti
+browser lokal. `--basicAuth` memang lewat argv (client tidak
+menyediakan jalur file untuk share target URL; `expose.yml`
+hanya untuk `share-cwd`), jadi password basic auth terlihat
+di `ps` dan di args definisi service selama share jalan;
+`share.stop` menghapus definisi itu. Itu batas yang diakui,
+bukan disembunyikan.
+
+URL publik dibaca dari tabel koneksi yang dicetak client
+(baris `Public URL`, `Dashboard`, `Shared site`; kode ANSI
+dibuang sebelum parse). Dashboard lokal client di
+`http://127.0.0.1:4040` (port bebas pertama dari 4040,
+bind 0.0.0.0 oleh client) dibalas sebagai `dashboard` di
+hasil `share.start`.
+
+Plan: Hobby gratis memberi subdomain acak, koneksi
+time-limited, satu server EU (`server: "free"` adalah
+default config yang dibuat Herd, sama seperti setup token
+gratis client sendiri). Subdomain tetap, pilihan server,
+dan custom domain adalah Pro. Bila plan menolak subdomain
+atau server yang diminta, client keluar dengan error server
+dan `share.start` gagal menyebut log; pesan persisnya belum
+terverifikasi live (butuh token akun nyata). Basic auth
+ditegakkan di client; apakah server juga menggerbanginya per
+plan belum terverifikasi live.
 
 ## Kredensial dan keamanan
 
@@ -139,9 +220,9 @@ meminta PIN sekali pakai lewat email sebelum pengunjung masuk.
 Tidak ada auto-share: share hanya eksplisit, dan URL mati
 saat tunnel berhenti (URL baru tiap start).
 
-Tidak ada token di PR ini (token Expose adalah follow-up Q11:
-file mode 0600 di config dir, tidak pernah di `state.db` /
-log). Quick Tunnel punya batas yang dinyatakan Cloudflare:
+Token Expose mengikuti Q11: file mode 0600 di config dir,
+tidak pernah di `state.db` / log / argv (lihat bagian
+Expose). Quick Tunnel punya batas yang dinyatakan Cloudflare:
 tanpa jaminan uptime, maks 200 in-flight request per tunnel,
 tanpa SSE, hostname berubah tiap tunnel dibuat.
 
@@ -149,18 +230,22 @@ Kesenjangan yang diakui (desain §4.1): cloudflared tidak
 menangani Vite dev server seperti Expose (tidak ada rewrite
 HMR). Bila `npm run dev` jalan, HMR lewat tunnel butuh
 konfigurasi Vite (`server.hmr`) atau berbagi port Vite
-terpisah. Dicatat, bukan disembunyikan.
+terpisah, atau share lewat provider expose (client Expose
+mendeteksi Vite dari config Valet site itu). Dicatat, bukan
+disembunyikan.
 
 ## Desktop
 
 Tab **Share** di samping Projects/Services/Domains/Runtimes,
 mengikuti pola G5: satu Tauri command per RPC (pola satu baris
 `client::call(...)` di `commands.rs`), fetch saat tab dibuka,
-tombol Refresh manual. Isi tab: status cloudflared (provider,
-installed, version) + peringatan bahwa URL itu publik; form
-`--allowed-mail` opsional (koma-pisah); daftar site dari
-`domains.list` + status share + URL publik (Copy URL / Open)
-+ tombol Start/Stop per site.
+tombol Refresh manual. Isi tab: status kedua provider
+(installed, version, token tersimpan) + peringatan bahwa URL
+itu publik; pilihan provider + form opsional per provider
+(`--allowed-mail` untuk cloudflared; server/subdomain/basic
+auth + token untuk expose); daftar site dari `domains.list`
++ status share + URL publik (Copy URL / Open) + tombol
+Start/Stop per site.
 
 URL adalah teks: dirender sebagai interpolasi teks Svelte,
 tidak pernah `{@html}` (aturan G5 §6).
@@ -168,29 +253,30 @@ tidak pernah `{@html}` (aturan G5 §6).
 ## CLI
 
 ```text
-herd share <site> [--provider cloudflared] [--server ...] [--subdomain ...]
-  [--basic-auth user:pass] [--allowed-mail ...]
+herd share <site> [--provider cloudflared|expose] [--server ...]
+  [--subdomain ...] [--basic-auth user:pass] [--allowed-mail ...]
 herd share stop <site> | herd share list | herd share status
+herd share token <TOKEN> | herd share token --clear
 herd fetch-share-url <site>
 ```
 
 `herd share` tanpa argumen memakai site dari direktori saat
 ini (proyek di direktori itu, atau leluhur terdekatnya, lewat
-`projects.list`).
+`projects.list`). Token yang diketik sebagai argumen
+`herd share token <TOKEN>` masuk shell history; field token di
+desktop adalah jalur tanpa history.
 
-## Yang belum ada (v0.4.0)
+## Yang belum ada
 
-- Expose sebagai provider kedua (Q7): hanya trait +
-  `supports_*` yang disiapkan; tidak ada kode PHAR/token/PHP.
-  `server` / `subdomain` / `basic_auth` ditolak sampai
-  provider itu ada.
+- Custom domain Expose (`--domain`, plan Pro) dan
+  `--magic-auth`: tidak diekspos RPC di putaran ini.
 - Named tunnel Cloudflare (butuh akun + domain di DNS
   Cloudflare), follow-up bila Arya memintanya.
 - `share.install` / `share.uninstall` (tidak ada di kontrak
   §6.1; provision terjadi di `share.start`, penghapusan
   definisi terjadi di `share.stop`).
-- Penanganan Vite HMR, dashboard lokal cloudflared (tidak
-  ada; `dashboard: null`).
+- Penanganan Vite HMR untuk cloudflared, dashboard lokal
+  cloudflared (tidak ada; `dashboard: null`).
 - Auto-share saat serve (share hanya eksplisit).
 
 ## Yang hanya bisa dites live (VPS / mesin nyata)
@@ -212,6 +298,16 @@ ini (proyek di direktori itu, atau leluhur terdekatnya, lewat
   definisi `share-*` di store.
 - Waktu sampai URL muncul (untuk menyetel timeout 60 detik
   yang sekarang masih tebakan).
+- Expose end-to-end: token akun nyata (Hobby dulu) →
+  `herd share token` → `share.start` provider expose → URL
+  publik dibuka dari HP → halaman site tampil, dashboard
+  4040 bisa dibuka. Sandbox tidak bisa: tidak ada token, dan
+  egress proxy memutus handshake TLS ke server Expose
+  (terbukti: client mencetak "Could not connect to the
+  server." lalu keluar 1). Juga belum terverifikasi live:
+  penolakan subdomain/server di plan Hobby + pesan errornya,
+  gerbang basic auth per plan, Vite HMR lewat expose, site
+  HTTPS lewat expose, waktu sampai URL muncul.
 - Binary macOS/Windows: hash terverifikasi dari asset unduhan,
   tapi binary tidak pernah dijalankan di sandbox (hanya
   linux-amd64 yang jalan). Ekstrak `.tgz` darwin + `.exe`

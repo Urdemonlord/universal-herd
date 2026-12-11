@@ -139,12 +139,13 @@
     HTML?: string;
   }
 
-  // `share.status` (protocol 1.14): `version` is null while no
-  // cloudflared binary is installed.
+  // `share.status` (protocol 1.16): one entry per provider.
+  // `version` is null while that provider is not installed. The
+  // Expose token itself is never returned, only whether one is
+  // stored.
   interface ShareStatus {
-    provider: string;
-    installed: boolean;
-    version: string | null;
+    cloudflared: { installed: boolean; version: string | null };
+    expose: { installed: boolean; version: string | null; token_set: boolean };
   }
   // One live share (`share.list`): the public URL of a running
   // tunnel, with the Unix seconds it started at.
@@ -419,14 +420,24 @@
   let wireUsername = $state('');
   let wireResult = $state<{ path: string; keys: string[]; backup: string | null } | null>(null);
 
-  // Share tab (protocol 1.14): loaded when the tab opens, never as
+  // Share tab (protocol 1.16): loaded when the tab opens, never as
   // part of the list refresh. The site list comes from `domains`,
   // which refresh() already loads; this tab only fetches the share
-  // status + live shares. `shareAllowedMail` is one comma-separated
-  // input applied to whichever site is started.
+  // status + live shares. `shareProvider` picks the tunnel for the
+  // next start. `shareAllowedMail` is one comma-separated input
+  // applied to whichever site is started through Cloudflare. The
+  // Expose fields apply to Expose starts only. `shareTokenInput`
+  // holds a token only while it is being typed: it is cleared
+  // after saving and never stored in this app.
   let shareStatus = $state<ShareStatus | null>(null);
   let shareShares = $state<ShareRecord[]>([]);
+  let shareProvider = $state<'cloudflared' | 'expose'>('cloudflared');
   let shareAllowedMail = $state('');
+  let shareSubdomain = $state('');
+  let shareServer = $state('');
+  let shareBasicAuth = $state('');
+  let shareTokenInput = $state('');
+  let shareTokenEditing = $state(false);
   let shareLoading = $state(false);
   let shareGen = 0;
 
@@ -501,7 +512,7 @@
     Runtimes: { sub: 'Languages and tools available on this machine.' },
     Services: { sub: 'Databases, caches, and background services.' },
     Mail: { sub: 'Captured mail from local apps (Mailpit).' },
-    Share: { sub: 'Share local sites on the public internet (Cloudflare Quick Tunnel).' },
+    Share: { sub: 'Share local sites on the public internet (Cloudflare or Expose).' },
     Dumps: { sub: 'Captured dump() output from local apps.' },
     Domains: { sub: 'Local domains and reverse proxy.' },
     Containers: { sub: 'Docker and Podman containers on this machine.' },
@@ -690,6 +701,8 @@
     mailDetailGen++;
     shareStatus = null;
     shareShares = [];
+    shareTokenInput = '';
+    shareTokenEditing = false;
     shareLoading = false;
     shareGen++;
     stopDumpsPoll();
@@ -1609,8 +1622,8 @@
   // superseded by a newer one must not apply its results. The site
   // list comes from `domains` (refresh() loads it); this tab only
   // needs the share state. A share.start can take a while on first
-  // use (it downloads the pinned cloudflared binary), so Start
-  // stays busy until the URL comes back.
+  // use (it downloads the pinned tunnel binary), so Start stays
+  // busy until the URL comes back.
   async function loadShare() {
     const gen = ++shareGen;
     shareLoading = true;
@@ -1635,10 +1648,22 @@
     return shareShares.find((s) => s.site === site)?.url ?? null;
   }
 
+  function shareRecordFor(site: string): ShareRecord | null {
+    return shareShares.find((s) => s.site === site) ?? null;
+  }
+
   // One action at a time, same guard as doMailStart. Every action
   // below reloads the Share tab, so the new status shows.
   async function doShareStart(site: string) {
     if (busy) return;
+    // An Expose start without a token cannot work. Say so here,
+    // before the round trip, when the status already proves no
+    // token is stored. Unknown status goes to the daemon, whose
+    // error is shown as-is.
+    if (shareProvider === 'expose' && shareStatus && !shareStatus.expose.token_set) {
+      error = 'Set your Expose token first. Expose needs an account token from expose.dev.';
+      return;
+    }
     busy = `share-start-${site}`;
     error = '';
     notice = '';
@@ -1647,15 +1672,57 @@
         .split(',')
         .map((m) => m.trim())
         .filter((m) => m !== '');
+      const expose = shareProvider === 'expose';
       const started = await invoke<{ url: string }>('share_start', {
         site,
-        provider: null,
-        server: null,
-        subdomain: null,
-        basic_auth: null,
-        allowed_mail: allowed.length > 0 ? allowed : null,
+        provider: shareProvider,
+        server: expose && shareServer.trim() !== '' ? shareServer.trim() : null,
+        subdomain: expose && shareSubdomain.trim() !== '' ? shareSubdomain.trim() : null,
+        basic_auth: expose && shareBasicAuth !== '' ? shareBasicAuth : null,
+        allowed_mail: !expose && allowed.length > 0 ? allowed : null,
       });
       notice = `Sharing ${site} at ${started.url}`;
+      await loadShare();
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  // Save the Expose token through the daemon. The input is
+  // cleared either way, so the token does not linger in state.
+  async function doShareSetToken() {
+    if (busy) return;
+    const token = shareTokenInput.trim();
+    if (token === '') return;
+    busy = 'share-token-save';
+    error = '';
+    notice = '';
+    try {
+      await invoke('share_set_token', { token });
+      shareTokenInput = '';
+      shareTokenEditing = false;
+      notice = 'Expose token saved.';
+      await loadShare();
+    } catch (e) {
+      shareTokenInput = '';
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function doShareRemoveToken() {
+    if (busy) return;
+    busy = 'share-token-remove';
+    error = '';
+    notice = '';
+    try {
+      await invoke('share_set_token', { token: '' });
+      shareTokenInput = '';
+      shareTokenEditing = false;
+      notice = 'Expose token removed.';
       await loadShare();
     } catch (e) {
       error = fail(e);
@@ -2448,22 +2515,69 @@
       {:else if active === 'Share'}
         <div class="section-head"><h3><span class="sec-num">01</span>Share</h3><span style="display: flex; align-items: center; gap: 12px;"><span class="sec-side">{connected ? `${shareShares.length} SHARING` : ''}</span><button class="btn-small" onclick={() => void loadShare()} disabled={!connected || shareLoading}>{shareLoading ? 'Loading…' : 'Refresh'}</button></span></div>
         <div class="panel">
-          <div class="panel-head"><h3>Cloudflare Quick Tunnel</h3><span class="panel-side">{shareStatus ? (shareStatus.installed ? `INSTALLED ${shareStatus.version ?? ''}` : 'NOT INSTALLED') : 'UNKNOWN'}</span></div>
+          <div class="panel-head"><h3>Tunnel provider</h3><span class="panel-side">{shareStatus ? (shareProvider === 'expose' ? (shareStatus.expose.installed ? `EXPOSE ${shareStatus.expose.version ?? ''}` : 'EXPOSE NOT INSTALLED') : (shareStatus.cloudflared.installed ? `CLOUDFLARED ${shareStatus.cloudflared.version ?? ''}` : 'CLOUDFLARED NOT INSTALLED')) : 'UNKNOWN'}</span></div>
+          <div class="kv-row">
+            <span class="kv-key">Provider</span>
+            <span style="display: flex; gap: 8px;">
+              <button class="seg" class:active={shareProvider === 'cloudflared'} aria-pressed={shareProvider === 'cloudflared'} onclick={() => (shareProvider = 'cloudflared')}>Cloudflare</button>
+              <button class="seg" class:active={shareProvider === 'expose'} aria-pressed={shareProvider === 'expose'} onclick={() => (shareProvider = 'expose')}>Expose</button>
+            </span>
+          </div>
           {#if shareStatus}
-            <div class="kv-row"><span class="kv-key">Provider</span><span class="kv-val mono">{shareStatus.provider}</span></div>
-            <div class="kv-row"><span class="kv-key">Version</span><span class="kv-val mono">{shareStatus.version ?? '— (not installed)'}</span></div>
+            <div class="kv-row"><span class="kv-key">Cloudflare</span><span class="kv-val mono">{shareStatus.cloudflared.installed ? `installed${shareStatus.cloudflared.version ? ` ${shareStatus.cloudflared.version}` : ''}` : 'not installed'}</span></div>
+            <div class="kv-row"><span class="kv-key">Expose</span><span class="kv-val mono">{shareStatus.expose.installed ? `installed${shareStatus.expose.version ? ` ${shareStatus.expose.version}` : ''}` : 'not installed'} · token {shareStatus.expose.token_set ? 'saved' : 'not set'}</span></div>
           {:else}
             <p class="panel-sub">Share status unknown. Open the Share tab to load it.</p>
           {/if}
-          <p class="panel-sub" style="margin-top: 10px; margin-bottom: 0;">A shared site gets a public trycloudflare.com URL. Anyone with the URL can access the site, and the URL changes every time the tunnel starts. Shares stop when the daemon quits. The first start downloads the pinned cloudflared binary (about 40 MB).</p>
-          <div class="forms-panel" style="margin-top: 16px;">
-            <h4>Access control (optional)</h4>
-            <p>Comma-separated email addresses or wildcard domains allowed to access a tunnel (Cloudflare sends them a one-time PIN). Empty means anyone with the URL can enter.</p>
-            <div class="form-row">
-              <span class="row-label">ALLOWED MAIL</span>
-              <input type="text" placeholder="arya@example.test, *@example.com" bind:value={shareAllowedMail} aria-label="Email addresses allowed to access a shared site, comma-separated" />
+          {#if shareProvider === 'cloudflared'}
+            <p class="panel-sub" style="margin-top: 10px; margin-bottom: 0;">A shared site gets a public trycloudflare.com URL. Anyone with the URL can access the site, and the URL changes every time the tunnel starts. Shares stop when the daemon quits. The first start downloads the pinned cloudflared binary (about 40 MB).</p>
+            <div class="forms-panel" style="margin-top: 16px;">
+              <h4>Access control (optional)</h4>
+              <p>Comma-separated email addresses or wildcard domains allowed to access a tunnel (Cloudflare sends them a one-time PIN). Empty means anyone with the URL can enter.</p>
+              <div class="form-row">
+                <span class="row-label">ALLOWED MAIL</span>
+                <input type="text" placeholder="arya@example.test, *@example.com" bind:value={shareAllowedMail} aria-label="Email addresses allowed to access a shared site, comma-separated" />
+              </div>
             </div>
-          </div>
+          {:else}
+            <p class="panel-sub" style="margin-top: 10px; margin-bottom: 0;">Expose shares a site on a public HTTPS URL through your expose.dev account. The free Hobby plan gives a random subdomain and time-limited connections. A fixed subdomain and basic auth need a Pro plan. Shares stop when the daemon quits. The first start downloads the pinned Expose client.</p>
+            <div class="forms-panel" style="margin-top: 16px;">
+              <h4>Expose token</h4>
+              {#if shareStatus?.expose.token_set && !shareTokenEditing}
+                <p>Token saved. It is stored by the daemon and never shown here.</p>
+                <div class="form-row">
+                  <button class="btn-small" onclick={() => (shareTokenEditing = true)} disabled={!connected}>Change token</button>
+                  <button class="btn-small" onclick={() => void doShareRemoveToken()} disabled={!connected || busy === 'share-token-remove'}>{busy === 'share-token-remove' ? 'Removing…' : 'Remove token'}</button>
+                </div>
+              {:else}
+                <p>Paste the token from your expose.dev account. It is stored by the daemon and never shown here.</p>
+                <div class="form-row">
+                  <span class="row-label" style="flex-basis: 96px;">TOKEN</span>
+                  <input type="password" placeholder="Expose token" bind:value={shareTokenInput} aria-label="Expose account token" autocomplete="off" />
+                  <button class="btn-small" onclick={() => void doShareSetToken()} disabled={!connected || busy === 'share-token-save' || shareTokenInput.trim() === ''}>{busy === 'share-token-save' ? 'Saving…' : 'Save token'}</button>
+                  {#if shareTokenEditing}
+                    <button class="btn-small" onclick={() => { shareTokenEditing = false; shareTokenInput = ''; }}>Cancel</button>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+            <div class="forms-panel" style="margin-top: 16px;">
+              <h4>Expose options (optional)</h4>
+              <p>Subdomain and basic auth need a Pro plan. Leave empty on Hobby: the subdomain is random and anyone with the URL can enter. Server picks an Expose region, for example eu-1.</p>
+              <div class="form-row">
+                <span class="row-label" style="flex-basis: 96px;">SUBDOMAIN</span>
+                <input type="text" placeholder="my-site (Pro)" bind:value={shareSubdomain} aria-label="Expose subdomain, Pro plan" />
+              </div>
+              <div class="form-row">
+                <span class="row-label" style="flex-basis: 96px;">SERVER</span>
+                <input type="text" placeholder="eu-1" bind:value={shareServer} aria-label="Expose server region" />
+              </div>
+              <div class="form-row">
+                <span class="row-label" style="flex-basis: 96px;">BASIC AUTH</span>
+                <input type="password" placeholder="user:pass (Pro)" bind:value={shareBasicAuth} aria-label="Expose basic auth user and password, Pro plan" autocomplete="off" />
+              </div>
+            </div>
+          {/if}
         </div>
         {#if connected && domains.length === 0}
           <div class="empty-state">
@@ -2482,8 +2596,9 @@
                     <td>{d.project}</td>
                     <td>{d.secured ? 'Yes' : 'No'}</td>
                     <td>
-                      {#if shareUrlFor(d.domain)}
-                        <span class="mono">{shareUrlFor(d.domain)}</span>
+                      {#if shareRecordFor(d.domain)}
+                        <span class="mono">{shareRecordFor(d.domain)?.url}</span>
+                        <span class="mono" style="display: block; font-size: 11px; opacity: 0.7;">via {shareRecordFor(d.domain)?.provider}</span>
                       {:else}
                         —
                       {/if}

@@ -49,28 +49,32 @@ enum Command {
         #[command(subcommand)]
         command: MailCommand,
     },
-    /// Share a local site on the public internet through a
-    /// Cloudflare Quick Tunnel (protocol 1.14): `herd share
-    /// <site>` starts the tunnel, `herd share stop <site>`
-    /// stops it, `herd share list` lists running shares.
-    /// With no site, the site of the current directory is used.
+    /// Share a local site on the public internet (protocol
+    /// 1.16): `herd share <site>` starts a Cloudflare Quick
+    /// Tunnel, `--provider expose` an Expose tunnel (set the
+    /// token first with `herd share token <TOKEN>`), `herd
+    /// share stop <site>` stops it, `herd share list` lists
+    /// running shares. With no site, the site of the current
+    /// directory is used.
     Share {
         /// Site to share (a known domain, e.g. `myapp.test`).
         /// Defaults to the site of the current directory.
         site: Option<String>,
         #[command(subcommand)]
         command: Option<ShareCommand>,
-        /// Tunnel provider (`cloudflared`, the only one in v0.4.0).
+        /// Tunnel provider: `cloudflared` (default, no account)
+        /// or `expose` (needs a stored token).
         #[arg(long)]
         provider: Option<String>,
-        /// Expose server (not supported by cloudflared; refused).
+        /// Expose server key, e.g. `free` or a Pro region
+        /// (expose only; refused for cloudflared).
         #[arg(long)]
         server: Option<String>,
-        /// Expose subdomain (not supported by cloudflared; refused).
+        /// Expose subdomain (expose only; a fixed subdomain
+        /// needs Expose Pro).
         #[arg(long)]
         subdomain: Option<String>,
-        /// Expose basic auth `user:pass` (not supported by
-        /// cloudflared; refused).
+        /// Expose basic auth `user:pass` (expose only).
         #[arg(long = "basic-auth")]
         basic_auth: Option<String>,
         /// Email addresses or wildcard domains allowed to access
@@ -417,8 +421,18 @@ enum ShareCommand {
     },
     /// List running shares.
     List,
-    /// Show whether the tunnel binary is installed and its version.
+    /// Show both providers: installed, version, token stored.
     Status,
+    /// Store the Expose auth token from expose.dev, or clear
+    /// it with `--clear`. The token is stored mode 0600 in
+    /// the config dir and never printed back.
+    Token {
+        /// The token to store.
+        token: Option<String>,
+        /// Remove the stored token instead.
+        #[arg(long)]
+        clear: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -754,6 +768,17 @@ async fn main() -> Result<()> {
                 }
                 Some(ShareCommand::List) => print_call("share.list", json!({})).await,
                 Some(ShareCommand::Status) => print_call("share.status", json!({})).await,
+                Some(ShareCommand::Token { token, clear }) => {
+                    if clear {
+                        print_call("share.set_token", json!({"token": ""})).await
+                    } else if let Some(token) = token {
+                        print_call("share.set_token", json!({"token": token})).await
+                    } else {
+                        anyhow::bail!(
+                            "pass a token (`herd share token <TOKEN>`) or --clear to remove it"
+                        )
+                    }
+                }
                 None => {
                     let site = match site {
                         Some(site) => site,
@@ -1324,6 +1349,21 @@ mod tests {
         assert!(matches!(cli.command, Command::Share { command: Some(ShareCommand::List), .. }));
         let cli = Cli::try_parse_from(["herd", "share", "status"]).expect("parse must succeed");
         assert!(matches!(cli.command, Command::Share { command: Some(ShareCommand::Status), .. }));
+        let cli =
+            Cli::try_parse_from(["herd", "share", "token", "abc123"]).expect("parse must succeed");
+        assert!(matches!(
+            cli.command,
+            Command::Share {
+                command: Some(ShareCommand::Token { token: Some(_), clear: false }),
+                ..
+            }
+        ));
+        let cli =
+            Cli::try_parse_from(["herd", "share", "token", "--clear"]).expect("parse must succeed");
+        assert!(matches!(
+            cli.command,
+            Command::Share { command: Some(ShareCommand::Token { token: None, clear: true }), .. }
+        ));
         let cli = Cli::try_parse_from(["herd", "fetch-share-url", "myapp.test"])
             .expect("parse must succeed");
         let Command::FetchShareUrl { site } = cli.command else { panic!("expected FetchShareUrl") };

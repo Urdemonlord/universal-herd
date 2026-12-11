@@ -451,6 +451,14 @@ pub async fn share_status() -> Result<Value, String> {
     client::call("share.status", json!({})).await.map_err(err_string)
 }
 
+#[tauri::command]
+pub async fn share_set_token(token: String) -> Result<Value, String> {
+    // The token goes to the daemon and is never read back: the
+    // reply only says whether one is stored. An empty token
+    // removes the stored one.
+    client::call("share.set_token", json!({ "token": token })).await.map_err(err_string)
+}
+
 /// Where the daemon binary lives.
 ///
 /// There is no standalone `herd-daemon` binary in this repo: the

@@ -23,10 +23,13 @@ use serde_json::Value;
 /// `share.start`/`share.stop`/`share.list`/`share.url`/
 /// `share.status`), and 1.14 -> 1.15 for the `dumps.*`
 /// methods (dump viewer, `dumps.capture`/`dumps.list`/
-/// `dumps.clear`/`dumps.status`); see BSD:
+/// `dumps.clear`/`dumps.status`), and 1.15 -> 1.16 for the
+/// Expose share provider (`share.set_token`, the expose
+/// `provider`/`server`/`subdomain`/`basic_auth` params, and
+/// the per-provider `share.status` shape); see BSD:
 /// method or field changes must raise the protocol version, not
 /// just the app version.
-pub const PROTOCOL_VERSION: &str = "1.15";
+pub const PROTOCOL_VERSION: &str = "1.16";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
