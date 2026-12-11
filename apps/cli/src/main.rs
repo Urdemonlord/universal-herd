@@ -603,6 +603,9 @@ enum ServiceCommand {
         name: String,
         #[arg(long, default_value_t = 100)]
         lines: usize,
+        /// Keep printing new lines as they arrive (Ctrl-C stops).
+        #[arg(long)]
+        follow: bool,
     },
 }
 
@@ -977,8 +980,12 @@ async fn main() -> Result<()> {
         Command::Services { command: ServiceCommand::Remove { name } } => {
             print_call("services.remove", json!({"name": name})).await
         }
-        Command::Services { command: ServiceCommand::Logs { name, lines } } => {
-            print_call("services.logs", json!({"name": name, "lines": lines})).await
+        Command::Services { command: ServiceCommand::Logs { name, lines, follow } } => {
+            if follow {
+                follow_logs(&name, lines).await
+            } else {
+                print_call("services.logs", json!({"name": name, "lines": lines})).await
+            }
         }
     }
 }
@@ -1068,6 +1075,38 @@ fn confirm_trust(action: &str, yes: bool) -> Result<bool> {
     let mut input = String::new();
     std::io::stdin().read_line(&mut input)?;
     Ok(matches!(input.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
+}
+
+/// `herd logs --follow`: print the tail, then poll the byte
+/// offset every second and print only new lines. A truncated
+/// log (rotation or restart) restarts from the beginning.
+/// Runs until Ctrl-C, like `tail -f`.
+async fn follow_logs(name: &str, lines: usize) -> Result<()> {
+    let first = call("services.logs", json!({"name": name, "lines": lines})).await?;
+    if let Some(lines) = first["lines"].as_array() {
+        for line in lines {
+            if let Some(line) = line.as_str() {
+                println!("{line}");
+            }
+        }
+    }
+    let mut offset = first["next_offset"].as_u64().unwrap_or(0);
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let next = call("services.logs", json!({"name": name, "offset": offset})).await?;
+        if next["truncated"].as_bool() == Some(true) {
+            offset = 0;
+            continue;
+        }
+        if let Some(lines) = next["lines"].as_array() {
+            for line in lines {
+                if let Some(line) = line.as_str() {
+                    println!("{line}");
+                }
+            }
+        }
+        offset = next["next_offset"].as_u64().unwrap_or(offset);
+    }
 }
 
 async fn print_call(method: &str, params: Value) -> Result<()> {

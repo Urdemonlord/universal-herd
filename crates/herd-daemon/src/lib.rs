@@ -3826,13 +3826,33 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             if store.service(&name).is_none() {
                 return invalid_params(request.id, format!("service {name:?} does not exist"));
             }
-            let lines =
-                request.params.get("lines").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
-            let lines = lines.clamp(1, 1000);
             let supervisor = state.supervisor.lock().await;
-            match supervisor.logs(&name, lines) {
-                Ok(lines) => Response::success(request.id, json!({"name": name, "lines": lines})),
-                Err(error) => internal_error(request.id, format!("cannot read logs: {error}")),
+            // Live tail (protocol 1.18): an explicit byte offset
+            // reads only what was appended since. No offset keeps
+            // the old tail behavior and reports where a follow
+            // client should start.
+            if let Some(offset) = request.params.get("offset").and_then(|v| v.as_u64()) {
+                match supervisor.logs_since(&name, offset) {
+                    Ok((lines, next_offset, truncated)) => Response::success(
+                        request.id,
+                        json!({"name": name, "lines": lines, "next_offset": next_offset, "truncated": truncated}),
+                    ),
+                    Err(error) => internal_error(request.id, format!("cannot read logs: {error}")),
+                }
+            } else {
+                let lines =
+                    request.params.get("lines").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+                let lines = lines.clamp(1, 1000);
+                match supervisor.logs(&name, lines) {
+                    Ok(lines) => {
+                        let next_offset = supervisor.log_size(&name).unwrap_or(0);
+                        Response::success(
+                            request.id,
+                            json!({"name": name, "lines": lines, "next_offset": next_offset, "truncated": false}),
+                        )
+                    }
+                    Err(error) => internal_error(request.id, format!("cannot read logs: {error}")),
+                }
             }
         }
         "proxy.routes" => {

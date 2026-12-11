@@ -253,11 +253,18 @@ pub async fn stop_service(name: String) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub async fn service_logs(name: String, lines: Option<u32>) -> Result<Value, String> {
+pub async fn service_logs(
+    name: String,
+    lines: Option<u32>,
+    offset: Option<u64>,
+) -> Result<Value, String> {
     let mut params = serde_json::Map::new();
     params.insert("name".into(), json!(name));
     if let Some(lines) = lines {
         params.insert("lines".into(), json!(lines));
+    }
+    if let Some(offset) = offset {
+        params.insert("offset".into(), json!(offset));
     }
     client::call("services.logs", Value::Object(params)).await.map_err(err_string)
 }

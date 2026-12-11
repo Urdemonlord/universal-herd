@@ -231,6 +231,10 @@ h1 { font-size: 30px; font-weight: 800; letter-spacing: -0.5px; margin: 0; }
 }
 .btn-small:hover { background: var(--surface-muted); }
 .btn-small:disabled { opacity: 0.55; cursor: not-allowed; }
+.input-small {
+  height: 30px; padding: 0 10px; border: 1.5px solid var(--ink); border-radius: 2px;
+  background: var(--surface); color: var(--ink); font-size: 12px;
+}
 .text-action {
   border: 0; background: transparent; padding: 0; cursor: pointer;
   color: var(--ink); font-size: 13px; font-weight: 700;

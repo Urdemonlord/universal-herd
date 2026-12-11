@@ -97,7 +97,7 @@ Contoh:
 | `services.start` | `name` | `{"name", "pid", "status": "running"}` |
 | `services.stop` | `name` | `{"name", "status": "stopped", "exit_code"}` |
 | `services.remove` | `name` | `{"name", "removed": true}` |
-| `services.logs` | `name`, `lines?` (default 100, maks 1000) | `{"name", "lines": [...]}` |
+| `services.logs` | `name`, `lines?` (default 100, maks 1000), `offset?` (byte) | `{"name", "lines": [...], "next_offset", "truncated"}` |
 
 Aturan nama service: 1-128 karakter, hanya `[a-z0-9-]`, tidak boleh
 diawali/diakhiri `-`, harus unik. `workdir` bila diberikan harus
@@ -133,6 +133,18 @@ berhasil lalu mati diam-diam. `services.logs` membaca dari akhir file
 dengan buffer terbatas (maksimal ~1 MiB), jadi log yang tumbuh sampai
 gigabyte tidak membebani memori daemon; satu baris yang luar biasa
 panjang dipotong di 64 KiB.
+
+Live tail (protokol 1.18): `services.logs` dengan `offset`
+membaca hanya byte yang ditambahkan sejak offset itu, maksimal
+256 KiB per panggilan. Hasil membawa `next_offset` untuk poll
+berikutnya. Baris parsial terakhir tanpa newline ditahan sampai
+lengkap. Bila file menyusut di bawah offset (rotasi, atau
+restart service menghapus log), hasil `truncated: true` dan
+klien mulai ulang dari awal. Tanpa `offset`, perilaku lama
+persis, dan `next_offset` menunjuk akhir file saat baca.
+CLI: `herd services logs <name> --follow` mencetak baris baru
+sampai Ctrl-C. Desktop panel Logs punya Follow, Pause, filter
+teks, dan pilihan 100/500/1000 baris awal.
 
 Contoh:
 
@@ -170,6 +182,7 @@ herd services create websvc --command python3 --arg -m --arg http.server --arg 8
 herd services list
 herd services start redis
 herd services logs redis --lines 50
+herd services logs redis --follow
 herd services stop redis
 herd services remove redis
 ```
