@@ -367,12 +367,12 @@ impl Supervisor {
     /// Reads backwards from the end of the file in bounded chunks, so a
     /// gigabyte append-only log costs at most ~1 MiB of memory, and a
     /// single pathological line is truncated to 64 KiB.
-    pub fn logs(&self, name: &str, lines: usize) -> io::Result<Vec<String>> {
+    pub fn logs(&self, name: &str, lines: usize) -> io::Result<(Vec<String>, u64)> {
         use std::io::{Read, Seek, SeekFrom};
         let path = self.log_path(name);
         let mut file = match fs::File::open(&path) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
             Err(error) => return Err(error),
         };
         let len = file.metadata()?.len();
@@ -405,7 +405,80 @@ impl Supervisor {
         // the scan early, the first line is a partial tail and is
         // returned truncated to MAX_LINE instead of being dropped.
         let skip = all.len().saturating_sub(lines);
-        Ok(all[skip..].iter().map(|line| line.chars().take(MAX_LINE).collect()).collect())
+        Ok((all[skip..].iter().map(|line| line.chars().take(MAX_LINE).collect()).collect(), len))
+    }
+
+    /// Current log file size in bytes, 0 when no log exists yet.
+    /// `services.logs` without an offset reports this as
+    /// `next_offset`, so a follow client can start tailing from
+    /// exactly where the tail read stopped.
+    pub fn log_size(&self, name: &str) -> io::Result<u64> {
+        match fs::metadata(self.log_path(name)) {
+            Ok(metadata) => Ok(metadata.len()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Incremental log read for live tail. Reads from `offset`
+    /// to EOF, at most 256 KiB per call. Returns the complete
+    /// new lines, the next offset, and whether the file shrank
+    /// below `offset` (rotation, or a service restart removing
+    /// the log): then no lines come back and the client starts
+    /// over from offset 0. A trailing partial line without a
+    /// newline is held back: `next_offset` stops before it, so
+    /// the next call returns it whole once the writer finishes
+    /// the line. Reads are bounded; the whole file is never
+    /// loaded.
+    pub fn logs_since(&self, name: &str, offset: u64) -> io::Result<(Vec<String>, u64, bool)> {
+        use std::io::{Read, Seek, SeekFrom};
+        const MAX_READ: u64 = 256 * 1024;
+        let path = self.log_path(name);
+        let mut file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok((Vec::new(), 0, offset > 0));
+            }
+            Err(error) => return Err(error),
+        };
+        let len = file.metadata()?.len();
+        if len < offset {
+            return Ok((Vec::new(), 0, true));
+        }
+        let take = (len - offset).min(MAX_READ);
+        if take == 0 {
+            return Ok((Vec::new(), offset, false));
+        }
+        let mut buf = vec![0u8; take as usize];
+        file.seek(SeekFrom::Start(offset))?;
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            match file.read(&mut buf[filled..])? {
+                0 => break,
+                n => filled += n,
+            }
+        }
+        if (filled as u64) < take {
+            // The file shrank between metadata and read
+            // (rotation, restart). Report truncation so the
+            // client restarts instead of erroring the poll.
+            return Ok((Vec::new(), 0, true));
+        }
+        let Some(last_newline) = buf.iter().rposition(|b| *b == b'\n') else {
+            // No complete line yet. Hold everything back, unless
+            // the buffer is full: one line longer than the cap
+            // would stall the tail forever, so emit it truncated
+            // and move on.
+            if take == MAX_READ {
+                let text = String::from_utf8_lossy(&buf);
+                return Ok((vec![text.into_owned()], offset + take, false));
+            }
+            return Ok((Vec::new(), offset, false));
+        };
+        let complete = &buf[..=last_newline];
+        let text = String::from_utf8_lossy(complete);
+        let lines: Vec<String> = text.lines().map(str::to_string).collect();
+        Ok((lines, offset + complete.len() as u64, false))
     }
 }
 
@@ -620,7 +693,7 @@ mod tests {
         assert_eq!(sup.status("sleeper"), "running");
         assert!(sup.start(&service).await.is_err(), "double start must fail");
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let logs = sup.logs("sleeper", 10).unwrap();
+        let (logs, _) = sup.logs("sleeper", 10).unwrap();
         assert!(logs.iter().any(|line| line.contains("herd-log-line")), "{logs:?}");
         // Wait for the grandchild PID file to appear.
         let mut grandchild = None;
@@ -786,6 +859,61 @@ mod tests {
     }
 
     #[test]
+    fn logs_since_reads_incrementally_and_holds_partial_lines() {
+        let dir = tmp_logs("logs-since");
+        let sup = Supervisor::new(dir.clone()).unwrap();
+        let path = sup.log_path("svc");
+        fs::write(&path, "one\ntwo\npar").unwrap();
+        let (lines, next, truncated) = sup.logs_since("svc", 0).unwrap();
+        assert_eq!(lines, ["one", "two"]);
+        assert!(!truncated);
+        assert_eq!(next, 8);
+        // The partial line completes later and arrives whole.
+        fs::write(&path, "one\ntwo\npartial done\nthree\n").unwrap();
+        let (lines, next, _) = sup.logs_since("svc", next).unwrap();
+        assert_eq!(lines, ["partial done", "three"]);
+        // Nothing new: empty, offset unchanged.
+        let (lines, next2, _) = sup.logs_since("svc", next).unwrap();
+        assert!(lines.is_empty());
+        assert_eq!(next2, next);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn logs_since_reports_truncation_when_file_shrinks() {
+        let dir = tmp_logs("logs-trunc");
+        let sup = Supervisor::new(dir.clone()).unwrap();
+        let path = sup.log_path("svc");
+        fs::write(&path, "a long first run\n").unwrap();
+        let (_, next, _) = sup.logs_since("svc", 0).unwrap();
+        fs::write(&path, "new\n").unwrap();
+        let (lines, next, truncated) = sup.logs_since("svc", next).unwrap();
+        assert!(truncated);
+        assert!(lines.is_empty());
+        assert_eq!(next, 0);
+        // Missing file with a nonzero offset is truncation too.
+        fs::remove_file(&path).unwrap();
+        let (_, _, truncated) = sup.logs_since("svc", 5).unwrap();
+        assert!(truncated);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn logs_since_caps_one_read_at_256_kib() {
+        let dir = tmp_logs("logs-cap");
+        let sup = Supervisor::new(dir.clone()).unwrap();
+        let path = sup.log_path("svc");
+        let line = format!("{}\n", "x".repeat(1023));
+        fs::write(&path, line.repeat(400)).unwrap();
+        let (lines, next, _) = sup.logs_since("svc", 0).unwrap();
+        assert!(next <= 256 * 1024);
+        assert_eq!(lines.len(), 256);
+        let (lines, _, _) = sup.logs_since("svc", next).unwrap();
+        assert_eq!(lines.len(), 144);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn logs_reads_bounded_tail_not_the_whole_file() {
         let dir = tmp_logs("logs-tail");
         let sup = Supervisor::new(dir.clone()).unwrap();
@@ -799,7 +927,7 @@ mod tests {
                 writeln!(file, "line-{i:06}").unwrap();
             }
         }
-        let lines = sup.logs("big", 10).unwrap();
+        let (lines, _) = sup.logs("big", 10).unwrap();
         assert_eq!(lines.len(), 10);
         assert_eq!(lines[0], "line-099990");
         assert_eq!(lines[9], "line-099999");
@@ -815,13 +943,13 @@ mod tests {
             file.write_all(giant.as_bytes()).unwrap();
             file.write_all(b"\nlast-line\n").unwrap();
         }
-        let lines = sup.logs("big", 10).unwrap();
+        let (lines, _) = sup.logs("big", 10).unwrap();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].len(), 64 * 1024, "giant line not truncated");
         assert!(lines[0].chars().all(|c| c == 'g'));
         assert_eq!(lines[1], "last-line");
         // Missing log file reads as empty, as before.
-        assert!(sup.logs("never-existed", 10).unwrap().is_empty());
+        assert!(sup.logs("never-existed", 10).unwrap().0.is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 

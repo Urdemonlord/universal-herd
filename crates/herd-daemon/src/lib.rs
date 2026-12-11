@@ -1528,7 +1528,8 @@ async fn mail_start_failure_message(state: &DaemonState, reason: &str) -> String
     let (log_path, tail) = {
         let supervisor = state.supervisor.lock().await;
         let path = supervisor.log_path(MAILPIT_SERVICE_NAME);
-        let tail = supervisor.logs(MAILPIT_SERVICE_NAME, 10).unwrap_or_default();
+        let tail =
+            supervisor.logs(MAILPIT_SERVICE_NAME, 10).map(|(lines, _)| lines).unwrap_or_default();
         (path, tail)
     };
     let mut message = format!("{reason}; check {}", log_path.display());
@@ -1556,7 +1557,7 @@ fn share_correct_url(record: &mut ShareRecord, supervisor: &Supervisor) {
     if let Some(url) = supervisor
         .logs(&name, 50)
         .ok()
-        .and_then(|lines| share::parse_share_url(&record.provider, &lines.join("\n")))
+        .and_then(|(lines, _)| share::parse_share_url(&record.provider, &lines.join("\n")))
     {
         record.url = url;
     }
@@ -1594,7 +1595,7 @@ async fn share_start_failure_message(state: &DaemonState, name: &str, reason: &s
     let (log_path, tail) = {
         let supervisor = state.supervisor.lock().await;
         let path = supervisor.log_path(name);
-        let tail = supervisor.logs(name, 10).unwrap_or_default();
+        let tail = supervisor.logs(name, 10).map(|(lines, _)| lines).unwrap_or_default();
         (path, tail)
     };
     let mut message = format!("{reason}; check {}", log_path.display());
@@ -3826,13 +3827,30 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             if store.service(&name).is_none() {
                 return invalid_params(request.id, format!("service {name:?} does not exist"));
             }
-            let lines =
-                request.params.get("lines").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
-            let lines = lines.clamp(1, 1000);
             let supervisor = state.supervisor.lock().await;
-            match supervisor.logs(&name, lines) {
-                Ok(lines) => Response::success(request.id, json!({"name": name, "lines": lines})),
-                Err(error) => internal_error(request.id, format!("cannot read logs: {error}")),
+            // Live tail (protocol 1.18): an explicit byte offset
+            // reads only what was appended since. No offset keeps
+            // the old tail behavior and reports where a follow
+            // client should start.
+            if let Some(offset) = request.params.get("offset").and_then(|v| v.as_u64()) {
+                match supervisor.logs_since(&name, offset) {
+                    Ok((lines, next_offset, truncated)) => Response::success(
+                        request.id,
+                        json!({"name": name, "lines": lines, "next_offset": next_offset, "truncated": truncated}),
+                    ),
+                    Err(error) => internal_error(request.id, format!("cannot read logs: {error}")),
+                }
+            } else {
+                let lines =
+                    request.params.get("lines").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+                let lines = lines.clamp(1, 1000);
+                match supervisor.logs(&name, lines) {
+                    Ok((lines, next_offset)) => Response::success(
+                        request.id,
+                        json!({"name": name, "lines": lines, "next_offset": next_offset, "truncated": false}),
+                    ),
+                    Err(error) => internal_error(request.id, format!("cannot read logs: {error}")),
+                }
             }
         }
         "proxy.routes" => {
@@ -6021,7 +6039,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     supervisor
                         .logs(&name, 50)
                         .ok()
-                        .and_then(|lines| share::parse_expose_dashboard(&lines.join("\n")))
+                        .and_then(|(lines, _)| share::parse_expose_dashboard(&lines.join("\n")))
                         .map(Value::String)
                         .unwrap_or(Value::Null)
                 } else {
@@ -6095,7 +6113,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                         .as_ref()
                         .and_then(share::service_def_provider)
                         .unwrap_or("cloudflared");
-                    let found = supervisor.logs(&name, 50).ok().and_then(|lines| {
+                    let found = supervisor.logs(&name, 50).ok().and_then(|(lines, _)| {
                         let text = lines.join("\n");
                         share::parse_share_url(running_provider, &text)
                             .map(|url| (url, share::parse_expose_dashboard(&text)))

@@ -353,6 +353,21 @@
   let logService = $state<string | null>(null);
   let logLines = $state<string[]>([]);
   let logLoading = $state(false);
+  // Live tail state. Follow polls the daemon byte offset every
+  // 2 s and appends; Pause holds the poll without losing the
+  // offset. Filter is client-side substring, case-insensitive.
+  let logFollow = $state(false);
+  let logPaused = $state(false);
+  let logFilter = $state('');
+  let logInitialLines = $state(100);
+  let logOffset = 0;
+  let logResetNote = $state('');
+  let logTimer: ReturnType<typeof setInterval> | null = null;
+  const filteredLogLines = $derived(
+    logFilter
+      ? logLines.filter((line) => line.toLowerCase().includes(logFilter.toLowerCase()))
+      : logLines,
+  );
   // Generation counter for log loads, same pattern as refreshGen:
   // a load superseded by a newer selection, Hide, or a daemon
   // disconnect must not apply its results when it finishes.
@@ -1119,14 +1134,20 @@
     // so a slow older fetch can never overwrite lines fetched after
     // it, and a superseded failure can never clear them.
     const gen = ++logGen;
+    stopLogFollow();
     if (name !== logService) logLines = [];
     logService = name;
     logLoading = true;
+    logResetNote = '';
     error = '';
     try {
-      const value = await invoke<{ name: string; lines: string[] }>('service_logs', { name, lines: 100 });
+      const value = await invoke<{ name: string; lines: string[]; next_offset: number }>(
+        'service_logs',
+        { name, lines: logInitialLines },
+      );
       if (gen !== logGen) return;
       logLines = value.lines;
+      logOffset = value.next_offset;
     } catch (e) {
       if (gen !== logGen) return;
       error = fail(e);
@@ -1134,6 +1155,52 @@
     } finally {
       if (gen === logGen) logLoading = false;
     }
+  }
+
+  function stopLogFollow() {
+    if (logTimer !== null) {
+      clearInterval(logTimer);
+      logTimer = null;
+    }
+    logFollow = false;
+    logPaused = false;
+  }
+
+  // Follow: poll the byte offset every 2 s, append new lines,
+  // cap the view at 1000 lines. A truncated log restarts from
+  // the beginning and says so in the panel.
+  function toggleLogFollow() {
+    if (logFollow) {
+      stopLogFollow();
+      return;
+    }
+    if (!logService) return;
+    logFollow = true;
+    logPaused = false;
+    const gen = logGen;
+    logTimer = setInterval(async () => {
+      if (logPaused || !logService || gen !== logGen) return;
+      try {
+        const value = await invoke<{
+          lines: string[];
+          next_offset: number;
+          truncated: boolean;
+        }>('service_logs', { name: logService, offset: logOffset });
+        if (gen !== logGen) return;
+        if (value.truncated) {
+          logOffset = 0;
+          logLines = [];
+          logResetNote = 'Log was truncated or the service restarted. Tail restarted.';
+          return;
+        }
+        if (value.lines.length > 0) {
+          logLines = [...logLines, ...value.lines].slice(-1000);
+        }
+        logOffset = value.next_offset;
+      } catch {
+        // A failed poll keeps following; the next tick retries.
+      }
+    }, 2000);
   }
 
   // Client-side mirror of the daemon's `validate_service_name`
@@ -2440,16 +2507,27 @@
           {#if logService}
             <div class="panel log-panel">
               <div class="panel-head"><h3>Logs: {logService}</h3><span class="panel-side">{logLoading ? 'LOADING…' : `${logLines.length} LINES`}</span></div>
-              <div style="display: flex; gap: 8px; margin-bottom: 12px;">
+              <div style="display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; align-items: center;">
                 <button class="btn-small" onclick={() => logService && loadLogs(logService)}>Refresh</button>
-                <button class="btn-small" onclick={() => { logGen++; logService = null; logLines = []; logLoading = false; }}>Hide</button>
+                <button class="btn-small" aria-pressed={logFollow} onclick={toggleLogFollow}>{logFollow ? 'Stop follow' : 'Follow'}</button>
+                {#if logFollow}
+                  <button class="btn-small" aria-pressed={logPaused} onclick={() => (logPaused = !logPaused)}>{logPaused ? 'Resume' : 'Pause'}</button>
+                {/if}
+                <input class="input-small" type="search" placeholder="Filter lines" bind:value={logFilter} aria-label="Filter log lines" />
+                <select class="input-small" bind:value={logInitialLines} aria-label="Initial log lines" onchange={() => logService && loadLogs(logService)}>
+                  <option value={100}>100 lines</option>
+                  <option value={500}>500 lines</option>
+                  <option value={1000}>1000 lines</option>
+                </select>
+                <button class="btn-small" onclick={() => { logGen++; stopLogFollow(); logService = null; logLines = []; logLoading = false; }}>Hide</button>
               </div>
+              {#if logResetNote}<p class="panel-sub">{logResetNote}</p>{/if}
               {#if logLoading && logLines.length === 0}
                 <p class="panel-sub">Loading logs…</p>
-              {:else if logLines.length === 0}
-                <p class="panel-sub">No log output yet.</p>
+              {:else if filteredLogLines.length === 0}
+                <p class="panel-sub">{logLines.length === 0 ? 'No log output yet.' : 'No lines match the filter.'}</p>
               {:else}
-                <pre class="log-body">{logLines.join('\n')}</pre>
+                <pre class="log-body">{filteredLogLines.join('\n')}</pre>
               {/if}
             </div>
           {/if}
