@@ -22,12 +22,13 @@ yang berjalan, bukan field state baru.
 
 Generic serve (protocol 1.17, skema 4): proyek Node.js
 di-serve dengan `npm run dev` atau `npm run start` dari
-script `package.json`. Bagian di bawah menjelaskan jalurnya.
-Hasil serve Node membawa field `command` dan `port`, plus
+script `package.json`, proyek Python dari penanda di root
+proyek. Bagian di bawah menjelaskan jalurnya.
+Hasil serve generic membawa field `command` dan `port`, plus
 `warning` bila proses hidup tapi tidak menerima koneksi di
 port dalam 30 detik. `projects.list` menambah field
-`serve_command` untuk proyek Node.js, `null` untuk kind lain
-dan bila script tidak ada. `services.list` menambah field
+`serve_command` untuk proyek Node.js dan Python, `null`
+untuk kind lain dan bila perintah tidak ada. `services.list` menambah field
 `env`. Skema 4 menambah kolom `env` di tabel `services`;
 definisi lama bermigrasi dengan env kosong.
 
@@ -37,7 +38,7 @@ definisi lama bermigrasi dengan env kosong.
    `projects.set_runtime`) DAN punya domain (link menang, lalu
    auto-domain). Proyek bersarang tanpa domain ditolak dengan
    pesan yang menyebut `projects.link`.
-2. Serve bercabang per kind proyek: PHP dan Node.js saja.
+2. Serve bercabang per kind proyek: PHP, Node.js, dan Python.
    Kind lain ditolak dengan menyebut kind-nya. Pin ke runtime
    yang tidak cocok kind ditolak dengan jelas; tanpa
    penolakan ini pin akan diabaikan diam-diam karena resolver
@@ -141,10 +142,39 @@ CLI. Perintah ditampilkan sebelum serve pertama di desktop
 dan dicetak CLI. Tidak ada restart otomatis saat file
 berubah; `npm run dev` biasanya watch sendiri.
 
+### Generic serve Python
+
+Perintah dipilih dari penanda di root proyek, urut prioritas,
+tanpa shell, tidak pernah menebak:
+
+1. `manage.py` ada: `python manage.py runserver
+   127.0.0.1:<port> --noreload`. Port sebagai argumen, Django
+   tidak membaca env `PORT`.
+2. `pyproject.toml` atau `requirements.txt` menyebut uvicorn
+   dan ada `main.py` atau `app/main.py`:
+   `python -m uvicorn <module>:app --host 127.0.0.1 --port
+   <port>`. Module `main` atau `app.main` dari lokasi file.
+   Deteksi uvicorn adalah pindai teks case-insensitive;
+   komentar yang menyebut uvicorn ikut cocok, dan serve lalu
+   gagal terlihat di log.
+3. `main.py` ada: `python main.py`.
+4. `app.py` ada: `python app.py`.
+5. Tidak ada satupun: ditolak, pesan menyebut yang dicari.
+
+Binary Python: pin runtime proyek bila ada, pin kind lain
+ditolak pola yang sama seperti Node. Tanpa pin, `.venv` di
+root proyek menang atas PATH (`.venv/bin/python`, Windows
+`.venv/Scripts/python.exe`), karena venv memuat dependensi
+proyek. Tanpa venv, binary hasil resolve runtime `python`
+(`python3`, lalu `python`). Env child sama seperti Node,
+plus `PYTHONUNBUFFERED=1` supaya log keluar langsung.
+Definisi service kind `"python"`, kesiapan, retry, warning,
+dan unserve sama persis Node.
+
 ## `projects.unserve`
 
-Mencari definisi serve berdasarkan workdir (kind `"php"`
-atau `"node"`),
+Mencari definisi serve berdasarkan workdir (kind `"php"`,
+`"node"`, atau `"python"`),
 bukan domain: domain tidak bisa diturunkan untuk proyek
 parked yang direktorinya sudah dihapus, dan satu proyek
 yang di-link dua kali bisa punya dua definisi serve.

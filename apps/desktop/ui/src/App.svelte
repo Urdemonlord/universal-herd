@@ -2352,7 +2352,7 @@
                       {:else if p.serving}
                         <button class="text-action" onclick={() => doUnserve(p)} disabled={!!busy}>Unserve</button>
                         <small class="pin-note">Serving on port {p.serving.port}</small>
-                      {:else if p.kind === 'PHP' || p.kind === 'Node.js'}
+                      {:else if p.kind === 'PHP' || p.kind === 'Node.js' || p.kind === 'Python'}
                         <button class="text-action" onclick={() => doServe(p)} disabled={!!busy}>Serve</button>
                         {#if p.serve_command}<small class="pin-note">Runs {p.serve_command}</small>{/if}
                       {:else}
