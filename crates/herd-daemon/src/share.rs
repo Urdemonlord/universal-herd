@@ -1237,7 +1237,7 @@ pub async fn wait_for_tunnel_url(
     loop {
         let (found, running, log_path) = {
             let mut supervisor = supervisor.lock().await;
-            let found = supervisor.logs(name, 50).ok().and_then(|lines| {
+            let found = supervisor.logs(name, 50).ok().and_then(|(lines, _)| {
                 let text = lines.join("\n");
                 parse_share_url(provider, &text).map(|url| (url, parse_expose_dashboard(&text)))
             });

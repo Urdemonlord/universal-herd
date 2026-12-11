@@ -367,12 +367,12 @@ impl Supervisor {
     /// Reads backwards from the end of the file in bounded chunks, so a
     /// gigabyte append-only log costs at most ~1 MiB of memory, and a
     /// single pathological line is truncated to 64 KiB.
-    pub fn logs(&self, name: &str, lines: usize) -> io::Result<Vec<String>> {
+    pub fn logs(&self, name: &str, lines: usize) -> io::Result<(Vec<String>, u64)> {
         use std::io::{Read, Seek, SeekFrom};
         let path = self.log_path(name);
         let mut file = match fs::File::open(&path) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
             Err(error) => return Err(error),
         };
         let len = file.metadata()?.len();
@@ -405,7 +405,7 @@ impl Supervisor {
         // the scan early, the first line is a partial tail and is
         // returned truncated to MAX_LINE instead of being dropped.
         let skip = all.len().saturating_sub(lines);
-        Ok(all[skip..].iter().map(|line| line.chars().take(MAX_LINE).collect()).collect())
+        Ok((all[skip..].iter().map(|line| line.chars().take(MAX_LINE).collect()).collect(), len))
     }
 
     /// Current log file size in bytes, 0 when no log exists yet.
@@ -451,7 +451,19 @@ impl Supervisor {
         }
         let mut buf = vec![0u8; take as usize];
         file.seek(SeekFrom::Start(offset))?;
-        file.read_exact(&mut buf)?;
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            match file.read(&mut buf[filled..])? {
+                0 => break,
+                n => filled += n,
+            }
+        }
+        if (filled as u64) < take {
+            // The file shrank between metadata and read
+            // (rotation, restart). Report truncation so the
+            // client restarts instead of erroring the poll.
+            return Ok((Vec::new(), 0, true));
+        }
         let Some(last_newline) = buf.iter().rposition(|b| *b == b'\n') else {
             // No complete line yet. Hold everything back, unless
             // the buffer is full: one line longer than the cap
@@ -681,7 +693,7 @@ mod tests {
         assert_eq!(sup.status("sleeper"), "running");
         assert!(sup.start(&service).await.is_err(), "double start must fail");
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let logs = sup.logs("sleeper", 10).unwrap();
+        let (logs, _) = sup.logs("sleeper", 10).unwrap();
         assert!(logs.iter().any(|line| line.contains("herd-log-line")), "{logs:?}");
         // Wait for the grandchild PID file to appear.
         let mut grandchild = None;
@@ -915,7 +927,7 @@ mod tests {
                 writeln!(file, "line-{i:06}").unwrap();
             }
         }
-        let lines = sup.logs("big", 10).unwrap();
+        let (lines, _) = sup.logs("big", 10).unwrap();
         assert_eq!(lines.len(), 10);
         assert_eq!(lines[0], "line-099990");
         assert_eq!(lines[9], "line-099999");
@@ -931,13 +943,13 @@ mod tests {
             file.write_all(giant.as_bytes()).unwrap();
             file.write_all(b"\nlast-line\n").unwrap();
         }
-        let lines = sup.logs("big", 10).unwrap();
+        let (lines, _) = sup.logs("big", 10).unwrap();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].len(), 64 * 1024, "giant line not truncated");
         assert!(lines[0].chars().all(|c| c == 'g'));
         assert_eq!(lines[1], "last-line");
         // Missing log file reads as empty, as before.
-        assert!(sup.logs("never-existed", 10).unwrap().is_empty());
+        assert!(sup.logs("never-existed", 10).unwrap().0.is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 
