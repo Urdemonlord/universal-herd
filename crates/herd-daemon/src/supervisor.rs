@@ -71,7 +71,11 @@ pub struct Supervisor {
 /// shim (npm, generic serve) cannot be spawned directly:
 /// `CreateProcess` does not run batch files, so it goes
 /// through `cmd /C` with the shim path as one argument. Same
-/// route as the npm version probe in runtimes.rs.
+/// route as the npm version probe in runtimes.rs. Quoting is
+/// std's job: since Rust 1.77 `Command` escapes arguments for
+/// batch files (the CVE-2024-24576 fix), so a shim path with
+/// spaces or `&` stays one argument instead of splitting the
+/// `cmd` line.
 fn service_command(binary: &Path, args: &[String]) -> Command {
     #[cfg(windows)]
     if binary.extension().is_some_and(|ext| ext == "cmd") {
@@ -535,6 +539,28 @@ mod tests {
         assert!(own > 0);
         assert!(!group_gone(own as u32), "own process group reported gone");
         assert!(group_gone(2_000_000_000), "absent process group reported alive");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn service_command_routes_cmd_shims_through_cmd() {
+        let shim = Path::new(r"C:\Program Files\nodejs\npm.cmd");
+        let command = service_command(shim, &["run".to_string(), "dev".to_string()]);
+        assert_eq!(command.as_std().get_program(), "cmd");
+        let args: Vec<_> = command.as_std().get_args().collect();
+        assert_eq!(
+            args,
+            [
+                std::ffi::OsStr::new("/C"),
+                shim.as_os_str(),
+                std::ffi::OsStr::new("run"),
+                std::ffi::OsStr::new("dev"),
+            ]
+        );
+        // A real executable spawns directly, no cmd wrapper.
+        let exe = Path::new(r"C:\Program Files\nodejs\node.exe");
+        let command = service_command(exe, &["--version".to_string()]);
+        assert_eq!(command.as_std().get_program(), exe.as_os_str());
     }
 
     #[test]

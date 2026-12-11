@@ -1232,11 +1232,26 @@ fn npm_binary(node_binary: &Path) -> Option<PathBuf> {
 }
 
 /// Last lines of a service log, for a serve failure error. The
-/// definition stays, so the full log stays readable.
+/// definition stays, so the full log stays readable. Only a
+/// bounded tail is read: a long-running service log grows
+/// without bound, and the error needs 20 lines, not the file.
 fn service_log_tail(log_path: &Path) -> String {
-    let Ok(text) = fs::read_to_string(log_path) else {
+    use std::io::{Read, Seek, SeekFrom};
+    const TAIL_BYTES: u64 = 64 * 1024;
+    let Ok(mut file) = fs::File::open(log_path) else {
         return String::new();
     };
+    let Ok(len) = file.metadata().map(|metadata| metadata.len()) else {
+        return String::new();
+    };
+    if len > TAIL_BYTES && file.seek(SeekFrom::Start(len - TAIL_BYTES)).is_err() {
+        return String::new();
+    }
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = text.lines().collect();
     let start = lines.len().saturating_sub(20);
     lines[start..].join("\n")
