@@ -1157,7 +1157,260 @@ fn php_service_def(
         port: Some(port),
         workdir: Some(project.to_string_lossy().into_owned()),
         kind: Some("php".to_string()),
+        env: Vec::new(),
     }
+}
+
+/// Service name for a generic served project: `site-<domain>`,
+/// domain escaped like `php_service_name`.
+fn site_service_name(domain: &str) -> String {
+    format!("site-{}", encode_service_domain(domain))
+}
+
+/// The start script for a Node.js project: `dev` first, then
+/// `start`, from `package.json` scripts. No script is a refusal
+/// that names what is missing. Herd never guesses a file to run.
+/// Malformed JSON is a refusal with the parse error.
+fn node_start_script(project: &Path) -> Result<String, String> {
+    let manifest = project.join("package.json");
+    let text = fs::read_to_string(&manifest)
+        .map_err(|error| format!("cannot read {}: {error}", manifest.display()))?;
+    let parsed: Value = serde_json::from_str(&text)
+        .map_err(|error| format!("{} is not valid JSON: {error}", manifest.display()))?;
+    let scripts = parsed.get("scripts");
+    for name in ["dev", "start"] {
+        if let Some(script) = scripts
+            .and_then(|scripts| scripts.get(name))
+            .and_then(Value::as_str)
+            .filter(|script| !script.trim().is_empty())
+        {
+            let _ = script;
+            return Ok(name.to_string());
+        }
+    }
+    Err(format!(
+        "project {} has no \"dev\" or \"start\" script in package.json; add one, for example \"dev\": \"node server.js\"",
+        project.display()
+    ))
+}
+
+/// The command as shown to the user before and after serve.
+fn node_serve_command(script: &str) -> String {
+    format!("npm run {script}")
+}
+
+/// Child env for a generic serve: `PORT` and `HOST` set by Herd,
+/// plus the resolved runtime bin dir prepended to `PATH` so a
+/// pinned node is the node npm runs. Nothing else. The project
+/// `.env` stays the project's business.
+fn generic_serve_env(port: u16, bin_dir: Option<&Path>) -> Vec<(String, String)> {
+    let mut env =
+        vec![("PORT".to_string(), port.to_string()), ("HOST".to_string(), "127.0.0.1".to_string())];
+    if let Some(bin_dir) = bin_dir {
+        let current = std::env::var_os("PATH").unwrap_or_default();
+        let mut dirs = vec![bin_dir.to_path_buf()];
+        dirs.extend(std::env::split_paths(&current));
+        if let Ok(joined) = std::env::join_paths(dirs) {
+            env.push(("PATH".to_string(), joined.to_string_lossy().into_owned()));
+        }
+    }
+    env
+}
+
+/// The npm binary for a resolved node: the sibling next to the
+/// node binary first (`npm.cmd` on Windows), then PATH.
+fn npm_binary(node_binary: &Path) -> Option<PathBuf> {
+    if let Some(dir) = node_binary.parent() {
+        for name in ["npm", "npm.cmd", "npm.exe"] {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    find_program("npm", &path_dirs())
+}
+
+/// Last lines of a service log, for a serve failure error. The
+/// definition stays, so the full log stays readable.
+fn service_log_tail(log_path: &Path) -> String {
+    let Ok(text) = fs::read_to_string(log_path) else {
+        return String::new();
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(20);
+    lines[start..].join("\n")
+}
+
+/// How long generic serve waits for the allocated port to
+/// accept before reporting serving with a warning.
+const GENERIC_SERVE_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Serve a Node.js project: `npm run <script>` as a supervisor
+/// service with `PORT` and `HOST` in its env. The proxy routes
+/// the domain to the port because the definition carries one
+/// and is running. Readiness is a TCP accept on the port. A
+/// process that exits first is an error with the log tail, and
+/// the definition stays. A live process that never accepts
+/// within the timeout is serving with a warning, because some
+/// frameworks bind late or bind their own port.
+async fn serve_node_project(
+    state: &Arc<DaemonState>,
+    id: Value,
+    path: &Path,
+    domain: &str,
+    resolved: &runtimes::ResolvedRuntime,
+    script: &str,
+) -> Response {
+    let name = site_service_name(domain);
+    if name.len() > MAX_SERVICE_NAME_LEN {
+        return invalid_params(
+            id,
+            format!(
+                "domain {domain:?} is too long to serve: the service name {name:?} exceeds {MAX_SERVICE_NAME_LEN} characters"
+            ),
+        );
+    }
+    let Some(npm) = npm_binary(&resolved.binary) else {
+        return internal_error(
+            id,
+            format!(
+                "npm not found next to {} or on PATH; install Node.js with npm first",
+                resolved.binary.display()
+            ),
+        );
+    };
+    let command = node_serve_command(script);
+    let path_text = path_string(path);
+    let mut last_error = String::new();
+    for _attempt in 0..SERVE_PORT_ATTEMPTS {
+        let port = match free_loopback_port().await {
+            Ok(port) => port,
+            Err(error) => {
+                return internal_error(id, format!("cannot allocate a port: {error}"));
+            }
+        };
+        let def = ServiceDef {
+            name: name.clone(),
+            command: npm.to_string_lossy().into_owned(),
+            args: vec!["run".to_string(), script.to_string()],
+            port: Some(port),
+            workdir: Some(path_text.clone()),
+            kind: Some("node".to_string()),
+            env: generic_serve_env(port, resolved.binary.parent()),
+        };
+        let started = {
+            let mut store = state.store.write().await;
+            let mut supervisor = state.supervisor.lock().await;
+            if supervisor.is_running(&name) {
+                let port = store
+                    .service(&name)
+                    .and_then(|def| def.port)
+                    .map(|port| format!(" (port {port})"))
+                    .unwrap_or_default();
+                return invalid_params(
+                    id,
+                    format!(
+                        "project {} is already serving at http://{domain}{port}",
+                        path.display()
+                    ),
+                );
+            }
+            // A stale definition from an earlier serve is ours
+            // to replace when it names this project and kind.
+            // Anything else with the same name is the user's.
+            if let Some(existing) = store.service(&name) {
+                let ours = existing.kind.as_deref() == Some("node")
+                    && existing
+                        .workdir
+                        .as_deref()
+                        .is_some_and(|workdir| same_project(Path::new(workdir), path));
+                if !ours {
+                    return invalid_params(
+                        id,
+                        format!(
+                            "service {name:?} already exists; remove it with `services.remove` first"
+                        ),
+                    );
+                }
+                if let Err(error) = store.apply(|s| s.remove_service(&name)) {
+                    return state_error(id, error);
+                }
+            }
+            match store.apply(|s| s.add_service(def.clone())) {
+                Ok(()) => supervisor.start(&def).await.map(|_| ()),
+                Err(error) => return state_error(id, error),
+            }
+        };
+        if let Err(message) = started {
+            // The definition stays, so the log stays readable.
+            // Retry with a fresh port: a bind collision exits
+            // the same way a broken script does.
+            let log_path = {
+                let supervisor = state.supervisor.lock().await;
+                supervisor.log_path(&name)
+            };
+            let tail = service_log_tail(&log_path);
+            last_error = if tail.is_empty() { message } else { format!("{message}\n{tail}") };
+            continue;
+        }
+        // Readiness: poll the port until it accepts, the
+        // process exits, or the timeout passes.
+        let deadline = tokio::time::Instant::now() + GENERIC_SERVE_READY_TIMEOUT;
+        loop {
+            if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                return Response::success(
+                    id,
+                    json!({
+                        "path": path_text, "domain": domain,
+                        "url": format!("http://{domain}"),
+                        "port": port, "runtime": "node",
+                        "version": resolved.version,
+                        "command": command,
+                    }),
+                );
+            }
+            let running = {
+                let mut supervisor = state.supervisor.lock().await;
+                supervisor.is_running(&name)
+            };
+            if !running {
+                let log_path = {
+                    let supervisor = state.supervisor.lock().await;
+                    supervisor.log_path(&name)
+                };
+                let tail = service_log_tail(&log_path);
+                last_error = format!("{command} exited before accepting on port {port}");
+                if !tail.is_empty() {
+                    last_error = format!("{last_error}\n{tail}");
+                }
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Response::success(
+                    id,
+                    json!({
+                        "path": path_text, "domain": domain,
+                        "url": format!("http://{domain}"),
+                        "port": port, "runtime": "node",
+                        "version": resolved.version,
+                        "command": command,
+                        "warning": format!(
+                            "{command} is running but did not accept on port {port} within {}s; it may ignore PORT or bind late, check the service log",
+                            GENERIC_SERVE_READY_TIMEOUT.as_secs()
+                        ),
+                    }),
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+    internal_error(
+        id,
+        format!(
+            "could not start {command} after {SERVE_PORT_ATTEMPTS} attempts; last error: {last_error}"
+        ),
+    )
 }
 
 /// A free loopback port: bind 127.0.0.1:0, read the port,
@@ -1972,9 +2225,18 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                                 .is_some_and(|workdir| same_project(Path::new(workdir), &p.path))
                     })
                     .map(|def| json!({"port": def.port}));
+                // Generic serve: the exact command a Node.js
+                // project would run, shown before first serve.
+                // Null for other kinds and when no script exists.
+                let serve_command = if p.kind == "Node.js" {
+                    node_start_script(&p.path).ok().map(|script| node_serve_command(&script))
+                } else {
+                    None
+                };
                 projects.push(json!({
                     "name": p.name, "path": p.path, "kind": p.kind, "manifest": p.manifest,
                     "domain": domain, "source": source, "runtime": runtime, "serving": serving,
+                    "serve_command": serve_command,
                 }));
             }
             Response::success(
@@ -2802,10 +3064,10 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             let _runtime_lock = state.runtimes.lock().await;
             // A known project with a domain, same check as
             // `projects.set_runtime`.
-            let (domain, pin) = {
+            let (domain, pin, kind) = {
                 let store = state.store.read().await;
                 let found = known_projects(&store, KNOWN_SCAN_DEPTH);
-                let Some((_, domain, _)) =
+                let Some((project, domain, _)) =
                     found.iter().find(|(p, _, _)| same_project(&p.path, &path))
                 else {
                     return invalid_params(
@@ -2828,12 +3090,28 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 let known_paths: Vec<PathBuf> =
                     found.iter().map(|(project, _, _)| project.path.clone()).collect();
                 let pin = pin_for_nearest_project(&store.state.runtime_pins, &known_paths, &path);
-                (domain, pin)
+                (domain, pin, project.kind.clone())
+            };
+            // Generic serve v1: PHP and Node.js only. Other
+            // kinds have no safe default command yet, so refuse
+            // and name the kind instead of guessing.
+            let runtime_name = match kind.as_str() {
+                "PHP" => "php",
+                "Node.js" => "node",
+                other => {
+                    return invalid_params(
+                        request.id,
+                        format!(
+                            "project {} is a {other} project; `projects.serve` serves PHP and Node.js projects",
+                            path.display()
+                        ),
+                    );
+                }
             };
             // A pin to another runtime is not silently ignored:
-            // serve only serves PHP (design Q6), so say so.
+            // the pin must match the project kind, so say so.
             if let Some(pin) = &pin
-                && pin.runtime != "php"
+                && pin.runtime != runtime_name
             {
                 let pinned = match &pin.version {
                     Some(version) => format!("{} {version}", pin.runtime),
@@ -2842,11 +3120,21 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 return invalid_params(
                     request.id,
                     format!(
-                        "project {} is pinned to {pinned}; `projects.serve` only serves PHP, clear the pin with `projects.clear_runtime` first",
+                        "project {} is pinned to {pinned}; `projects.serve` serves this {kind} project with {runtime_name}, clear the pin with `projects.clear_runtime` first",
                         path.display()
                     ),
                 );
             }
+            // Node.js: resolve the start script before anything
+            // else. No script means refuse. Never guess a file.
+            let node_script = if runtime_name == "node" {
+                match node_start_script(&path) {
+                    Ok(script) => Some(script),
+                    Err(message) => return invalid_params(request.id, message),
+                }
+            } else {
+                None
+            };
             // Resolve php via section 4.4, same pattern as
             // `runtimes.which`: PATH-only detection + companions,
             // resolve on a blocking thread (the system-manager
@@ -2864,7 +3152,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     pin.as_ref(),
                     &detected,
                     &companions,
-                    "php",
+                    runtime_name,
                 )
             })
             .await
@@ -2875,6 +3163,10 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     return internal_error(request.id, format!("resolve task failed: {error}"));
                 }
             };
+            if let Some(script) = node_script {
+                return serve_node_project(&state, request.id, &path, &domain, &resolved, &script)
+                    .await;
+            }
             let name = php_service_name(&domain);
             // Dumps (v0.4.0, Q13): a site with capture ON gets
             // the prepend arg in its `php -S` invocation. Read
@@ -3110,7 +3402,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 .services
                 .iter()
                 .filter(|def| {
-                    def.kind.as_deref() == Some("php")
+                    matches!(def.kind.as_deref(), Some("php") | Some("node"))
                         && def.workdir.as_deref().is_some_and(|workdir| {
                             same_project(Path::new(workdir), Path::new(&path))
                         })
@@ -3358,6 +3650,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 out.push(json!({
                     "name": def.name, "command": def.command, "args": def.args,
                     "port": def.port, "workdir": def.workdir, "kind": def.kind,
+                    "env": def.env,
                     "status": status,
                     "pid": supervisor.pid(&def.name),
                     "started_at": supervisor.started_at(&def.name).map(unix_secs),
@@ -3408,7 +3701,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 },
                 None => None,
             };
-            let def = ServiceDef { name, command, args, port, workdir, kind };
+            let def = ServiceDef { name, command, args, port, workdir, kind, env: Vec::new() };
             let mut store = state.store.write().await;
             match store.apply(|s| s.add_service(def.clone())) {
                 Ok(()) => Response::success(request.id, serde_json::to_value(def).unwrap()),
@@ -8530,6 +8823,52 @@ esac
         assert!(path.is_absolute(), "{path:?}");
         assert!(path.is_file());
         assert!(path.ends_with("routers/php-myapp-0test.php"), "{path:?}");
+    }
+
+    #[test]
+    fn node_start_script_prefers_dev_then_start() {
+        let guard = TempDirGuard::new("herd-node-script");
+        let project = guard.path().join("app");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(
+            project.join("package.json"),
+            r#"{"scripts": {"start": "node s.js", "dev": "node d.js"}}"#,
+        )
+        .unwrap();
+        assert_eq!(node_start_script(&project).unwrap(), "dev");
+        fs::write(project.join("package.json"), r#"{"scripts": {"start": "node s.js"}}"#).unwrap();
+        assert_eq!(node_start_script(&project).unwrap(), "start");
+    }
+
+    #[test]
+    fn node_start_script_refuses_missing_and_malformed() {
+        let guard = TempDirGuard::new("herd-node-script-bad");
+        let project = guard.path().join("app");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("package.json"), r#"{"scripts": {"test": "node t.js"}}"#).unwrap();
+        let error = node_start_script(&project).unwrap_err();
+        assert!(error.contains("no \"dev\" or \"start\" script"), "{error}");
+        fs::write(project.join("package.json"), "{not json").unwrap();
+        let error = node_start_script(&project).unwrap_err();
+        assert!(error.contains("not valid JSON"), "{error}");
+        fs::write(project.join("package.json"), r#"{"scripts": {"dev": "  "}}"#).unwrap();
+        assert!(node_start_script(&project).is_err());
+    }
+
+    #[test]
+    fn generic_serve_env_sets_port_host_and_path() {
+        let env = generic_serve_env(4321, Some(Path::new("/opt/node/bin")));
+        assert!(env.contains(&("PORT".to_string(), "4321".to_string())));
+        assert!(env.contains(&("HOST".to_string(), "127.0.0.1".to_string())));
+        let path = env.iter().find(|(key, _)| key == "PATH").expect("PATH set");
+        assert!(path.1.starts_with("/opt/node/bin"), "{}", path.1);
+        let env = generic_serve_env(4321, None);
+        assert_eq!(env.len(), 2);
+    }
+
+    #[test]
+    fn site_service_name_escapes_domain() {
+        assert_eq!(site_service_name("myapp.test"), "site-myapp-0test");
     }
 
     #[test]

@@ -915,6 +915,7 @@ pub fn cloudflared_service_def(
         port: None,
         workdir: Some(cloudflared_dir(config_dir).to_string_lossy().into_owned()),
         kind: Some("share".to_string()),
+        env: Vec::new(),
     }
 }
 
@@ -975,6 +976,7 @@ pub fn expose_service_def(
         port: None,
         workdir: Some(expose_dir(config_dir).to_string_lossy().into_owned()),
         kind: Some("share".to_string()),
+        env: Vec::new(),
     }
 }
 
@@ -1572,6 +1574,7 @@ mod tests {
                     port: None,
                     workdir: None,
                     kind: Some("share".to_string()),
+                    env: Vec::new(),
                 })?;
                 s.add_service(ServiceDef {
                     name: "mailpit".to_string(),
@@ -1580,6 +1583,7 @@ mod tests {
                     port: Some(8025),
                     workdir: None,
                     kind: Some("mail".to_string()),
+                    env: Vec::new(),
                 })?;
                 // A user service that merely starts with
                 // `share-` (no share kind) is not ours.
@@ -1590,6 +1594,7 @@ mod tests {
                     port: None,
                     workdir: None,
                     kind: None,
+                    env: Vec::new(),
                 })?;
                 Ok(())
             })

@@ -57,8 +57,9 @@ pub const DAEMON_LOCK_FILE: &str = "daemon.lock";
 /// Version 1 is the PR #30 schema (six tables). Version 2 (PR-A,
 /// v0.3.0) adds `runtime_installs` and `runtime_defaults` for the
 /// runtime registry. Version 3 (managed databases v1, v0.3.0)
-/// adds `db_services` for the database registry.
-pub const SCHEMA_VERSION: u32 = 3;
+/// adds `db_services` for the database registry. Version 4
+/// (generic serve) adds the `env` column to `services`.
+pub const SCHEMA_VERSION: u32 = 4;
 /// Version of the legacy JSON format, still checked while migrating.
 pub const STATE_VERSION: u32 = 1;
 
@@ -210,6 +211,11 @@ pub struct ServiceDef {
     /// (e.g. `"postgres"`), `None` for a fully custom command.
     #[serde(default)]
     pub kind: Option<String>,
+    /// Extra environment for the child, applied over the daemon
+    /// environment at spawn. Generic serve sets `PORT` and
+    /// `HOST` here (schema 4). Empty for every older definition.
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -419,9 +425,10 @@ impl StateStore {
             let state = read_state(&conn)?;
             // A version-1 database loads fine and is upgraded here,
             // in place, before the store is handed out: every
-            // `StateStore` ever returned holds a version-3 database.
+            // `StateStore` ever returned holds a version-4 database.
             migrate_schema_v1_to_v2(&mut conn)?;
             migrate_schema_v2_to_v3(&mut conn)?;
+            migrate_schema_v3_to_v4(&mut conn)?;
             // Repair a marker lost to a crash between the migration
             // rename and the marker write, or to a failed marker
             // write the operator retried past: the database is
@@ -790,7 +797,7 @@ const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS parked_paths(path TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS links(path TEXT PRIMARY KEY, domain TEXT NOT NULL UNIQUE);
-CREATE TABLE IF NOT EXISTS services(name TEXT PRIMARY KEY, command TEXT NOT NULL, args TEXT NOT NULL, port INTEGER, workdir TEXT, kind TEXT);
+CREATE TABLE IF NOT EXISTS services(name TEXT PRIMARY KEY, command TEXT NOT NULL, args TEXT NOT NULL, port INTEGER, workdir TEXT, kind TEXT, env TEXT NOT NULL DEFAULT '[]');
 CREATE TABLE IF NOT EXISTS runtime_pins(path TEXT PRIMARY KEY, runtime TEXT NOT NULL, version TEXT);
 CREATE TABLE IF NOT EXISTS domains(domain TEXT PRIMARY KEY, cert_file TEXT NOT NULL, key_file TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, issuer TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS runtime_installs(runtime TEXT NOT NULL, version TEXT NOT NULL, path TEXT NOT NULL, source TEXT NOT NULL, installed_at INTEGER NOT NULL, PRIMARY KEY (runtime, version));
@@ -826,12 +833,14 @@ fn write_state(conn: &mut Connection, state: &State, created: bool) -> StateResu
     }
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO services(name, command, args, port, workdir, kind) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO services(name, command, args, port, workdir, kind, env) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?;
         for service in &state.services {
             let args = serde_json::to_string(&service.args)
                 .map_err(|error| invalid(format!("cannot serialize service args: {error}")))?;
+            let env = serde_json::to_string(&service.env)
+                .map_err(|error| invalid(format!("cannot serialize service env: {error}")))?;
             stmt.execute(rusqlite::params![
                 service.name,
                 service.command,
@@ -839,6 +848,7 @@ fn write_state(conn: &mut Connection, state: &State, created: bool) -> StateResu
                 service.port.map(i64::from),
                 service.workdir,
                 service.kind,
+                env,
             ])?;
         }
     }
@@ -995,7 +1005,7 @@ fn ensure_schema(conn: &Connection, created: bool) -> StateResult<()> {
                 [SCHEMA_VERSION.to_string()],
             )?;
         }
-        Some("1") | Some("2") => {}
+        Some("1") | Some("2") | Some("3") => {}
         Some(other) => {
             return Err(invalid(format!(
                 "unsupported state schema version {other} (expected {SCHEMA_VERSION}); refusing to load"
@@ -1034,7 +1044,7 @@ fn validate_schema(conn: &Connection) -> StateResult<()> {
             "runtime_installs",
             "runtime_defaults",
         ],
-        Some("3") => &[
+        Some("3") | Some("4") => &[
             "meta",
             "parked_paths",
             "links",
@@ -1101,9 +1111,16 @@ fn read_state(conn: &Connection) -> StateResult<State> {
         }
     }
     {
-        let mut stmt = conn.prepare(
-            "SELECT name, command, args, port, workdir, kind FROM services ORDER BY rowid",
-        )?;
+        // The `env` column exists only on a version-4 database.
+        // Older databases load with empty env and are migrated by
+        // `load` right after this returns.
+        let has_env = stored_schema_version(conn)?.as_deref() == Some("4");
+        let sql = if has_env {
+            "SELECT name, command, args, port, workdir, kind, env FROM services ORDER BY rowid"
+        } else {
+            "SELECT name, command, args, port, workdir, kind, '[]' FROM services ORDER BY rowid"
+        };
+        let mut stmt = conn.prepare(sql)?;
         let rows = stmt.query_map([], |row| {
             let args_text: String = row.get(2)?;
             let args: Vec<String> = serde_json::from_str(&args_text).map_err(|error| {
@@ -1118,6 +1135,10 @@ fn read_state(conn: &Connection) -> StateResult<State> {
                     ))
                 })?),
             };
+            let env_text: String = row.get(6)?;
+            let env: Vec<(String, String)> = serde_json::from_str(&env_text).map_err(|error| {
+                rusqlite::Error::InvalidColumnName(format!("service env is corrupt: {error}"))
+            })?;
             Ok(ServiceDef {
                 name: row.get(0)?,
                 command: row.get(1)?,
@@ -1125,6 +1146,7 @@ fn read_state(conn: &Connection) -> StateResult<State> {
                 port,
                 workdir: row.get(4)?,
                 kind: row.get(5)?,
+                env,
             })
         })?;
         for row in rows {
@@ -1179,7 +1201,7 @@ fn read_state(conn: &Connection) -> StateResult<State> {
     // database loads with no database services and is migrated
     // right after this returns.
     let stored_version = stored_schema_version(conn)?;
-    if matches!(stored_version.as_deref(), Some("2") | Some("3")) {
+    if matches!(stored_version.as_deref(), Some("2") | Some("3") | Some("4")) {
         {
             let mut stmt = conn.prepare(
                 "SELECT runtime, version, path, source, installed_at \
@@ -1215,7 +1237,7 @@ fn read_state(conn: &Connection) -> StateResult<State> {
             }
         }
     }
-    if stored_version.as_deref() == Some("3") {
+    if matches!(stored_version.as_deref(), Some("3") | Some("4")) {
         let mut stmt = conn.prepare(
             "SELECT name, type, version, binary_dir, data_dir, port, source, autostart, installed_at \
              FROM db_services ORDER BY rowid",
@@ -1292,6 +1314,24 @@ fn migrate_schema_v2_to_v3(conn: &mut Connection) -> StateResult<()> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS db_services(name TEXT PRIMARY KEY, type TEXT NOT NULL, version TEXT NOT NULL, binary_dir TEXT NOT NULL, data_dir TEXT NOT NULL, port INTEGER NOT NULL, source TEXT NOT NULL, autostart INTEGER NOT NULL DEFAULT 0, installed_at INTEGER NOT NULL); \
          UPDATE meta SET value = '3' WHERE key = 'schema_version';",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Migrate a version-3 database to version 4 in place: add the
+/// `env` column to `services` with an empty default, so every
+/// existing definition keeps its exact behavior, and stamp the
+/// version. Same shape as `migrate_schema_v2_to_v3`: one
+/// transaction, idempotent.
+fn migrate_schema_v3_to_v4(conn: &mut Connection) -> StateResult<()> {
+    if stored_schema_version(conn)?.as_deref() != Some("3") {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "ALTER TABLE services ADD COLUMN env TEXT NOT NULL DEFAULT '[]'; \
+         UPDATE meta SET value = '4' WHERE key = 'schema_version';",
     )?;
     tx.commit()?;
     Ok(())
@@ -1424,6 +1464,7 @@ mod tests {
                 port: Some(6379),
                 workdir: None,
                 kind: Some("redis".into()),
+                env: Vec::new(),
             })
             .unwrap();
         store.save().unwrap();
@@ -1588,6 +1629,7 @@ mod tests {
             port: Some(6379),
             workdir: Some("/srv/projects".into()),
             kind: Some("redis".into()),
+            env: Vec::new(),
         }];
         state.runtime_pins = vec![
             RuntimePin {
@@ -1663,6 +1705,7 @@ mod tests {
                 port: None,
                 workdir: None,
                 kind: None,
+                env: Vec::new(),
             })
             .unwrap();
         store
@@ -1673,6 +1716,7 @@ mod tests {
                 port: None,
                 workdir: None,
                 kind: None,
+                env: Vec::new(),
             })
             .unwrap();
         store.save().unwrap();
@@ -1702,6 +1746,7 @@ mod tests {
                 port: None,
                 workdir: None,
                 kind: None,
+                env: Vec::new(),
             })
             .unwrap();
         store.save().unwrap();
@@ -1725,6 +1770,7 @@ mod tests {
                 port: None,
                 workdir: None,
                 kind: None,
+                env: Vec::new(),
             })
             .unwrap();
         store
@@ -1771,6 +1817,45 @@ mod tests {
         let reloaded = StateStore::load(&dir).unwrap();
         assert_eq!(reloaded.state.parked_paths.len(), 2);
         assert!(!reloaded.state.parked_paths.iter().any(|p| p == "/srv/changed"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn migration_from_schema_v3_adds_empty_env() {
+        // Build a version-3 database by hand: services has no
+        // env column. Load must migrate it to version 4, keep
+        // the service, and give it empty env. A saved env must
+        // then round-trip.
+        let dir = tmp_dir("sqlite-migrate-v3");
+        let db_path = dir.join(STATE_FILE);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL); \
+                 INSERT INTO meta VALUES ('schema_version', '3'); \
+                 CREATE TABLE parked_paths(path TEXT PRIMARY KEY); \
+                 CREATE TABLE links(path TEXT PRIMARY KEY, domain TEXT NOT NULL UNIQUE); \
+                 CREATE TABLE services(name TEXT PRIMARY KEY, command TEXT NOT NULL, args TEXT NOT NULL, port INTEGER, workdir TEXT, kind TEXT); \
+                 INSERT INTO services VALUES ('web', 'node', '[]', 3000, '/srv/web', 'node'); \
+                 CREATE TABLE runtime_pins(path TEXT PRIMARY KEY, runtime TEXT NOT NULL, version TEXT); \
+                 CREATE TABLE domains(domain TEXT PRIMARY KEY, cert_file TEXT NOT NULL, key_file TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, issuer TEXT NOT NULL); \
+                 CREATE TABLE runtime_installs(runtime TEXT NOT NULL, version TEXT NOT NULL, path TEXT NOT NULL, source TEXT NOT NULL, installed_at INTEGER NOT NULL, PRIMARY KEY (runtime, version)); \
+                 CREATE TABLE runtime_defaults(runtime TEXT PRIMARY KEY, version TEXT NOT NULL); \
+                 CREATE TABLE db_services(name TEXT PRIMARY KEY, type TEXT NOT NULL, version TEXT NOT NULL, binary_dir TEXT NOT NULL, data_dir TEXT NOT NULL, port INTEGER NOT NULL, source TEXT NOT NULL, autostart INTEGER NOT NULL DEFAULT 0, installed_at INTEGER NOT NULL);",
+            )
+            .unwrap();
+        }
+        let mut store = StateStore::load(&dir).unwrap();
+        assert_eq!(store.state.services.len(), 1);
+        assert_eq!(store.state.services[0].env, Vec::<(String, String)>::new());
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            assert_eq!(stored_schema_version(&conn).unwrap().as_deref(), Some("4"));
+        }
+        store.state.services[0].env = vec![("PORT".to_string(), "3000".to_string())];
+        store.save().unwrap();
+        let reloaded = StateStore::load(&dir).unwrap();
+        assert_eq!(reloaded.state.services[0].env, vec![("PORT".to_string(), "3000".to_string())]);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2141,8 +2226,8 @@ mod tests {
 
     /// A version-1 database (the PR #30 schema, built here by hand
     /// from the v1 DDL because current code never creates one) loads
-    /// with its rows intact and is migrated to version 3 in place
-    /// (via version 2, then version 3, in one load).
+    /// with its rows intact and is migrated to version 4 in place
+    /// (via versions 2 and 3, in one load).
     #[test]
     fn schema_v1_database_migrates_to_v2_on_load() {
         let dir = tmp_dir("schema-v1-migration");
@@ -2176,7 +2261,7 @@ mod tests {
             })
             .unwrap()
         };
-        assert_eq!(version, "3");
+        assert_eq!(version, "4");
         // A second load is a no-op migration, and new rows persist.
         store
             .set_runtime_install(RuntimeInstall {
@@ -2212,7 +2297,7 @@ mod tests {
 
     /// A version-2 database (built here by hand from the v2 DDL)
     /// loads with its registry rows intact and is migrated to
-    /// version 3 in place, gaining an empty `db_services` table.
+    /// version 4 in place, gaining an empty `db_services` table.
     #[test]
     fn schema_v2_database_migrates_to_v3_on_load() {
         let dir = tmp_dir("schema-v2-migration");
@@ -2245,7 +2330,7 @@ mod tests {
             })
             .unwrap()
         };
-        assert_eq!(version, "3");
+        assert_eq!(version, "4");
         // A second load is a no-op migration.
         let reloaded = StateStore::load(&dir).unwrap();
         assert_eq!(reloaded.state.runtime_installs.len(), 1);

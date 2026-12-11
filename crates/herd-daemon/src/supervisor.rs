@@ -67,6 +67,23 @@ pub struct Supervisor {
     logs_dir: PathBuf,
 }
 
+/// Build the spawn command for a service. On Windows a `.cmd`
+/// shim (npm, generic serve) cannot be spawned directly:
+/// `CreateProcess` does not run batch files, so it goes
+/// through `cmd /C` with the shim path as one argument. Same
+/// route as the npm version probe in runtimes.rs.
+fn service_command(binary: &Path, args: &[String]) -> Command {
+    #[cfg(windows)]
+    if binary.extension().is_some_and(|ext| ext == "cmd") {
+        let mut command = Command::new("cmd");
+        command.arg("/C").arg(binary).args(args);
+        return command;
+    }
+    let mut command = Command::new(binary);
+    command.args(args);
+    command
+}
+
 impl Supervisor {
     pub fn new(logs_dir: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(&logs_dir)?;
@@ -205,13 +222,13 @@ impl Supervisor {
             log_file.try_clone().map_err(|error| format!("cannot open log file: {error}"))?,
         );
         let stderr = Stdio::from(log_file);
-        let mut command = Command::new(binary);
-        command
-            .args(&def.args)
-            .stdout(stdout)
-            .stderr(stderr)
-            .stdin(Stdio::null())
-            .kill_on_drop(false);
+        let mut command = service_command(&binary, &def.args);
+        command.stdout(stdout).stderr(stderr).stdin(Stdio::null()).kill_on_drop(false);
+        // Definition env over the inherited daemon environment
+        // (schema 4). Generic serve sets PORT and HOST here.
+        for (key, value) in &def.env {
+            command.env(key, value);
+        }
         if let Some(workdir) = &def.workdir {
             command.current_dir(workdir);
         }
@@ -481,6 +498,7 @@ mod tests {
             port,
             workdir: None,
             kind: None,
+            env: Vec::new(),
         }
     }
 
