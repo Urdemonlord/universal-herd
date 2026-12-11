@@ -1199,6 +1199,109 @@ fn node_serve_command(script: &str) -> String {
     format!("npm run {script}")
 }
 
+/// How a Python project is served. Chosen from marker files in
+/// the project root, in priority order. Herd never guesses a
+/// file to run: no marker is a refusal naming what was looked
+/// for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PythonPlan {
+    /// Django: `manage.py` in the root. The port is an
+    /// argument, Django does not read the `PORT` env.
+    Django,
+    /// FastAPI/Starlette style: uvicorn named in
+    /// `pyproject.toml` or `requirements.txt`, ASGI app in
+    /// `main.py` (module `main`) or `app/main.py` (module
+    /// `app.main`).
+    Uvicorn { module: String },
+    /// A plain entry script that reads `PORT` and `HOST`.
+    Script { file: String },
+}
+
+impl PythonPlan {
+    /// Args after the python binary, for one allocated port.
+    fn args(&self, port: u16) -> Vec<String> {
+        match self {
+            PythonPlan::Django => vec![
+                "manage.py".to_string(),
+                "runserver".to_string(),
+                format!("127.0.0.1:{port}"),
+                "--noreload".to_string(),
+            ],
+            PythonPlan::Uvicorn { module } => vec![
+                "-m".to_string(),
+                "uvicorn".to_string(),
+                format!("{module}:app"),
+                "--host".to_string(),
+                "127.0.0.1".to_string(),
+                "--port".to_string(),
+                port.to_string(),
+            ],
+            PythonPlan::Script { file } => vec![file.clone()],
+        }
+    }
+
+    /// The command as shown to the user. `PORT` stands for the
+    /// allocated port, known only at serve time.
+    fn display(&self) -> String {
+        match self {
+            PythonPlan::Django => {
+                "python manage.py runserver 127.0.0.1:PORT --noreload".to_string()
+            }
+            PythonPlan::Uvicorn { module } => {
+                format!("python -m uvicorn {module}:app --host 127.0.0.1 --port PORT")
+            }
+            PythonPlan::Script { file } => format!("python {file}"),
+        }
+    }
+}
+
+/// Uvicorn named as a dependency. Plain text scan of
+/// `pyproject.toml` and `requirements.txt`, case-insensitive.
+/// A comment mentioning uvicorn also matches; that limit is
+/// accepted, the serve then fails visibly in the log instead
+/// of silently running something else.
+fn mentions_uvicorn(project: &Path) -> bool {
+    ["pyproject.toml", "requirements.txt"].iter().any(|name| {
+        fs::read_to_string(project.join(name))
+            .map(|text| text.to_lowercase().contains("uvicorn"))
+            .unwrap_or(false)
+    })
+}
+
+fn python_plan(project: &Path) -> Result<PythonPlan, String> {
+    if project.join("manage.py").is_file() {
+        return Ok(PythonPlan::Django);
+    }
+    if mentions_uvicorn(project) {
+        if project.join("main.py").is_file() {
+            return Ok(PythonPlan::Uvicorn { module: "main".to_string() });
+        }
+        if project.join("app").join("main.py").is_file() {
+            return Ok(PythonPlan::Uvicorn { module: "app.main".to_string() });
+        }
+    }
+    for file in ["main.py", "app.py"] {
+        if project.join(file).is_file() {
+            return Ok(PythonPlan::Script { file: file.to_string() });
+        }
+    }
+    Err(format!(
+        "project {} has no Python entry Herd can serve; looked for manage.py, uvicorn in pyproject.toml or requirements.txt with main.py or app/main.py, main.py, and app.py",
+        project.display()
+    ))
+}
+
+/// The project venv python, when `.venv` exists in the root.
+/// It beats PATH, because the venv holds the project
+/// dependencies. An explicit runtime pin beats the venv.
+fn venv_python(project: &Path) -> Option<PathBuf> {
+    let candidates = [
+        project.join(".venv").join("bin").join("python"),
+        project.join(".venv").join("Scripts").join("python.exe"),
+    ];
+    candidates.into_iter().find(|candidate| candidate.is_file())
+}
+
 /// Child env for a generic serve: `PORT` and `HOST` set by Herd,
 /// plus the resolved runtime bin dir prepended to `PATH` so a
 /// pinned node is the node npm runs. Nothing else. The project
@@ -1269,13 +1372,26 @@ const GENERIC_SERVE_READY_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// the definition stays. A live process that never accepts
 /// within the timeout is serving with a warning, because some
 /// frameworks bind late or bind their own port.
-async fn serve_node_project(
+struct GenericServe {
+    /// Service definition kind: `node` or `python`.
+    kind: &'static str,
+    /// Runtime name in the result: `node` or `python`.
+    runtime: &'static str,
+    version: Option<String>,
+    binary: PathBuf,
+    /// Command as shown to the user.
+    command: String,
+    /// Extra child env beyond PORT, HOST, and PATH.
+    extra_env: Vec<(String, String)>,
+}
+
+async fn serve_generic_project(
     state: &Arc<DaemonState>,
     id: Value,
     path: &Path,
     domain: &str,
-    resolved: &runtimes::ResolvedRuntime,
-    script: &str,
+    serve: GenericServe,
+    args_for_port: impl Fn(u16) -> Vec<String>,
 ) -> Response {
     let name = site_service_name(domain);
     if name.len() > MAX_SERVICE_NAME_LEN {
@@ -1286,16 +1402,7 @@ async fn serve_node_project(
             ),
         );
     }
-    let Some(npm) = npm_binary(&resolved.binary) else {
-        return internal_error(
-            id,
-            format!(
-                "npm not found next to {} or on PATH; install Node.js with npm first",
-                resolved.binary.display()
-            ),
-        );
-    };
-    let command = node_serve_command(script);
+    let command = serve.command.clone();
     let path_text = path_string(path);
     let mut last_error = String::new();
     for _attempt in 0..SERVE_PORT_ATTEMPTS {
@@ -1305,14 +1412,16 @@ async fn serve_node_project(
                 return internal_error(id, format!("cannot allocate a port: {error}"));
             }
         };
+        let mut env = generic_serve_env(port, serve.binary.parent());
+        env.extend(serve.extra_env.iter().cloned());
         let def = ServiceDef {
             name: name.clone(),
-            command: npm.to_string_lossy().into_owned(),
-            args: vec!["run".to_string(), script.to_string()],
+            command: serve.binary.to_string_lossy().into_owned(),
+            args: args_for_port(port),
             port: Some(port),
             workdir: Some(path_text.clone()),
-            kind: Some("node".to_string()),
-            env: generic_serve_env(port, resolved.binary.parent()),
+            kind: Some(serve.kind.to_string()),
+            env,
         };
         let started = {
             let mut store = state.store.write().await;
@@ -1335,7 +1444,7 @@ async fn serve_node_project(
             // to replace when it names this project and kind.
             // Anything else with the same name is the user's.
             if let Some(existing) = store.service(&name) {
-                let ours = existing.kind.as_deref() == Some("node")
+                let ours = existing.kind.as_deref() == Some(serve.kind)
                     && existing
                         .workdir
                         .as_deref()
@@ -1379,8 +1488,8 @@ async fn serve_node_project(
                     json!({
                         "path": path_text, "domain": domain,
                         "url": format!("http://{domain}"),
-                        "port": port, "runtime": "node",
-                        "version": resolved.version,
+                        "port": port, "runtime": serve.runtime,
+                        "version": serve.version,
                         "command": command,
                     }),
                 );
@@ -1407,8 +1516,8 @@ async fn serve_node_project(
                     json!({
                         "path": path_text, "domain": domain,
                         "url": format!("http://{domain}"),
-                        "port": port, "runtime": "node",
-                        "version": resolved.version,
+                        "port": port, "runtime": serve.runtime,
+                        "version": serve.version,
                         "command": command,
                         "warning": format!(
                             "{command} is running but did not accept on port {port} within {}s; it may ignore PORT or bind late, check the service log",
@@ -2241,11 +2350,13 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                                 .is_some_and(|workdir| same_project(Path::new(workdir), &p.path))
                     })
                     .map(|def| json!({"port": def.port}));
-                // Generic serve: the exact command a Node.js
-                // project would run, shown before first serve.
+                // Generic serve: the exact command a Node.js or
+                // Python project would run, shown before first serve.
                 // Null for other kinds and when no script exists.
                 let serve_command = if p.kind == "Node.js" {
                     node_start_script(&p.path).ok().map(|script| node_serve_command(&script))
+                } else if p.kind == "Python" {
+                    python_plan(&p.path).ok().map(|plan| plan.display())
                 } else {
                     None
                 };
@@ -3108,17 +3219,18 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 let pin = pin_for_nearest_project(&store.state.runtime_pins, &known_paths, &path);
                 (domain, pin, project.kind.clone())
             };
-            // Generic serve v1: PHP and Node.js only. Other
+            // Generic serve: PHP, Node.js, and Python. Other
             // kinds have no safe default command yet, so refuse
             // and name the kind instead of guessing.
             let runtime_name = match kind.as_str() {
                 "PHP" => "php",
                 "Node.js" => "node",
+                "Python" => "python",
                 other => {
                     return invalid_params(
                         request.id,
                         format!(
-                            "project {} is a {other} project; `projects.serve` serves PHP and Node.js projects",
+                            "project {} is a {other} project; `projects.serve` serves PHP, Node.js, and Python projects",
                             path.display()
                         ),
                     );
@@ -3151,6 +3263,43 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             } else {
                 None
             };
+            // Python: resolve the entry plan the same way. No
+            // marker means refuse. Never guess a file.
+            let python = if runtime_name == "python" {
+                match python_plan(&path) {
+                    Ok(plan) => Some(plan),
+                    Err(message) => return invalid_params(request.id, message),
+                }
+            } else {
+                None
+            };
+            // A project venv beats PATH for Python, because it
+            // holds the project dependencies. An explicit pin
+            // beats the venv. The venv path needs no runtime
+            // resolution, so serve straight from it.
+            if let Some(plan) = &python
+                && pin.is_none()
+                && let Some(binary) = venv_python(&path)
+            {
+                let serve = GenericServe {
+                    kind: "python",
+                    runtime: "python",
+                    version: None,
+                    binary,
+                    command: plan.display(),
+                    extra_env: vec![("PYTHONUNBUFFERED".to_string(), "1".to_string())],
+                };
+                let plan = plan.clone();
+                return serve_generic_project(
+                    &state,
+                    request.id,
+                    &path,
+                    &domain,
+                    serve,
+                    move |port| plan.args(port),
+                )
+                .await;
+            }
             // Resolve php via section 4.4, same pattern as
             // `runtimes.which`: PATH-only detection + companions,
             // resolve on a blocking thread (the system-manager
@@ -3180,8 +3329,53 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 }
             };
             if let Some(script) = node_script {
-                return serve_node_project(&state, request.id, &path, &domain, &resolved, &script)
-                    .await;
+                let Some(npm) = npm_binary(&resolved.binary) else {
+                    return internal_error(
+                        request.id,
+                        format!(
+                            "npm not found next to {} or on PATH; install Node.js with npm first",
+                            resolved.binary.display()
+                        ),
+                    );
+                };
+                let serve = GenericServe {
+                    kind: "node",
+                    runtime: "node",
+                    version: Some(resolved.version.clone()),
+                    binary: npm,
+                    command: node_serve_command(&script),
+                    extra_env: Vec::new(),
+                };
+                return serve_generic_project(
+                    &state,
+                    request.id,
+                    &path,
+                    &domain,
+                    serve,
+                    move |_| vec!["run".to_string(), script.clone()],
+                )
+                .await;
+            }
+            if let Some(plan) = python {
+                // No venv, or an explicit pin: the resolved
+                // Python binary runs the plan.
+                let serve = GenericServe {
+                    kind: "python",
+                    runtime: "python",
+                    version: Some(resolved.version.clone()),
+                    binary: resolved.binary.clone(),
+                    command: plan.display(),
+                    extra_env: vec![("PYTHONUNBUFFERED".to_string(), "1".to_string())],
+                };
+                return serve_generic_project(
+                    &state,
+                    request.id,
+                    &path,
+                    &domain,
+                    serve,
+                    move |port| plan.args(port),
+                )
+                .await;
             }
             let name = php_service_name(&domain);
             // Dumps (v0.4.0, Q13): a site with capture ON gets
@@ -3418,7 +3612,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 .services
                 .iter()
                 .filter(|def| {
-                    matches!(def.kind.as_deref(), Some("php") | Some("node"))
+                    matches!(def.kind.as_deref(), Some("php") | Some("node") | Some("python"))
                         && def.workdir.as_deref().is_some_and(|workdir| {
                             same_project(Path::new(workdir), Path::new(&path))
                         })
@@ -8886,6 +9080,66 @@ esac
         assert!(error.contains("not valid JSON"), "{error}");
         fs::write(project.join("package.json"), r#"{"scripts": {"dev": "  "}}"#).unwrap();
         assert!(node_start_script(&project).is_err());
+    }
+
+    #[test]
+    fn python_plan_priority_order() {
+        let guard = TempDirGuard::new("herd-python-plan");
+        let project = guard.path().join("app");
+        fs::create_dir_all(project.join("app")).unwrap();
+        // No marker: refusal names what was looked for.
+        let error = python_plan(&project).unwrap_err();
+        assert!(error.contains("manage.py"), "{error}");
+        assert!(error.contains("uvicorn"), "{error}");
+        assert!(error.contains("app.py"), "{error}");
+        // app.py alone.
+        fs::write(project.join("app.py"), "").unwrap();
+        assert_eq!(
+            python_plan(&project).unwrap(),
+            PythonPlan::Script { file: "app.py".to_string() }
+        );
+        // main.py beats app.py.
+        fs::write(project.join("main.py"), "").unwrap();
+        assert_eq!(
+            python_plan(&project).unwrap(),
+            PythonPlan::Script { file: "main.py".to_string() }
+        );
+        // Uvicorn named: main.py becomes the ASGI module.
+        fs::write(project.join("requirements.txt"), "fastapi\nuvicorn\n").unwrap();
+        assert_eq!(
+            python_plan(&project).unwrap(),
+            PythonPlan::Uvicorn { module: "main".to_string() }
+        );
+        // app/main.py when no root main.py.
+        fs::remove_file(project.join("main.py")).unwrap();
+        fs::write(project.join("app").join("main.py"), "").unwrap();
+        assert_eq!(
+            python_plan(&project).unwrap(),
+            PythonPlan::Uvicorn { module: "app.main".to_string() }
+        );
+        // Django beats everything.
+        fs::write(project.join("manage.py"), "").unwrap();
+        assert_eq!(python_plan(&project).unwrap(), PythonPlan::Django);
+        assert_eq!(
+            PythonPlan::Django.args(8000),
+            ["manage.py", "runserver", "127.0.0.1:8000", "--noreload"]
+        );
+        assert_eq!(
+            PythonPlan::Uvicorn { module: "app.main".to_string() }.args(8000),
+            ["-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000"]
+        );
+    }
+
+    #[test]
+    fn venv_python_found_in_dot_venv() {
+        let guard = TempDirGuard::new("herd-python-venv");
+        let project = guard.path().join("app");
+        fs::create_dir_all(&project).unwrap();
+        assert_eq!(venv_python(&project), None);
+        let bin = project.join(".venv").join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("python"), "").unwrap();
+        assert_eq!(venv_python(&project), Some(bin.join("python")));
     }
 
     #[test]
