@@ -478,14 +478,23 @@ pub fn expose_local_config_path(config_dir: &Path) -> PathBuf {
 pub fn detect_system_expose() -> Option<PathBuf> {
     // Through `runtimes::resolve_command`, not the raw PATH:
     // same result in production, and tests can prepend a fake
-    // bin dir without mutating the process environment.
-    if let Some(path) = crate::runtimes::resolve_command("expose") {
-        return Some(path);
+    // bin dir without mutating the process environment. The
+    // executable bit is checked here: `find_program` only
+    // proves a file exists, and a non-executable `expose` on
+    // PATH must not count as installed.
+    let found = crate::runtimes::resolve_command("expose").or_else(|| {
+        if cfg!(windows) { crate::runtimes::resolve_command("expose.exe") } else { None }
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let executable = fs::metadata(&found)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0);
+        if !executable {
+            return None;
+        }
     }
-    if cfg!(windows) {
-        return crate::runtimes::resolve_command("expose.exe");
-    }
-    None
+    Some(found)
 }
 
 /// Whether a managed PHAR is in place. `share.status` reports

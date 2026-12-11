@@ -1017,17 +1017,6 @@ async fn expose_manual_restart_url_correction() {
     client.ok("share.stop", json!({"site": "myapp.test"})).await;
 }
 
-/// Real download install, env-gated like
-/// `live_mailpit_download_install` in `mail_pr1.rs`: the first
-/// `share.start` provisions the pinned 2026.12.0 asset from
-/// GitHub (SHA-256 verified) and the binary reports that
-/// version. In the sandbox the tunnel itself cannot come up
-/// (the egress proxy blocks `api.trycloudflare.com` with 403),
-/// so the start errors — but the download already happened and
-/// `share.status` proves it. On a machine with real egress the
-/// start succeeds instead; either way the status assertions
-/// below hold. Run manually with
-/// `HERD_LIVE_DOWNLOAD=1 cargo test -- --ignored`.
 /// Holds `TEST_PATH_LOCK` for a whole test body (guard struct
 /// field, so clippy's await_holding_lock stays quiet).
 struct PathLockGuard {
@@ -1125,6 +1114,17 @@ async fn expose_system_binary_starts_without_php() {
     client.ok("share.stop", json!({"site": "myapp.test"})).await;
 }
 
+/// Real download install, env-gated like
+/// `live_mailpit_download_install` in `mail_pr1.rs`: the first
+/// `share.start` provisions the pinned 2026.12.0 asset from
+/// GitHub (SHA-256 verified) and the binary reports that
+/// version. In the sandbox the tunnel itself cannot come up
+/// (the egress proxy blocks `api.trycloudflare.com` with 403),
+/// so the start errors, but the download already happened and
+/// `share.status` proves it. On a machine with real egress the
+/// start succeeds instead; either way the status assertions
+/// below hold. Run manually with
+/// `HERD_LIVE_DOWNLOAD=1 cargo test -- --ignored`.
 #[tokio::test]
 #[ignore]
 async fn live_cloudflared_download_install() {
