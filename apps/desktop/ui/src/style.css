@@ -362,6 +362,7 @@ h1 { font-size: 30px; font-weight: 800; letter-spacing: -0.5px; margin: 0; }
 .kind-tag {
   display: inline-block; background: var(--surface-muted); color: var(--ink);
   border-radius: 2px; padding: 3px 8px; font-size: 12px; font-weight: 600;
+  white-space: nowrap;
 }
 
 /* ---------- runtime pin (v0.4.0) ---------- */
