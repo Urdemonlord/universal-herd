@@ -64,10 +64,13 @@ pub mod env;
 pub mod gpg;
 pub mod install;
 pub mod mail;
+pub mod managed_http;
 pub mod proxy;
 pub mod runtimes;
+pub mod search;
 pub mod share;
 pub mod state;
+pub mod storage;
 pub mod supervisor;
 pub mod tls;
 pub mod trust;
@@ -202,6 +205,13 @@ pub struct DaemonState {
     /// does NOT take it: it uses the `wire` lock like
     /// `db.wire_env`, because wiring is config, not lifecycle.
     mail: Mutex<()>,
+    /// Serializes search and storage lifecycle operations,
+    /// same shape and lock order as `mail`. One lock for
+    /// both: they never need to run lifecycle work at the
+    /// same time, and one lock cannot deadlock with itself.
+    /// `search.wire_env` and `storage.wire_env` do not take
+    /// it; they use the `wire` lock like `mail.wire_env`.
+    managed: Mutex<()>,
     /// Serializes share lifecycle operations: `share.start` and
     /// `share.stop` both take this lock and hold it through the
     /// whole handler, so a stop cannot remove the service
@@ -270,6 +280,7 @@ impl DaemonState {
             db: Mutex::new(()),
             wire: Mutex::new(()),
             mail: Mutex::new(()),
+            managed: Mutex::new(()),
             share: Mutex::new(()),
             shares: Mutex::new(HashMap::new()),
             dumps: Mutex::new(DumpsState::default()),
@@ -333,6 +344,13 @@ pub async fn run() -> Result<()> {
     {
         let state = Arc::clone(&state);
         tokio::spawn(async move { start_autostart_mail(&state).await });
+    }
+    // Search and storage (protocol 1.19): installed services
+    // start with the daemon, same rule as Mail. Secrets are
+    // injected into the child env here, never stored.
+    {
+        let state = Arc::clone(&state);
+        tokio::spawn(async move { start_autostart_managed(&state).await });
     }
     // Dumps (v0.4.0, Q12): the dump server listens on
     // 127.0.0.1:9912 from boot, so a capture started before any
@@ -1628,6 +1646,270 @@ async fn start_autostart_mail(state: &DaemonState) {
 async fn mail_is_running(state: &DaemonState) -> bool {
     let mut supervisor = state.supervisor.lock().await;
     supervisor.is_running(MAILPIT_SERVICE_NAME)
+}
+
+/// Search and storage (protocol 1.19): installed services
+/// start with the daemon, same rule as Mail. The secret env
+/// is injected into the spawn definition only; the stored
+/// definition never carries it.
+async fn start_autostart_managed(state: &DaemonState) {
+    for (name, env) in [
+        (
+            search::MEILISEARCH_SERVICE_NAME,
+            search::read_master_key(state.config_dir())
+                .map(|key| vec![("MEILI_MASTER_KEY".to_string(), key)]),
+        ),
+        (
+            storage::MINIO_SERVICE_NAME,
+            storage::read_credentials(state.config_dir()).map(|credentials| {
+                vec![
+                    ("MINIO_ROOT_USER".to_string(), credentials.user),
+                    ("MINIO_ROOT_PASSWORD".to_string(), credentials.password),
+                ]
+            }),
+        ),
+    ] {
+        let def = {
+            let store = state.store.read().await;
+            store.service(name).cloned()
+        };
+        let Some(mut def) = def else { continue };
+        let Some(env) = env else {
+            warn!(service = name, "installed but its secret file is missing; not autostarting");
+            continue;
+        };
+        def.env = env;
+        let mut supervisor = state.supervisor.lock().await;
+        if supervisor.is_running(name) {
+            continue;
+        }
+        match supervisor.start(&def).await {
+            Ok(pid) => info!(service = name, pid, "autostarted managed service"),
+            Err(message) => {
+                warn!(service = name, %message, "failed to autostart managed service")
+            }
+        }
+    }
+}
+
+/// Start failure message for a managed service: reason, log
+/// path, and log tail. The tail can name a bind conflict.
+/// Secrets are never in argv or env dumps, so the tail is
+/// safe to return.
+async fn managed_start_failure_message(state: &DaemonState, name: &str, reason: &str) -> String {
+    let (log_path, tail) = {
+        let supervisor = state.supervisor.lock().await;
+        let path = supervisor.log_path(name);
+        let tail = supervisor.logs(name, 10).map(|(lines, _)| lines).unwrap_or_default();
+        (path, tail)
+    };
+    let mut message = format!("{reason}; check {}", log_path.display());
+    if !tail.is_empty() {
+        message.push_str("\nlast log lines:\n");
+        message.push_str(&tail.join("\n"));
+    }
+    message
+}
+
+/// Shared uninstall for search and storage: stop, remove the
+/// managed binary only when the daemon downloaded it, remove
+/// the log and the definition, keep data unless
+/// `delete_data`. Returns an error response on failure.
+async fn managed_uninstall(
+    state: &DaemonState,
+    request_id: Value,
+    name: &str,
+    label: &str,
+    managed_binary: PathBuf,
+    dir: PathBuf,
+    delete_data: bool,
+) -> Result<(), Response> {
+    let def = {
+        let store = state.store.read().await;
+        match store.service(name).cloned() {
+            Some(def) => def,
+            None => {
+                return Err(invalid_params(
+                    request_id,
+                    format!("{label} is not installed; run its install method first"),
+                ));
+            }
+        }
+    };
+    let log_path = {
+        let mut supervisor = state.supervisor.lock().await;
+        let log_path = supervisor.log_path(name);
+        if supervisor.is_running(name)
+            && let Err(message) = supervisor.stop(name).await
+        {
+            return Err(internal_error(request_id, message));
+        }
+        log_path
+    };
+    let binary = PathBuf::from(&def.command);
+    if binary == managed_binary {
+        match fs::remove_file(&binary) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(internal_error(
+                    request_id,
+                    format!("cannot remove {}: {error}", binary.display()),
+                ));
+            }
+        }
+    }
+    if let Err(error) = remove_file_if_exists(&log_path) {
+        return Err(internal_error(request_id, error));
+    }
+    {
+        let mut store = state.store.write().await;
+        if let Err(error) = store.apply(|s| s.remove_service(name)) {
+            return Err(state_error(request_id, error));
+        }
+    }
+    if delete_data {
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(internal_error(
+                    request_id,
+                    format!(
+                        "{label} was uninstalled but {} could not be removed: {error}",
+                        dir.display()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn delete_data_param(request: &Request) -> Result<bool, Response> {
+    match request.params.get("delete_data") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(invalid_params(request.id.clone(), "params.delete_data must be a boolean")),
+    }
+}
+
+/// Shared `wire_env` for search and storage. Same scope and
+/// locking shape as `mail.wire_env`: known Laravel project
+/// only, scope check before any side effect, `wire` lock
+/// held from revalidation through the atomic `.env` write
+/// with its one-time backup. Install is not required; the
+/// secret is created on demand so the wired values match
+/// the service when it is installed later.
+async fn managed_wire_env(
+    state: &DaemonState,
+    request: &Request,
+    method: &str,
+    writes: Vec<(String, String)>,
+) -> Response {
+    let path = match canonical_dir(request, "path") {
+        Ok(path) => path,
+        Err(response) => return response,
+    };
+    let state_snapshot = {
+        let store = state.store.read().await;
+        store.state.clone()
+    };
+    let path_for_task = path.clone();
+    let method_owned = method.to_string();
+    let scoped = tokio::task::spawn_blocking(move || {
+        let known = known_projects_in(&state_snapshot, KNOWN_SCAN_DEPTH);
+        if !known.iter().any(|(project, _, _)| same_project(&project.path, &path_for_task)) {
+            return Err(format!(
+                "project at {} is not known to the daemon; park its parent with projects.park or link it with projects.link first",
+                path_for_task.display()
+            ));
+        }
+        if !env::looks_like_laravel(&path_for_task) {
+            return Err(format!(
+                "project at {} does not look like Laravel (no artisan file and no laravel/framework in composer.json); {method_owned} only wires Laravel projects",
+                path_for_task.display()
+            ));
+        }
+        Ok(())
+    })
+    .await;
+    match scoped {
+        Ok(Ok(())) => {}
+        Ok(Err(message)) => return invalid_params(request.id.clone(), message),
+        Err(error) => {
+            return internal_error(request.id.clone(), format!("scope check task failed: {error}"));
+        }
+    }
+    let path_for_task = path.clone();
+    let writes_for_task = writes.clone();
+    let validated = tokio::task::spawn_blocking(move || {
+        env::validate_env_writes(&path_for_task.join(".env"), &writes_for_task, None)
+    })
+    .await;
+    match validated {
+        Ok(Ok(())) => {}
+        Ok(Err(message)) => return invalid_params(request.id.clone(), message),
+        Err(error) => {
+            return internal_error(
+                request.id.clone(),
+                format!("wire validation task failed: {error}"),
+            );
+        }
+    }
+    let _wire_guard = state.wire.lock().await;
+    let still_known = {
+        let store = state.store.read().await;
+        let snapshot = store.state.clone();
+        drop(store);
+        let path_for_scan = path.clone();
+        tokio::task::spawn_blocking(move || {
+            known_projects_in(&snapshot, KNOWN_SCAN_DEPTH)
+                .iter()
+                .any(|(candidate, _, _)| same_project(&candidate.path, &path_for_scan))
+        })
+        .await
+    };
+    let still_known = match still_known {
+        Ok(known) => known,
+        Err(error) => {
+            return internal_error(
+                request.id.clone(),
+                format!("wire revalidation task failed: {error}"),
+            );
+        }
+    };
+    if !still_known {
+        return invalid_params(
+            request.id.clone(),
+            format!(
+                "project at {} is no longer known to the daemon (its registration was removed during the wire); park its parent with projects.park or link it with projects.link first",
+                path.display()
+            ),
+        );
+    }
+    let path_for_task = path.clone();
+    let edited = tokio::task::spawn_blocking(move || {
+        env::apply_env_writes(&path_for_task.join(".env"), &writes, None)
+    })
+    .await;
+    let result = match edited {
+        Ok(Ok(result)) => result,
+        Ok(Err(message)) => return internal_error(request.id.clone(), message),
+        Err(error) => {
+            return internal_error(request.id.clone(), format!("wire task failed: {error}"));
+        }
+    };
+    let backup = result.backup.map(|path| path.to_string_lossy().into_owned());
+    Response::success(
+        request.id.clone(),
+        json!({
+            "path": path.display().to_string(),
+            "keys": result.keys,
+            "backup": backup,
+            "note": "run `php artisan config:clear` in the project so Laravel picks up the new values (cached config ignores .env changes)",
+        }),
+    )
 }
 
 /// Start/readiness failure message: the reason, the supervisor
@@ -6059,6 +6341,419 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     "note": note,
                 }),
             )
+        }
+        "search.install" => {
+            let _managed_lock = state.managed.lock().await;
+            {
+                let store = state.store.read().await;
+                if store.service(search::MEILISEARCH_SERVICE_NAME).is_some() {
+                    return invalid_params(request.id, "meilisearch is already installed");
+                }
+            }
+            let config_dir = state.config_dir().to_path_buf();
+            let installed = match tokio::task::spawn_blocking(move || {
+                search::install_meilisearch(&config_dir, &RustlsHttpClient::new())
+            })
+            .await
+            {
+                Ok(Ok(installed)) => installed,
+                Ok(Err(message)) => return internal_error(request.id, message),
+                Err(error) => {
+                    return internal_error(
+                        request.id,
+                        format!("search install task failed: {error}"),
+                    );
+                }
+            };
+            let def = search::meilisearch_service_def(&installed.path, state.config_dir());
+            let mut store = state.store.write().await;
+            match store.apply(|s| s.add_service(def)) {
+                Ok(()) => Response::success(
+                    request.id,
+                    json!({
+                        "version": installed.version,
+                        "source": installed.source,
+                        "path": installed.path.display().to_string(),
+                        "port": search::MEILISEARCH_PORT,
+                    }),
+                ),
+                Err(error) => {
+                    if installed.source == "downloaded" {
+                        let _ = fs::remove_file(&installed.path);
+                    }
+                    state_error(request.id, error)
+                }
+            }
+        }
+        "search.uninstall" => {
+            let delete_data = match delete_data_param(&request) {
+                Ok(value) => value,
+                Err(response) => return response,
+            };
+            let _managed_lock = state.managed.lock().await;
+            match managed_uninstall(
+                &state,
+                request.id.clone(),
+                search::MEILISEARCH_SERVICE_NAME,
+                "meilisearch",
+                search::meilisearch_binary_path(state.config_dir()),
+                search::meilisearch_dir(state.config_dir()),
+                delete_data,
+            )
+            .await
+            {
+                Ok(()) => Response::success(request.id, json!({"removed": true})),
+                Err(response) => response,
+            }
+        }
+        "search.start" => {
+            let _managed_lock = state.managed.lock().await;
+            let mut def = {
+                let store = state.store.read().await;
+                match store.service(search::MEILISEARCH_SERVICE_NAME).cloned() {
+                    Some(def) => def,
+                    None => {
+                        return invalid_params(
+                            request.id,
+                            "meilisearch is not installed; run search.install first",
+                        );
+                    }
+                }
+            };
+            {
+                let mut supervisor = state.supervisor.lock().await;
+                if supervisor.is_running(search::MEILISEARCH_SERVICE_NAME) {
+                    return Response::success(request.id, json!({"running": true}));
+                }
+            }
+            let config_dir = state.config_dir().to_path_buf();
+            let key =
+                match tokio::task::spawn_blocking(move || search::ensure_master_key(&config_dir))
+                    .await
+                {
+                    Ok(Ok(key)) => key,
+                    Ok(Err(message)) => return internal_error(request.id, message),
+                    Err(error) => {
+                        return internal_error(
+                            request.id,
+                            format!("master key task failed: {error}"),
+                        );
+                    }
+                };
+            def.env = vec![("MEILI_MASTER_KEY".to_string(), key)];
+            if let Err(error) = {
+                let mut supervisor = state.supervisor.lock().await;
+                supervisor.start(&def).await
+            } {
+                let message = managed_start_failure_message(
+                    &state,
+                    search::MEILISEARCH_SERVICE_NAME,
+                    &format!("could not start meilisearch: {error}"),
+                )
+                .await;
+                return internal_error(request.id, message);
+            }
+            if let Err(error) = search::wait_meilisearch_ready().await {
+                {
+                    let mut supervisor = state.supervisor.lock().await;
+                    let _ = supervisor.stop(search::MEILISEARCH_SERVICE_NAME).await;
+                }
+                let message = managed_start_failure_message(
+                    &state,
+                    search::MEILISEARCH_SERVICE_NAME,
+                    &format!("meilisearch started but did not become ready: {error}"),
+                )
+                .await;
+                return internal_error(request.id, message);
+            }
+            Response::success(request.id, json!({"running": true}))
+        }
+        "search.stop" => {
+            let _managed_lock = state.managed.lock().await;
+            let mut supervisor = state.supervisor.lock().await;
+            if !supervisor.is_running(search::MEILISEARCH_SERVICE_NAME) {
+                return Response::success(request.id, json!({"running": false}));
+            }
+            match supervisor.stop(search::MEILISEARCH_SERVICE_NAME).await {
+                Ok(_) => Response::success(request.id, json!({"running": false})),
+                Err(error) => internal_error(request.id, error),
+            }
+        }
+        "search.status" => {
+            let (installed, running) = {
+                let store = state.store.read().await;
+                let installed = store.service(search::MEILISEARCH_SERVICE_NAME).is_some();
+                drop(store);
+                let mut supervisor = state.supervisor.lock().await;
+                let running = supervisor.is_running(search::MEILISEARCH_SERVICE_NAME);
+                (installed, running)
+            };
+            Response::success(
+                request.id,
+                json!({
+                    "installed": installed,
+                    "running": running,
+                    "port": search::MEILISEARCH_PORT,
+                    "host": format!("http://127.0.0.1:{}", search::MEILISEARCH_PORT),
+                    "version": search::MEILISEARCH_VERSION,
+                }),
+            )
+        }
+        "search.config" => {
+            let config_dir = state.config_dir().to_path_buf();
+            let key =
+                match tokio::task::spawn_blocking(move || search::ensure_master_key(&config_dir))
+                    .await
+                {
+                    Ok(Ok(key)) => key,
+                    Ok(Err(message)) => return internal_error(request.id, message),
+                    Err(error) => {
+                        return internal_error(
+                            request.id,
+                            format!("master key task failed: {error}"),
+                        );
+                    }
+                };
+            Response::success(
+                request.id,
+                json!({
+                    "host": format!("http://127.0.0.1:{}", search::MEILISEARCH_PORT),
+                    "port": search::MEILISEARCH_PORT,
+                    "env": search::search_config_env(&key),
+                }),
+            )
+        }
+        "search.wire_env" => {
+            let config_dir = state.config_dir().to_path_buf();
+            let key =
+                match tokio::task::spawn_blocking(move || search::ensure_master_key(&config_dir))
+                    .await
+                {
+                    Ok(Ok(key)) => key,
+                    Ok(Err(message)) => return internal_error(request.id, message),
+                    Err(error) => {
+                        return internal_error(
+                            request.id,
+                            format!("master key task failed: {error}"),
+                        );
+                    }
+                };
+            managed_wire_env(&state, &request, "search.wire_env", search::search_env_writes(&key))
+                .await
+        }
+        "storage.install" => {
+            let _managed_lock = state.managed.lock().await;
+            {
+                let store = state.store.read().await;
+                if store.service(storage::MINIO_SERVICE_NAME).is_some() {
+                    return invalid_params(request.id, "minio is already installed");
+                }
+            }
+            let config_dir = state.config_dir().to_path_buf();
+            let installed = match tokio::task::spawn_blocking(move || {
+                storage::install_minio(&config_dir, &RustlsHttpClient::new())
+            })
+            .await
+            {
+                Ok(Ok(installed)) => installed,
+                Ok(Err(message)) => return internal_error(request.id, message),
+                Err(error) => {
+                    return internal_error(
+                        request.id,
+                        format!("storage install task failed: {error}"),
+                    );
+                }
+            };
+            let def = storage::minio_service_def(&installed.path, state.config_dir());
+            let mut store = state.store.write().await;
+            match store.apply(|s| s.add_service(def)) {
+                Ok(()) => Response::success(
+                    request.id,
+                    json!({
+                        "version": installed.version,
+                        "source": installed.source,
+                        "path": installed.path.display().to_string(),
+                        "api_port": storage::MINIO_API_PORT,
+                        "console_port": storage::MINIO_CONSOLE_PORT,
+                    }),
+                ),
+                Err(error) => {
+                    if installed.source == "downloaded" {
+                        let _ = fs::remove_file(&installed.path);
+                    }
+                    state_error(request.id, error)
+                }
+            }
+        }
+        "storage.uninstall" => {
+            let delete_data = match delete_data_param(&request) {
+                Ok(value) => value,
+                Err(response) => return response,
+            };
+            let _managed_lock = state.managed.lock().await;
+            match managed_uninstall(
+                &state,
+                request.id.clone(),
+                storage::MINIO_SERVICE_NAME,
+                "minio",
+                storage::minio_binary_path(state.config_dir()),
+                storage::minio_dir(state.config_dir()),
+                delete_data,
+            )
+            .await
+            {
+                Ok(()) => Response::success(request.id, json!({"removed": true})),
+                Err(response) => response,
+            }
+        }
+        "storage.start" => {
+            let _managed_lock = state.managed.lock().await;
+            let mut def = {
+                let store = state.store.read().await;
+                match store.service(storage::MINIO_SERVICE_NAME).cloned() {
+                    Some(def) => def,
+                    None => {
+                        return invalid_params(
+                            request.id,
+                            "minio is not installed; run storage.install first",
+                        );
+                    }
+                }
+            };
+            {
+                let mut supervisor = state.supervisor.lock().await;
+                if supervisor.is_running(storage::MINIO_SERVICE_NAME) {
+                    return Response::success(request.id, json!({"running": true}));
+                }
+            }
+            let config_dir = state.config_dir().to_path_buf();
+            let credentials =
+                match tokio::task::spawn_blocking(move || storage::ensure_credentials(&config_dir))
+                    .await
+                {
+                    Ok(Ok(credentials)) => credentials,
+                    Ok(Err(message)) => return internal_error(request.id, message),
+                    Err(error) => {
+                        return internal_error(
+                            request.id,
+                            format!("credentials task failed: {error}"),
+                        );
+                    }
+                };
+            def.env = vec![
+                ("MINIO_ROOT_USER".to_string(), credentials.user),
+                ("MINIO_ROOT_PASSWORD".to_string(), credentials.password),
+            ];
+            if let Err(error) = {
+                let mut supervisor = state.supervisor.lock().await;
+                supervisor.start(&def).await
+            } {
+                let message = managed_start_failure_message(
+                    &state,
+                    storage::MINIO_SERVICE_NAME,
+                    &format!("could not start minio: {error}"),
+                )
+                .await;
+                return internal_error(request.id, message);
+            }
+            if let Err(error) = storage::wait_minio_ready().await {
+                {
+                    let mut supervisor = state.supervisor.lock().await;
+                    let _ = supervisor.stop(storage::MINIO_SERVICE_NAME).await;
+                }
+                let message = managed_start_failure_message(
+                    &state,
+                    storage::MINIO_SERVICE_NAME,
+                    &format!("minio started but did not become ready: {error}"),
+                )
+                .await;
+                return internal_error(request.id, message);
+            }
+            Response::success(request.id, json!({"running": true}))
+        }
+        "storage.stop" => {
+            let _managed_lock = state.managed.lock().await;
+            let mut supervisor = state.supervisor.lock().await;
+            if !supervisor.is_running(storage::MINIO_SERVICE_NAME) {
+                return Response::success(request.id, json!({"running": false}));
+            }
+            match supervisor.stop(storage::MINIO_SERVICE_NAME).await {
+                Ok(_) => Response::success(request.id, json!({"running": false})),
+                Err(error) => internal_error(request.id, error),
+            }
+        }
+        "storage.status" => {
+            let (installed, running) = {
+                let store = state.store.read().await;
+                let installed = store.service(storage::MINIO_SERVICE_NAME).is_some();
+                drop(store);
+                let mut supervisor = state.supervisor.lock().await;
+                let running = supervisor.is_running(storage::MINIO_SERVICE_NAME);
+                (installed, running)
+            };
+            Response::success(
+                request.id,
+                json!({
+                    "installed": installed,
+                    "running": running,
+                    "api_port": storage::MINIO_API_PORT,
+                    "console_port": storage::MINIO_CONSOLE_PORT,
+                    "endpoint": format!("http://127.0.0.1:{}", storage::MINIO_API_PORT),
+                    "console": format!("http://127.0.0.1:{}", storage::MINIO_CONSOLE_PORT),
+                    "version": storage::MINIO_VERSION,
+                    "engine": "silo (MinIO community fork)",
+                }),
+            )
+        }
+        "storage.config" => {
+            let config_dir = state.config_dir().to_path_buf();
+            let credentials =
+                match tokio::task::spawn_blocking(move || storage::ensure_credentials(&config_dir))
+                    .await
+                {
+                    Ok(Ok(credentials)) => credentials,
+                    Ok(Err(message)) => return internal_error(request.id, message),
+                    Err(error) => {
+                        return internal_error(
+                            request.id,
+                            format!("credentials task failed: {error}"),
+                        );
+                    }
+                };
+            Response::success(
+                request.id,
+                json!({
+                    "endpoint": format!("http://127.0.0.1:{}", storage::MINIO_API_PORT),
+                    "console": format!("http://127.0.0.1:{}", storage::MINIO_CONSOLE_PORT),
+                    "api_port": storage::MINIO_API_PORT,
+                    "console_port": storage::MINIO_CONSOLE_PORT,
+                    "bucket": storage::MINIO_DEFAULT_BUCKET,
+                    "env": storage::storage_config_env(&credentials),
+                }),
+            )
+        }
+        "storage.wire_env" => {
+            let config_dir = state.config_dir().to_path_buf();
+            let credentials =
+                match tokio::task::spawn_blocking(move || storage::ensure_credentials(&config_dir))
+                    .await
+                {
+                    Ok(Ok(credentials)) => credentials,
+                    Ok(Err(message)) => return internal_error(request.id, message),
+                    Err(error) => {
+                        return internal_error(
+                            request.id,
+                            format!("credentials task failed: {error}"),
+                        );
+                    }
+                };
+            managed_wire_env(
+                &state,
+                &request,
+                "storage.wire_env",
+                storage::storage_env_writes(&credentials),
+            )
+            .await
         }
         "share.start" => {
             let _share_lock = state.share.lock().await;

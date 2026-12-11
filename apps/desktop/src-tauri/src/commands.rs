@@ -383,6 +383,86 @@ pub async fn mail_wire_env(path: String, username: Option<String>) -> Result<Val
 }
 
 #[tauri::command]
+pub async fn search_status() -> Result<Value, String> {
+    client::call("search.status", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn search_config() -> Result<Value, String> {
+    client::call("search.config", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn search_install() -> Result<Value, String> {
+    client::call("search.install", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn search_uninstall(delete_data: Option<bool>) -> Result<Value, String> {
+    let mut params = serde_json::Map::new();
+    if let Some(delete_data) = delete_data {
+        params.insert("delete_data".into(), json!(delete_data));
+    }
+    client::call("search.uninstall", Value::Object(params)).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn search_start() -> Result<Value, String> {
+    client::call("search.start", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn search_stop() -> Result<Value, String> {
+    client::call("search.stop", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn search_wire_env(path: String) -> Result<Value, String> {
+    let absolute = canonical_dir(&path)?;
+    client::call("search.wire_env", json!({"path": absolute})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn storage_status() -> Result<Value, String> {
+    client::call("storage.status", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn storage_config() -> Result<Value, String> {
+    client::call("storage.config", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn storage_install() -> Result<Value, String> {
+    client::call("storage.install", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn storage_uninstall(delete_data: Option<bool>) -> Result<Value, String> {
+    let mut params = serde_json::Map::new();
+    if let Some(delete_data) = delete_data {
+        params.insert("delete_data".into(), json!(delete_data));
+    }
+    client::call("storage.uninstall", Value::Object(params)).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn storage_start() -> Result<Value, String> {
+    client::call("storage.start", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn storage_stop() -> Result<Value, String> {
+    client::call("storage.stop", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn storage_wire_env(path: String) -> Result<Value, String> {
+    let absolute = canonical_dir(&path)?;
+    client::call("storage.wire_env", json!({"path": absolute})).await.map_err(err_string)
+}
+
+#[tauri::command]
 pub async fn share_start(
     site: String,
     provider: Option<String>,
