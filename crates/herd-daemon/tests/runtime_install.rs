@@ -349,7 +349,7 @@ async fn schema_v1_database_loads_through_the_daemon() {
     }
     let (mut client, _port) = start_daemon(&config_dir).await;
     let status = client.ok("system.status", json!({})).await;
-    assert_eq!(status["protocol"], "1.15");
+    assert_eq!(status["protocol"], "1.16");
     let listed = client.ok("runtimes.list", json!({})).await;
     assert!(listed["runtimes"].is_array());
     // The database on disk is version 3 now.

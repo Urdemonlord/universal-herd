@@ -14,7 +14,10 @@
 //! definition in the `services` table — without downloading
 //! anything. The fake prints the real quick-tunnel log box
 //! (verbatim shape from the sources in `share.rs`) and sleeps
-//! until SIGTERM, so `share.start` parses a URL from it.
+//! until SIGTERM, so `share.start` parses a URL from it. The
+//! expose tests seed the same way: a fake PHP script as the
+//! command, a dummy PHAR as the first arg, and the fake
+//! prints the real connection table.
 //!
 //! Unix only: the fake binaries are shell scripts, like the
 //! `db_v1.rs` shims.
@@ -270,12 +273,14 @@ async fn share_status_uninstalled_and_protocol() {
     let (mut client, _port) = start_daemon(config.path()).await;
 
     let status = client.ok("system.status", json!({})).await;
-    assert_eq!(status["protocol"], "1.15");
+    assert_eq!(status["protocol"], "1.16");
 
     let status = client.ok("share.status", json!({})).await;
-    assert_eq!(status["provider"], "cloudflared");
-    assert_eq!(status["installed"], false);
-    assert!(status["version"].is_null(), "no version when not installed");
+    assert_eq!(status["cloudflared"]["installed"], false);
+    assert!(status["cloudflared"]["version"].is_null(), "no version when not installed");
+    assert_eq!(status["expose"]["installed"], false);
+    assert!(status["expose"]["version"].is_null(), "no PHAR downloaded yet");
+    assert_eq!(status["expose"]["token_set"], false);
 
     let listed = client.ok("share.list", json!({})).await;
     assert_eq!(listed["shares"], json!([]), "no shares at boot");
@@ -340,8 +345,9 @@ async fn share_start_stop_end_to_end_with_fake() {
     // The seeded binary is the managed one, so status reports
     // it installed with the fake's version.
     let status = client.ok("share.status", json!({})).await;
-    assert_eq!(status["installed"], true);
-    assert_eq!(status["version"], "2026.12.0");
+    assert_eq!(status["cloudflared"]["installed"], true);
+    assert_eq!(status["cloudflared"]["version"], "2026.12.0");
+    assert_eq!(status["expose"]["token_set"], false);
 
     // Stop: the share is gone, the definition and the log go
     // with it (a stopped share leaves nothing behind), and the
@@ -384,13 +390,15 @@ async fn share_start_refuses_unknown_site_and_expose_params() {
     let message = client.err_message("share.start", json!({"site": "ghost.test"})).await;
     assert!(message.contains("not known"), "{message}");
 
-    // Expose-only provider and params are refused, never
+    // Expose-only params are refused for cloudflared, never
     // silently ignored (a caller that asked for a subdomain
-    // must know it did not get one).
+    // must know it did not get one). The expose provider
+    // itself is accepted since protocol 1.16; without a
+    // stored token it fails with the token error instead.
     let message = client
         .err_message("share.start", json!({"site": "myapp.test", "provider": "expose"}))
         .await;
-    assert!(message.contains("unknown provider"), "{message}");
+    assert!(message.contains("herd share token"), "{message}");
     for field in ["server", "subdomain", "basic_auth"] {
         let params = json!({"site": "myapp.test", field: "x"});
         let message = client.err_message("share.start", params).await;
@@ -703,6 +711,307 @@ async fn share_start_failure_keeps_the_definition() {
     assert!(!message.contains("not known"), "{message}");
 }
 
+/// A fake PHP running a fake Expose PHAR: records its argv to
+/// `argv_path`, prints the connection table the real client
+/// prints (shape from `app/Client.php` in exposedev/expose
+/// 3.2.4, ANSI codes included), then sleeps until SIGTERM.
+/// The subdomain is baked into the script, like the fake
+/// cloudflared host.
+fn write_fake_expose_php(
+    path: &std::path::Path,
+    subdomain: &str,
+    argv_path: &std::path::Path,
+) -> std::path::PathBuf {
+    let script = format!(
+        "#!/bin/sh\n\
+        printf '%s\\n' \"$@\" > '{argv}'\n\
+        printf '\\033c'\n\
+        printf '%s\\n' '   _____'\n\
+        printf '%s\\n' '  | ____|_  ___ __   ___  ___  ___'\n\
+        printf '%s\\n' ' > Expose'\n\
+        printf '%s\\n' '  Shared site:   http://myapp.test'\n\
+        printf '%s\\n' '  Dashboard:     http://127.0.0.1:4040'\n\
+        printf '\\033[1m  Public URL:\\033[0m    https://{subdomain}.sharedwithexpose.com\\n'\n\
+        exec sleep 3600\n",
+        argv = argv_path.display(),
+        subdomain = subdomain,
+    );
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    path.to_path_buf()
+}
+
+/// Seed a `share-myapp-test` definition in the exact shape an
+/// expose `share.start` writes (fake PHP command, PHAR prefix
+/// arg, share target, workdir `<config>/expose`), plus a dummy
+/// PHAR file so status sees the managed install. This is the
+/// seed the production flow writes, minus the download and
+/// the PHP resolution.
+async fn seed_expose_def(client: &mut Client, config: &TempDirGuard, fake_php: &std::path::Path) {
+    let expose_dir = config.path().join("expose");
+    fs::create_dir_all(&expose_dir).unwrap();
+    let phar = expose_dir.join("expose.phar");
+    fs::write(&phar, b"fake phar").unwrap();
+    client
+        .ok(
+            "services.create",
+            json!({
+                "name": "share-myapp-test",
+                "command": fake_php.to_string_lossy(),
+                "args": [phar.to_string_lossy(), "share", "http://myapp.test",
+                         "--no-interaction", "--no-ansi"],
+                "workdir": expose_dir.to_string_lossy(),
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn expose_start_stop_end_to_end_with_fake() {
+    let config = TempDirGuard::new("herd-share-expose-e2e");
+    let (mut client, _port) = start_daemon(config.path()).await;
+    known_myapp(&mut client, &config).await;
+
+    let stored = client.ok("share.set_token", json!({"token": "fake-token-123"})).await;
+    assert_eq!(stored["stored"], true);
+    assert_eq!(stored["token_set"], true);
+    assert!(!stored.to_string().contains("fake-token-123"), "token must not be echoed");
+
+    let argv_path = config.path().join("fake-argv.txt");
+    let fake_php =
+        write_fake_expose_php(&config.path().join("fake-php"), "calm-velvet-falcon", &argv_path);
+    seed_expose_def(&mut client, &config, &fake_php).await;
+
+    let started = client
+        .ok(
+            "share.start",
+            json!({
+                "site": "myapp.test",
+                "provider": "expose",
+                "server": "free",
+                "subdomain": "calm-velvet-falcon",
+                "basic_auth": "user:pass",
+            }),
+        )
+        .await;
+    assert_eq!(started["site"], "myapp.test");
+    assert_eq!(started["provider"], "expose");
+    assert_eq!(started["url"], "https://calm-velvet-falcon.sharedwithexpose.com");
+    assert_eq!(started["dashboard"], "http://127.0.0.1:4040");
+
+    // Idempotent start: the same URL, no second tunnel.
+    let again = client.ok("share.start", json!({"site": "myapp.test", "provider": "expose"})).await;
+    assert_eq!(again["url"], started["url"]);
+
+    // The fake recorded the exact argv the handler built, and
+    // the token is not in it.
+    let argv = fs::read_to_string(&argv_path).unwrap();
+    assert!(argv.contains("expose.phar\n"), "{argv}");
+    assert!(argv.contains("share\n"), "{argv}");
+    assert!(argv.contains("http://myapp.test\n"), "{argv}");
+    assert!(argv.contains("--subdomain=calm-velvet-falcon\n"), "{argv}");
+    assert!(argv.contains("--server=free\n"), "{argv}");
+    assert!(argv.contains("--basicAuth=user:pass\n"), "{argv}");
+    assert!(argv.contains("--no-interaction\n"), "{argv}");
+    assert!(!argv.contains("fake-token-123"), "token must not reach argv: {argv}");
+
+    // The token lives in its 0600 file and in the generated
+    // client config (also 0600), nowhere else.
+    let token_path = config.path().join("expose-token");
+    assert_eq!(fs::read_to_string(&token_path).unwrap(), "fake-token-123\n");
+    assert_eq!(fs::metadata(&token_path).unwrap().permissions().mode() & 0o777, 0o600);
+    let local_config = config.path().join("expose").join(".expose.php");
+    let local_config_text = fs::read_to_string(&local_config).unwrap();
+    assert!(local_config_text.contains("'auth_token' => 'fake-token-123'"), "{local_config_text}");
+    assert_eq!(fs::metadata(&local_config).unwrap().permissions().mode() & 0o777, 0o600);
+
+    let listed = client.ok("share.list", json!({})).await;
+    let shares = listed["shares"].as_array().unwrap();
+    assert_eq!(shares.len(), 1);
+    assert_eq!(shares[0]["provider"], "expose");
+    assert_eq!(shares[0]["url"], started["url"]);
+
+    let fetched = client.ok("share.url", json!({"site": "myapp.test"})).await;
+    assert_eq!(fetched["url"], started["url"]);
+
+    // Status: the dummy PHAR is not the pinned one, so the
+    // version is null; the token is reported as set.
+    let status = client.ok("share.status", json!({})).await;
+    assert_eq!(status["expose"]["installed"], true);
+    assert!(status["expose"]["version"].is_null(), "dummy PHAR is not the pin: {status}");
+    assert_eq!(status["expose"]["token_set"], true);
+
+    // Stop removes the definition and the log; the token and
+    // the PHAR stay for the next start.
+    let stopped = client.ok("share.stop", json!({"site": "myapp.test"})).await;
+    assert_eq!(stopped["sharing"], false);
+    let listed = client.ok("share.list", json!({})).await;
+    assert_eq!(listed["shares"], json!([]));
+    let services = client.ok("services.list", json!({})).await;
+    let names: Vec<&str> = services["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    assert!(!names.contains(&"share-myapp-test"), "stop must remove the def: {names:?}");
+    assert!(token_path.exists(), "stop must keep the token");
+    assert!(config.path().join("expose").join("expose.phar").exists(), "stop must keep the PHAR");
+}
+
+#[tokio::test]
+async fn expose_without_token_refuses_and_spawns_nothing() {
+    let config = TempDirGuard::new("herd-share-expose-no-token");
+    let (mut client, _port) = start_daemon(config.path()).await;
+    known_myapp(&mut client, &config).await;
+
+    // No token stored: a clear error naming the fix, and no
+    // definition is created (nothing spawns).
+    let response =
+        client.call("share.start", json!({"site": "myapp.test", "provider": "expose"})).await;
+    let error = response.error.expect("expose without a token must fail");
+    assert_ne!(error.code, -32602, "not a generic params error: {}", error.message);
+    assert!(error.message.contains("herd share token"), "{}", error.message);
+    let services = client.ok("services.list", json!({})).await;
+    let names: Vec<&str> = services["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    assert!(!names.contains(&"share-myapp-test"), "nothing may spawn: {names:?}");
+
+    // Same with a seeded definition: still refused, and the
+    // tunnel does not run.
+    let argv_path = config.path().join("fake-argv.txt");
+    let fake_php =
+        write_fake_expose_php(&config.path().join("fake-php"), "calm-velvet-falcon", &argv_path);
+    seed_expose_def(&mut client, &config, &fake_php).await;
+    let message = client
+        .err_message("share.start", json!({"site": "myapp.test", "provider": "expose"}))
+        .await;
+    assert!(message.contains("herd share token"), "{message}");
+    assert!(!argv_path.exists(), "the fake must not have run");
+    let listed = client.ok("share.list", json!({})).await;
+    assert_eq!(listed["shares"], json!([]));
+}
+
+#[tokio::test]
+async fn expose_param_validation_and_cross_provider_refusal() {
+    let config = TempDirGuard::new("herd-share-expose-validate");
+    let (mut client, _port) = start_daemon(config.path()).await;
+    known_myapp(&mut client, &config).await;
+
+    // allowed_mail is cloudflared-only.
+    let message = client
+        .err_message(
+            "share.start",
+            json!({"site": "myapp.test", "provider": "expose", "allowed_mail": ["a@b.com"]}),
+        )
+        .await;
+    assert!(message.contains("not supported by provider expose"), "{message}");
+
+    // Bad labels and basic_auth shapes are caller errors,
+    // before any token check or spawn.
+    for params in [
+        json!({"site": "myapp.test", "provider": "expose", "subdomain": "Bad_Label"}),
+        json!({"site": "myapp.test", "provider": "expose", "subdomain": "-leading"}),
+        json!({"site": "myapp.test", "provider": "expose", "server": "eu west"}),
+        json!({"site": "myapp.test", "provider": "expose", "basic_auth": "nocolon"}),
+        json!({"site": "myapp.test", "provider": "expose", "basic_auth": ":pass"}),
+        json!({"site": "myapp.test", "provider": "expose", "basic_auth": "user:"}),
+    ] {
+        assert_eq!(client.err_code("share.start", params).await, -32602);
+    }
+
+    // An unknown provider names both supported providers.
+    let message =
+        client.err_message("share.start", json!({"site": "myapp.test", "provider": "ngrok"})).await;
+    assert!(message.contains("cloudflared"), "{message}");
+    assert!(message.contains("expose"), "{message}");
+
+    // set_token refuses a non-string and a token with
+    // whitespace or quotes.
+    assert_eq!(client.err_code("share.set_token", json!({"token": 3})).await, -32602);
+    assert_eq!(client.err_code("share.set_token", json!({})).await, -32602);
+    assert_eq!(client.err_code("share.set_token", json!({"token": "has space"})).await, -32602);
+    let status = client.ok("share.status", json!({})).await;
+    assert_eq!(status["expose"]["token_set"], false);
+}
+
+#[tokio::test]
+async fn set_token_store_clear_and_status() {
+    let config = TempDirGuard::new("herd-share-set-token");
+    let (mut client, _port) = start_daemon(config.path()).await;
+
+    let status = client.ok("share.status", json!({})).await;
+    assert_eq!(status["expose"]["token_set"], false);
+
+    let stored = client.ok("share.set_token", json!({"token": "  fake-token-xyz  "})).await;
+    assert_eq!(stored, json!({"stored": true, "token_set": true}));
+    let token_path = config.path().join("expose-token");
+    assert_eq!(fs::read_to_string(&token_path).unwrap(), "fake-token-xyz\n");
+    assert_eq!(fs::metadata(&token_path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(config.path().join("expose").join(".expose.php").exists());
+    let status = client.ok("share.status", json!({})).await;
+    assert_eq!(status["expose"]["token_set"], true);
+
+    // An empty token clears both files.
+    let cleared = client.ok("share.set_token", json!({"token": ""})).await;
+    assert_eq!(cleared, json!({"stored": false, "token_set": false}));
+    assert!(!token_path.exists(), "clear must remove the token file");
+    assert!(
+        !config.path().join("expose").join(".expose.php").exists(),
+        "clear must remove the generated client config"
+    );
+    let status = client.ok("share.status", json!({})).await;
+    assert_eq!(status["expose"]["token_set"], false);
+
+    // Clearing again is idempotent.
+    let cleared = client.ok("share.set_token", json!({"token": ""})).await;
+    assert_eq!(cleared, json!({"stored": false, "token_set": false}));
+}
+
+/// An expose tunnel restarted manually while the shares map
+/// holds its record: the new client prints a new public URL
+/// into the same log, and `share.url` must return the new
+/// one (the PR #48 correction, per provider).
+#[tokio::test]
+async fn expose_manual_restart_url_correction() {
+    let config = TempDirGuard::new("herd-share-expose-restart");
+    let (mut client, _port) = start_daemon(config.path()).await;
+    known_myapp(&mut client, &config).await;
+    client.ok("share.set_token", json!({"token": "fake-token-123"})).await;
+
+    let argv_path = config.path().join("fake-argv.txt");
+    let fake_old =
+        write_fake_expose_php(&config.path().join("fake-php"), "stale-velvet-falcon", &argv_path);
+    seed_expose_def(&mut client, &config, &fake_old).await;
+    let started =
+        client.ok("share.start", json!({"site": "myapp.test", "provider": "expose"})).await;
+    assert_eq!(started["url"], "https://stale-velvet-falcon.sharedwithexpose.com");
+
+    // Restart outside share: swap the fake, start the service
+    // directly. The map still holds the stale record.
+    client.ok("services.stop", json!({"name": "share-myapp-test"})).await;
+    write_fake_expose_php(&config.path().join("fake-php"), "fresh-velvet-falcon", &argv_path);
+    client.ok("services.start", json!({"name": "share-myapp-test"})).await;
+    let log_path = config.path().join("logs").join("share-myapp-test.log");
+    let mut fresh = false;
+    for _ in 0..250 {
+        if fs::read_to_string(&log_path).is_ok_and(|log| log.contains("fresh-velvet-falcon")) {
+            fresh = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(fresh, "new expose URL never reached {}", log_path.display());
+
+    let fetched = client.ok("share.url", json!({"site": "myapp.test"})).await;
+    assert_eq!(fetched["url"], "https://fresh-velvet-falcon.sharedwithexpose.com");
+    client.ok("share.stop", json!({"site": "myapp.test"})).await;
+}
+
 /// Real download install, env-gated like
 /// `live_mailpit_download_install` in `mail_pr1.rs`: the first
 /// `share.start` provisions the pinned 2026.12.0 asset from
@@ -753,8 +1062,8 @@ async fn live_cloudflared_download_install() {
     }
 
     let status = client.ok("share.status", json!({})).await;
-    assert_eq!(status["installed"], true, "the pinned binary must be in place");
-    assert_eq!(status["version"], "2026.12.0");
+    assert_eq!(status["cloudflared"]["installed"], true, "the pinned binary must be in place");
+    assert_eq!(status["cloudflared"]["version"], "2026.12.0");
     let binary = config.path().join("cloudflared").join("cloudflared");
     assert!(binary.is_file(), "binary must exist after provision");
 }

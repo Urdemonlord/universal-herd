@@ -1285,8 +1285,10 @@ async fn mail_start_failure_message(state: &DaemonState, reason: &str) -> String
 /// second (see the `shares` field).
 fn share_correct_url(record: &mut ShareRecord, supervisor: &Supervisor) {
     let name = share::share_service_name(&record.site);
-    if let Some(url) =
-        supervisor.logs(&name, 50).ok().and_then(|lines| share::parse_tunnel_url(&lines.join("\n")))
+    if let Some(url) = supervisor
+        .logs(&name, 50)
+        .ok()
+        .and_then(|lines| share::parse_share_url(&record.provider, &lines.join("\n")))
     {
         record.url = url;
     }
@@ -5554,31 +5556,59 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     return invalid_params(request.id, "params.provider must be a string");
                 }
             };
-            if provider != "cloudflared" {
+            if share::provider_for(&provider).is_none() {
                 return invalid_params(
                     request.id,
                     format!(
-                        "unknown provider {provider:?}; only \"cloudflared\" is supported \
-                        in v0.4.0 (Expose is a follow-up)"
+                        "unknown provider {provider:?}; supported providers are \
+                        \"cloudflared\" and \"expose\""
                     ),
                 );
             }
-            // `server` / `subdomain` / `basic_auth` are Expose-only
-            // (design §6.1): refused for cloudflared, never silently
-            // ignored — a caller that asked for a subdomain must
-            // know it did not get one.
-            for field in ["server", "subdomain", "basic_auth"] {
-                if let Some(value) = request.params.get(field)
-                    && !value.is_null()
-                {
-                    return invalid_params(
-                        request.id,
-                        format!(
-                            "params.{field} is not supported by provider cloudflared \
-                            (Expose follow-up); omit it"
-                        ),
-                    );
+            // Provider-specific params are refused for the other
+            // provider, never silently ignored: a caller that
+            // asked for a subdomain must know it did not get
+            // one, and a caller that asked for allowed-mail
+            // must know expose does not enforce it.
+            let mut expose_params: [Option<String>; 3] = [None, None, None];
+            for (index, field) in ["server", "subdomain", "basic_auth"].iter().enumerate() {
+                match request.params.get(field) {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(value)) => {
+                        if provider != "expose" {
+                            return invalid_params(
+                                request.id,
+                                format!(
+                                    "params.{field} is not supported by provider \
+                                    cloudflared; use provider \"expose\" or omit it"
+                                ),
+                            );
+                        }
+                        expose_params[index] = Some(value.clone());
+                    }
+                    Some(_) => {
+                        return invalid_params(
+                            request.id,
+                            format!("params.{field} must be a string"),
+                        );
+                    }
                 }
+            }
+            let [server, subdomain, basic_auth] = expose_params;
+            if let Some(server) = &server
+                && let Err(message) = share::validate_expose_label("server", server)
+            {
+                return invalid_params(request.id, message);
+            }
+            if let Some(subdomain) = &subdomain
+                && let Err(message) = share::validate_expose_label("subdomain", subdomain)
+            {
+                return invalid_params(request.id, message);
+            }
+            if let Some(basic_auth) = &basic_auth
+                && let Err(message) = share::validate_basic_auth(basic_auth)
+            {
+                return invalid_params(request.id, message);
             }
             let allowed_mail: Vec<String> = match request.params.get("allowed_mail") {
                 None | Some(Value::Null) => Vec::new(),
@@ -5622,6 +5652,13 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     );
                 }
             };
+            if provider == "expose" && !allowed_mail.is_empty() {
+                return invalid_params(
+                    request.id,
+                    "params.allowed_mail is not supported by provider expose; \
+                    use provider \"cloudflared\" or omit it",
+                );
+            }
             for entry in &allowed_mail {
                 if let Err(message) = share::validate_allowed_mail(entry) {
                     return invalid_params(request.id, message);
@@ -5630,14 +5667,28 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             // The site must be a known domain, and its secured flag
             // decides the tunnel target. Read under the certs lock,
             // in the same order as `domains.list`, so a re-secure
-            // in flight cannot make this read a stale record.
-            let (known, secured) = {
+            // in flight cannot make this read a stale record. The
+            // project path and pin ride along for the expose PHP
+            // resolution below.
+            let (known, secured, pin) = {
                 let _cert_guard = state.certs.lock().await;
                 let store = state.store.read().await;
-                let known = known_domains(&store, KNOWN_SCAN_DEPTH).iter().any(|d| d == &site);
+                let found = known_projects(&store, KNOWN_SCAN_DEPTH);
+                let known =
+                    found.iter().any(|(_, domain, _)| domain.as_deref() == Some(site.as_str()))
+                        || known_domains(&store, KNOWN_SCAN_DEPTH).iter().any(|d| d == &site);
+                let project_path = found
+                    .iter()
+                    .find(|(_, domain, _)| domain.as_deref() == Some(site.as_str()))
+                    .map(|(project, _, _)| project.path.clone());
+                let pin = project_path.as_ref().and_then(|path| {
+                    let known_paths: Vec<PathBuf> =
+                        found.iter().map(|(project, _, _)| project.path.clone()).collect();
+                    pin_for_nearest_project(&store.state.runtime_pins, &known_paths, path)
+                });
                 let certs = certs_dir(state.config_dir());
                 let secured = store.domain_cert(&site).is_some_and(|_| leaf_exists(&certs, &site));
-                (known, secured)
+                (known, secured, pin)
             };
             if !known {
                 return invalid_params(
@@ -5649,7 +5700,9 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 );
             }
             // Idempotent start: a live share returns its URL
-            // without spawning a second tunnel.
+            // without spawning a second tunnel, whichever
+            // provider the caller asked for. The record names
+            // the provider that is actually running.
             if let Some(record) = share_live_record(&state, &site).await {
                 return Response::success(
                     request.id,
@@ -5667,15 +5720,15 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             // dashes in the service name, so `foo.bar.test` and
             // `foo-bar.test` share `share-foo-bar-test`, and a
             // recovery that runs first would hand back the
-            // other site's URL. A definition whose host header
-            // is a different site, or no share tunnel at all,
-            // is refused here.
+            // other site's URL. A definition whose site is a
+            // different site, or no share tunnel at all, is
+            // refused here.
             let def = {
                 let store = state.store.read().await;
                 store.service(&name).cloned()
             };
             if let Some(def) = &def {
-                match share::service_def_host_header(def).as_deref() {
+                match share::service_def_site(def).as_deref() {
                     Some(host) if host == site => {}
                     Some(host) => {
                         return invalid_params(
@@ -5690,14 +5743,17 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                         return invalid_params(
                             request.id,
                             format!(
-                                "service {name:?} already exists but is not a share tunnel \
-                                (no --http-host-header); remove it with services.remove {name} \
-                                first"
+                                "service {name:?} already exists but is not a share tunnel; \
+                                remove it with services.remove {name} first"
                             ),
                         );
                     }
                 }
             }
+            // A definition from the other provider is replaced,
+            // not reused: its command and argv shape belong to
+            // that provider.
+            let def = def.filter(|def| share::service_def_provider(def) == Some(provider.as_str()));
             {
                 let mut supervisor = state.supervisor.lock().await;
                 if supervisor.is_running(&name) {
@@ -5706,22 +5762,35 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     // this start): recover the URL from the log it
                     // already printed, instead of spawning a second
                     // tunnel or reporting a start that never happened.
-                    let url = supervisor
-                        .logs(&name, 50)
-                        .ok()
-                        .and_then(|lines| share::parse_tunnel_url(&lines.join("\n")));
-                    match url {
-                        Some(url) => {
+                    // The definition names the provider that is
+                    // actually running, and its parser reads the log.
+                    let running_provider =
+                        def.as_ref().and_then(share::service_def_provider).unwrap_or("cloudflared");
+                    let found = supervisor.logs(&name, 50).ok().and_then(|lines| {
+                        let text = lines.join("\n");
+                        share::parse_share_url(running_provider, &text)
+                            .map(|url| (url, share::parse_expose_dashboard(&text)))
+                    });
+                    match found {
+                        Some((url, dashboard)) => {
+                            let dashboard = if running_provider == "expose" {
+                                dashboard.map(Value::String).unwrap_or(Value::Null)
+                            } else {
+                                Value::Null
+                            };
                             drop(supervisor);
                             let mut shares = state.shares.lock().await;
-                            shares.insert(site.clone(), ShareRecord::new(&site, &url));
+                            shares.insert(
+                                site.clone(),
+                                ShareRecord::new(&site, running_provider, &url),
+                            );
                             return Response::success(
                                 request.id,
                                 json!({
                                     "site": site,
-                                    "provider": "cloudflared",
+                                    "provider": running_provider,
                                     "url": url,
-                                    "dashboard": Value::Null,
+                                    "dashboard": dashboard,
                                 }),
                             );
                         }
@@ -5742,64 +5811,236 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 site: site.clone(),
                 secured,
                 allowed_mail: allowed_mail.clone(),
+                server,
+                subdomain,
+                basic_auth,
             };
-            // Provision the binary (managed, then system, then
-            // pinned download) on a blocking thread, like
-            // `mail.install`: network + file I/O must not stall
-            // the async runtime.
+            // Build the definition for the requested provider.
+            // An existing definition of the same provider keeps
+            // its command (the seeded/fake path in tests, the
+            // operator-managed path in production) and only its
+            // args and workdir are rebuilt from the params. A
+            // fresh start provisions first: cloudflared binary,
+            // or Expose PHAR plus a resolved PHP.
             let config_dir = state.config_dir().to_path_buf();
-            let existing_binary = def.as_ref().map(|d| PathBuf::from(&d.command));
-            let installed = match tokio::task::spawn_blocking(move || {
-                share::ensure_cloudflared(
-                    &config_dir,
-                    existing_binary.as_deref(),
-                    &RustlsHttpClient::new(),
-                )
-            })
-            .await
-            {
-                Ok(Ok(installed)) => installed,
-                Ok(Err(message)) => return internal_error(request.id, message),
-                Err(error) => {
-                    return internal_error(
-                        request.id,
-                        format!("share provision task failed: {error}"),
-                    );
-                }
-            };
-            if !target.allowed_mail.is_empty() {
-                match share::version_at_least(&installed.version, share::ALLOWED_MAIL_MIN_VERSION) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        let (major, minor, patch) = share::ALLOWED_MAIL_MIN_VERSION;
-                        return invalid_params(
+            let fresh_def = if def.is_none() {
+                if provider == "expose" {
+                    // No token, no spawn: without one the client
+                    // starts a browser login flow and polls for
+                    // minutes, which must never happen under the
+                    // supervisor.
+                    if share::read_expose_token(&config_dir).is_none() {
+                        return internal_error(
                             request.id,
-                            format!(
-                                "--allowed-mail needs cloudflared {major}.{minor}.{patch} or \
-                                newer (found {})",
-                                installed.version
-                            ),
+                            "no Expose token is stored; set one with `herd share token \
+                            <TOKEN>` or in Settings, then run share.start again"
+                                .to_string(),
                         );
                     }
-                    Err(message) => return internal_error(request.id, message),
+                    // Resolve PHP like `projects.serve`: project
+                    // pin, then global default, then system.
+                    let (installs, defaults) = {
+                        let store = state.store.read().await;
+                        (store.state.runtime_installs.clone(), store.state.runtime_defaults.clone())
+                    };
+                    let detected = detect_runtimes_path_only().await;
+                    let companions = detect_runtimes_companions(&state).await;
+                    let pin = pin.clone();
+                    let resolved = match tokio::task::spawn_blocking(move || {
+                        resolve_runtime_for_project(
+                            &installs,
+                            &defaults,
+                            pin.as_ref(),
+                            &detected,
+                            &companions,
+                            "php",
+                        )
+                    })
+                    .await
+                    {
+                        Ok(Ok(resolved)) => resolved,
+                        Ok(Err(error)) => return resolve_error(request.id, error),
+                        Err(error) => {
+                            return internal_error(
+                                request.id,
+                                format!("resolve task failed: {error}"),
+                            );
+                        }
+                    };
+                    match share::php_version_at_least(&resolved.version, share::EXPOSE_MIN_PHP) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            let (major, minor, _) = share::EXPOSE_MIN_PHP;
+                            return internal_error(
+                                request.id,
+                                format!(
+                                    "Expose needs PHP {major}.{minor} or newer; the resolved \
+                                    PHP is {} ({})",
+                                    resolved.version,
+                                    resolved.binary.display()
+                                ),
+                            );
+                        }
+                        Err(message) => return internal_error(request.id, message),
+                    }
+                    let provision_dir = config_dir.clone();
+                    let installed = match tokio::task::spawn_blocking(move || {
+                        share::install_expose(&provision_dir, &RustlsHttpClient::new())
+                    })
+                    .await
+                    {
+                        Ok(Ok(installed)) => installed,
+                        Ok(Err(message)) => return internal_error(request.id, message),
+                        Err(error) => {
+                            return internal_error(
+                                request.id,
+                                format!("share provision task failed: {error}"),
+                            );
+                        }
+                    };
+                    // Heal the generated client config from the
+                    // stored token before spawning.
+                    if let Err(message) = share::write_expose_local_config(&config_dir) {
+                        return internal_error(request.id, message);
+                    }
+                    Some(match installed {
+                        share::ExposeBinary::ManagedPhar(phar) => share::expose_service_def(
+                            &resolved.binary,
+                            Some(&phar),
+                            &config_dir,
+                            &target,
+                        ),
+                        share::ExposeBinary::System(binary) => {
+                            share::expose_service_def(&binary, None, &config_dir, &target)
+                        }
+                    })
+                } else {
+                    let provision_dir = config_dir.clone();
+                    let installed = match tokio::task::spawn_blocking(move || {
+                        share::ensure_cloudflared(&provision_dir, None, &RustlsHttpClient::new())
+                    })
+                    .await
+                    {
+                        Ok(Ok(installed)) => installed,
+                        Ok(Err(message)) => return internal_error(request.id, message),
+                        Err(error) => {
+                            return internal_error(
+                                request.id,
+                                format!("share provision task failed: {error}"),
+                            );
+                        }
+                    };
+                    if !target.allowed_mail.is_empty() {
+                        match share::version_at_least(
+                            &installed.version,
+                            share::ALLOWED_MAIL_MIN_VERSION,
+                        ) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                let (major, minor, patch) = share::ALLOWED_MAIL_MIN_VERSION;
+                                return invalid_params(
+                                    request.id,
+                                    format!(
+                                        "--allowed-mail needs cloudflared {major}.{minor}.{patch} or \
+                                        newer (found {})",
+                                        installed.version
+                                    ),
+                                );
+                            }
+                            Err(message) => return internal_error(request.id, message),
+                        }
+                    }
+                    Some(share::cloudflared_service_def(&installed.path, &config_dir, &target))
                 }
-            }
-            let def = match def {
-                Some(mut def) => {
+            } else {
+                None
+            };
+            let def = match (def, fresh_def) {
+                (Some(mut def), _) => {
                     // The definition is derived state: the RPC
                     // params are the source of truth, so the args
                     // are rebuilt from them (a domain secured after
-                    // the first share, or a different
-                    // `--allowed-mail`, must reach the tunnel).
-                    // The command, workdir, and kind stay.
-                    let args = share::cloudflared_args(&target);
-                    if def.args != args {
+                    // the first share, or different options, must
+                    // reach the tunnel). The command stays. For
+                    // expose the PHAR prefix is the first arg when
+                    // it names a `.phar` file; a system binary
+                    // carries no prefix.
+                    let (args, workdir) = if provider == "expose" {
+                        if share::read_expose_token(&config_dir).is_none() {
+                            return internal_error(
+                                request.id,
+                                "no Expose token is stored; set one with `herd share token \
+                                <TOKEN>` or in Settings, then run share.start again"
+                                    .to_string(),
+                            );
+                        }
+                        if let Err(message) = share::write_expose_local_config(&config_dir) {
+                            return internal_error(request.id, message);
+                        }
+                        let mut args = Vec::new();
+                        if let Some(first) = def.args.first()
+                            && first.ends_with(".phar")
+                        {
+                            args.push(first.clone());
+                        }
+                        args.extend(share::expose_args(&target));
+                        (args, share::expose_dir(&config_dir))
+                    } else {
+                        // The existing binary is version-checked,
+                        // like the fresh path: an old cloudflared
+                        // must not silently drop --allowed-mail.
+                        let existing = PathBuf::from(&def.command);
+                        let provision_dir = config_dir.clone();
+                        let installed = match tokio::task::spawn_blocking(move || {
+                            share::ensure_cloudflared(
+                                &provision_dir,
+                                Some(&existing),
+                                &RustlsHttpClient::new(),
+                            )
+                        })
+                        .await
+                        {
+                            Ok(Ok(installed)) => installed,
+                            Ok(Err(message)) => return internal_error(request.id, message),
+                            Err(error) => {
+                                return internal_error(
+                                    request.id,
+                                    format!("share provision task failed: {error}"),
+                                );
+                            }
+                        };
+                        if !target.allowed_mail.is_empty() {
+                            match share::version_at_least(
+                                &installed.version,
+                                share::ALLOWED_MAIL_MIN_VERSION,
+                            ) {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    let (major, minor, patch) = share::ALLOWED_MAIL_MIN_VERSION;
+                                    return invalid_params(
+                                        request.id,
+                                        format!(
+                                            "--allowed-mail needs cloudflared {major}.{minor}.{patch} or \
+                                            newer (found {})",
+                                            installed.version
+                                        ),
+                                    );
+                                }
+                                Err(message) => return internal_error(request.id, message),
+                            }
+                        }
+                        (share::cloudflared_args(&target), share::cloudflared_dir(&config_dir))
+                    };
+                    let workdir = workdir.to_string_lossy().into_owned();
+                    if def.args != args || def.workdir.as_deref() != Some(workdir.as_str()) {
                         let mut store = state.store.write().await;
                         let update = store.apply(|s| {
                             if let Some(existing) =
                                 s.state.services.iter_mut().find(|d| d.name == name)
                             {
                                 existing.args = args.clone();
+                                existing.workdir = Some(workdir.clone());
+                                existing.kind = Some("share".to_string());
                             }
                             Ok(())
                         });
@@ -5807,21 +6048,25 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                             return state_error(request.id, error);
                         }
                         def.args = args;
+                        def.workdir = Some(workdir);
+                        def.kind = Some("share".to_string());
                     }
                     def
                 }
-                None => {
-                    let def = share::cloudflared_service_def(
-                        &installed.path,
-                        state.config_dir(),
-                        &target,
-                    );
+                (None, Some(def)) => {
                     let mut store = state.store.write().await;
-                    match store.apply(|s| s.add_service(def.clone())) {
+                    // A definition of the other provider may
+                    // still sit under this name; replace it.
+                    let applied = store.apply(|s| {
+                        s.state.services.retain(|d| d.name != name);
+                        s.add_service(def.clone())
+                    });
+                    match applied {
                         Ok(()) => def,
                         Err(error) => return state_error(request.id, error),
                     }
                 }
+                (None, None) => unreachable!("fresh def is built when no def exists"),
             };
             // The supervisor log is append-only, and the wait
             // below returns the first URL it finds in the last
@@ -5849,7 +6094,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 let message = share_start_failure_message(
                     &state,
                     &name,
-                    &format!("could not start cloudflared: {error}"),
+                    &format!("could not start {provider}: {error}"),
                 )
                 .await;
                 // The definition stays: a failed start (a bad flag,
@@ -5861,9 +6106,9 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             // The wait locks the supervisor per poll, never
             // across the whole wait: a slow tunnel start must
             // not block every other supervisor operation.
-            let url_result = share::wait_for_tunnel_url(&state.supervisor, &name).await;
-            let url = match url_result {
-                Ok(url) => url,
+            let url_result = share::wait_for_tunnel_url(&state.supervisor, &name, &provider).await;
+            let (url, dashboard) = match url_result {
+                Ok(found) => found,
                 Err(error) => {
                     let mut supervisor = state.supervisor.lock().await;
                     let _ = supervisor.stop(&name).await;
@@ -5876,15 +6121,15 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             };
             {
                 let mut shares = state.shares.lock().await;
-                shares.insert(site.clone(), ShareRecord::new(&site, &url));
+                shares.insert(site.clone(), ShareRecord::new(&site, &provider, &url));
             }
             Response::success(
                 request.id,
                 json!({
                     "site": site,
-                    "provider": "cloudflared",
+                    "provider": provider,
                     "url": url,
-                    "dashboard": Value::Null,
+                    "dashboard": dashboard.map(Value::String).unwrap_or(Value::Null),
                 }),
             )
         }
@@ -5908,7 +6153,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             {
                 let store = state.store.read().await;
                 if let Some(def) = store.service(&name) {
-                    match share::service_def_host_header(def).as_deref() {
+                    match share::service_def_site(def).as_deref() {
                         Some(host) if host == site => {}
                         Some(host) => {
                             return invalid_params(
@@ -5923,9 +6168,8 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                             return invalid_params(
                                 request.id,
                                 format!(
-                                    "service {name:?} is not a share tunnel (no \
-                                    --http-host-header); remove it with services.remove {name} \
-                                    first"
+                                    "service {name:?} is not a share tunnel; remove it with \
+                                    services.remove {name} first"
                                 ),
                             );
                         }
@@ -6017,37 +6261,78 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             }
         }
         "share.status" => {
+            // Both providers, no downloads: status only reports
+            // what is already in place. The expose version is
+            // the pin, reported only while the managed PHAR
+            // still hashes to it.
             let config_dir = state.config_dir().to_path_buf();
-            let found =
-                tokio::task::spawn_blocking(move || share::detect_cloudflared(&config_dir)).await;
-            let path = match found {
-                Ok(path) => path,
-                Err(error) => {
-                    return internal_error(
+            let found = tokio::task::spawn_blocking(move || {
+                let cloudflared = share::detect_cloudflared(&config_dir).map(|path| {
+                    let version = share::cloudflared_version(&path).ok();
+                    (true, version)
+                });
+                let expose_installed = share::expose_phar_path(&config_dir).is_file()
+                    || share::detect_system_expose().is_some();
+                let expose_version = share::managed_expose_version(&config_dir);
+                let token_set = share::read_expose_token(&config_dir).is_some();
+                (cloudflared, expose_installed, expose_version, token_set)
+            })
+            .await;
+            match found {
+                Ok((cloudflared, expose_installed, expose_version, token_set)) => {
+                    let (cloudflared_installed, cloudflared_version) = match cloudflared {
+                        Some((installed, version)) => (installed, version),
+                        None => (false, None),
+                    };
+                    Response::success(
                         request.id,
-                        format!("share status task failed: {error}"),
-                    );
+                        json!({
+                            "cloudflared": {
+                                "installed": cloudflared_installed,
+                                "version": cloudflared_version,
+                            },
+                            "expose": {
+                                "installed": expose_installed,
+                                "version": expose_version,
+                                "token_set": token_set,
+                            },
+                        }),
+                    )
                 }
-            };
-            let Some(path) = path else {
-                return Response::success(
-                    request.id,
-                    json!({"provider": "cloudflared", "installed": false, "version": Value::Null}),
-                );
-            };
-            let version =
-                tokio::task::spawn_blocking(move || share::cloudflared_version(&path)).await;
-            match version {
-                Ok(Ok(version)) => Response::success(
-                    request.id,
-                    json!({"provider": "cloudflared", "installed": true, "version": version}),
-                ),
-                Ok(Err(_)) => Response::success(
-                    request.id,
-                    json!({"provider": "cloudflared", "installed": true, "version": Value::Null}),
-                ),
                 Err(error) => {
                     internal_error(request.id, format!("share status task failed: {error}"))
+                }
+            }
+        }
+        "share.set_token" => {
+            // Store or clear the Expose token. The token is
+            // never echoed back, never logged, and never
+            // written to state.db: it lives in
+            // `<config>/expose-token` (mode 0600) plus the
+            // generated client config beside the PHAR.
+            let token = match request.params.get("token") {
+                Some(Value::String(value)) => value.trim().to_string(),
+                _ => {
+                    return invalid_params(request.id, "params.token must be a string");
+                }
+            };
+            let config_dir = state.config_dir().to_path_buf();
+            if token.is_empty() {
+                match share::clear_expose_token(&config_dir) {
+                    Ok(()) => {
+                        Response::success(request.id, json!({"stored": false, "token_set": false}))
+                    }
+                    Err(message) => internal_error(request.id, message),
+                }
+            } else {
+                if let Err(message) = share::validate_expose_token(&token) {
+                    return invalid_params(request.id, message);
+                }
+                match share::store_expose_token(&config_dir, &token) {
+                    Ok(()) => {
+                        Response::success(request.id, json!({"stored": true, "token_set": true}))
+                    }
+                    Err(message) => internal_error(request.id, message),
                 }
             }
         }

@@ -64,6 +64,7 @@ pub fn run() {
             commands::share_list,
             commands::share_url,
             commands::share_status,
+            commands::share_set_token,
             commands::dumps_capture,
             commands::dumps_list,
             commands::dumps_clear,
