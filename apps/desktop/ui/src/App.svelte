@@ -1678,7 +1678,7 @@
         provider: shareProvider,
         server: expose && shareServer.trim() !== '' ? shareServer.trim() : null,
         subdomain: expose && shareSubdomain.trim() !== '' ? shareSubdomain.trim() : null,
-        basic_auth: expose && shareBasicAuth.trim() !== '' ? shareBasicAuth.trim() : null,
+        basic_auth: expose && shareBasicAuth !== '' ? shareBasicAuth : null,
         allowed_mail: !expose && allowed.length > 0 ? allowed : null,
       });
       notice = `Sharing ${site} at ${started.url}`;
@@ -2519,13 +2519,13 @@
           <div class="kv-row">
             <span class="kv-key">Provider</span>
             <span style="display: flex; gap: 8px;">
-              <button class="seg" class:active={shareProvider === 'cloudflared'} onclick={() => (shareProvider = 'cloudflared')}>Cloudflare</button>
-              <button class="seg" class:active={shareProvider === 'expose'} onclick={() => (shareProvider = 'expose')}>Expose</button>
+              <button class="seg" class:active={shareProvider === 'cloudflared'} aria-pressed={shareProvider === 'cloudflared'} onclick={() => (shareProvider = 'cloudflared')}>Cloudflare</button>
+              <button class="seg" class:active={shareProvider === 'expose'} aria-pressed={shareProvider === 'expose'} onclick={() => (shareProvider = 'expose')}>Expose</button>
             </span>
           </div>
           {#if shareStatus}
-            <div class="kv-row"><span class="kv-key">Cloudflare</span><span class="kv-val mono">{shareStatus.cloudflared.installed ? `installed ${shareStatus.cloudflared.version ?? ''}` : 'not installed'}</span></div>
-            <div class="kv-row"><span class="kv-key">Expose</span><span class="kv-val mono">{shareStatus.expose.installed ? `installed ${shareStatus.expose.version ?? ''}` : 'not installed'} · token {shareStatus.expose.token_set ? 'saved' : 'not set'}</span></div>
+            <div class="kv-row"><span class="kv-key">Cloudflare</span><span class="kv-val mono">{shareStatus.cloudflared.installed ? `installed${shareStatus.cloudflared.version ? ` ${shareStatus.cloudflared.version}` : ''}` : 'not installed'}</span></div>
+            <div class="kv-row"><span class="kv-key">Expose</span><span class="kv-val mono">{shareStatus.expose.installed ? `installed${shareStatus.expose.version ? ` ${shareStatus.expose.version}` : ''}` : 'not installed'} · token {shareStatus.expose.token_set ? 'saved' : 'not set'}</span></div>
           {:else}
             <p class="panel-sub">Share status unknown. Open the Share tab to load it.</p>
           {/if}

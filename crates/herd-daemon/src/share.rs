@@ -476,11 +476,14 @@ pub fn expose_local_config_path(config_dir: &Path) -> PathBuf {
 /// one (Composer global, a manual PHAR). Windows also tries
 /// the `.exe` spelling, like cloudflared detection.
 pub fn detect_system_expose() -> Option<PathBuf> {
-    if let Some(path) = Supervisor::resolve_binary("expose") {
+    // Through `runtimes::resolve_command`, not the raw PATH:
+    // same result in production, and tests can prepend a fake
+    // bin dir without mutating the process environment.
+    if let Some(path) = crate::runtimes::resolve_command("expose") {
         return Some(path);
     }
     if cfg!(windows) {
-        return Supervisor::resolve_binary("expose.exe");
+        return crate::runtimes::resolve_command("expose.exe");
     }
     None
 }
@@ -521,10 +524,16 @@ pub fn install_expose(config_dir: &Path, client: &dyn HttpClient) -> Result<Expo
     fs::create_dir_all(&dir)
         .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
     let managed = expose_phar_path(config_dir);
-    if managed.is_file() {
+    if managed.is_file() && verify_file_sha256(&managed, EXPOSE_PHAR_SHA256).is_ok() {
         return Ok(ExposeBinary::ManagedPhar(managed));
     }
-    if let Some(system) = detect_system_expose() {
+    // A managed PHAR that no longer hashes to the pin is
+    // corrupted or replaced: never run it. It also keeps the
+    // managed preference, so the fix is a fresh pinned
+    // download below, not a silent switch to a system binary.
+    if !managed.is_file()
+        && let Some(system) = detect_system_expose()
+    {
         return Ok(ExposeBinary::System(system));
     }
     let download_path = dir.join(format!(".expose-download-{}", unique_suffix()));
@@ -563,15 +572,24 @@ fn write_secret_file(path: &Path, contents: &str) -> Result<(), String> {
     let dir = path.parent().ok_or_else(|| format!("{} has no parent directory", path.display()))?;
     fs::create_dir_all(dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
     let temp = dir.join(format!(".secret-{}", unique_suffix()));
-    fs::write(&temp, contents)
-        .map_err(|error| format!("cannot write {}: {error}", temp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(error) = fs::set_permissions(&temp, fs::Permissions::from_mode(0o600)) {
-            let _ = fs::remove_file(&temp);
-            return Err(format!("cannot restrict {}: {error}", temp.display()));
+    // Create the temp file mode 0600 from the first byte on
+    // Unix: writing first and chmodding after would leave the
+    // token briefly world-readable.
+    let write_result = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
+        let mut file = options.open(&temp)?;
+        file.write_all(contents.as_bytes())
+    })();
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("cannot write {}: {error}", temp.display()));
     }
     if let Err(error) = fs::rename(&temp, path) {
         let _ = fs::remove_file(&temp);
@@ -1138,8 +1156,12 @@ pub fn parse_expose_url(log_text: &str) -> Option<String> {
         let line = strip_ansi(line);
         let Some(rest) = line.split("Public URL").nth(1) else { continue };
         for (index, _) in rest.match_indices("https://") {
-            let token: String =
-                rest[index..].chars().take_while(|c| !c.is_whitespace() && *c != '|').collect();
+            let token: String = rest[index..]
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != '|')
+                .collect::<String>()
+                .trim_end_matches([')', '.', ','])
+                .to_string();
             let host = token.strip_prefix("https://").unwrap_or("").split('/').next().unwrap_or("");
             if host.contains('.')
                 && host.bytes().all(|b| {
@@ -1711,6 +1733,63 @@ mod tests {
             parse_share_url("expose", expose_log).as_deref(),
             Some("https://myapp.sharedwithexpose.com")
         );
+        // Trailing punctuation from surrounding prose is not
+        // part of the URL.
+        for suffix in [")", ".", ",", ")."] {
+            let log = format!("  Public URL  https://myapp.sharedwithexpose.com{suffix}\n");
+            assert_eq!(
+                parse_expose_url(&log).as_deref(),
+                Some("https://myapp.sharedwithexpose.com"),
+                "suffix {suffix:?}"
+            );
+        }
+    }
+
+    /// An HttpClient that always fails and counts fetches: the
+    /// install tests must never touch the network.
+    struct FailingClient {
+        fetches: std::sync::atomic::AtomicUsize,
+    }
+
+    impl HttpClient for FailingClient {
+        fn fetch_bytes(
+            &self,
+            _url: &str,
+            _max_bytes: u64,
+            _timeout: Duration,
+        ) -> Result<Vec<u8>, String> {
+            Err("offline in test".to_string())
+        }
+
+        fn fetch_file(
+            &self,
+            _url: &str,
+            _dest: &Path,
+            _max_bytes: u64,
+            _timeout: Duration,
+        ) -> Result<(), String> {
+            self.fetches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("offline in test".to_string())
+        }
+    }
+
+    #[test]
+    fn install_expose_never_runs_a_corrupt_managed_phar() {
+        let dir =
+            std::env::temp_dir().join(format!("herd-expose-install-test-{}", unique_suffix()));
+        let expose = expose_dir(&dir);
+        fs::create_dir_all(&expose).unwrap();
+        // A managed PHAR that does not hash to the pin.
+        fs::write(expose_phar_path(&dir), b"corrupt phar").unwrap();
+        let client = FailingClient { fetches: std::sync::atomic::AtomicUsize::new(0) };
+        let result = install_expose(&dir, &client);
+        assert!(result.is_err(), "corrupt PHAR must not be returned: {result:?}");
+        assert_eq!(
+            client.fetches.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "mismatch must attempt a fresh pinned download"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

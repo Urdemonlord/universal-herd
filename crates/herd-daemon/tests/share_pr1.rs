@@ -269,6 +269,9 @@ async fn manual_restart_with_host(
 
 #[tokio::test]
 async fn share_status_uninstalled_and_protocol() {
+    // Serializes against the system-expose test, which replaces
+    // the PATH dirs: this test asserts no expose is installed.
+    let _path_guard = PathLockGuard::new();
     let config = TempDirGuard::new("herd-share-status");
     let (mut client, _port) = start_daemon(config.path()).await;
 
@@ -799,9 +802,11 @@ async fn expose_start_stop_end_to_end_with_fake() {
     assert_eq!(started["url"], "https://calm-velvet-falcon.sharedwithexpose.com");
     assert_eq!(started["dashboard"], "http://127.0.0.1:4040");
 
-    // Idempotent start: the same URL, no second tunnel.
+    // Idempotent start: the same URL and dashboard, no second
+    // tunnel.
     let again = client.ok("share.start", json!({"site": "myapp.test", "provider": "expose"})).await;
     assert_eq!(again["url"], started["url"]);
+    assert_eq!(again["dashboard"], "http://127.0.0.1:4040");
 
     // The fake recorded the exact argv the handler built, and
     // the token is not in it.
@@ -1023,6 +1028,103 @@ async fn expose_manual_restart_url_correction() {
 /// start succeeds instead; either way the status assertions
 /// below hold. Run manually with
 /// `HERD_LIVE_DOWNLOAD=1 cargo test -- --ignored`.
+/// Holds `TEST_PATH_LOCK` for a whole test body (guard struct
+/// field, so clippy's await_holding_lock stays quiet).
+struct PathLockGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl PathLockGuard {
+    fn new() -> Self {
+        Self {
+            _lock: herd_daemon::runtimes::TEST_PATH_LOCK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        }
+    }
+}
+
+/// Replaces the PATH dirs for one test, cleared on drop.
+struct PathOverrideGuard {
+    _lock: PathLockGuard,
+}
+
+impl PathOverrideGuard {
+    fn new(dirs: Vec<std::path::PathBuf>) -> Self {
+        let lock = PathLockGuard::new();
+        herd_daemon::runtimes::set_test_path_override(Some(dirs));
+        Self { _lock: lock }
+    }
+}
+
+impl Drop for PathOverrideGuard {
+    fn drop(&mut self) {
+        herd_daemon::runtimes::set_test_path_override(None);
+    }
+}
+
+/// A tunnel of the other provider already running (started
+/// outside `share`): `share.start` for the default provider
+/// recovers the running share with its own parser, instead of
+/// mislabeling it cloudflared and erroring.
+#[tokio::test]
+async fn share_recovery_uses_the_running_tunnels_provider() {
+    let config = TempDirGuard::new("herd-share-cross-provider-recovery");
+    let (mut client, _port) = start_daemon(config.path()).await;
+    known_myapp(&mut client, &config).await;
+    client.ok("share.set_token", json!({"token": "fake-token-123"})).await;
+
+    let argv_path = config.path().join("fake-argv.txt");
+    let fake_php =
+        write_fake_expose_php(&config.path().join("fake-php"), "calm-velvet-falcon", &argv_path);
+    seed_expose_def(&mut client, &config, &fake_php).await;
+    client.ok("services.start", json!({"name": "share-myapp-test"})).await;
+    let log_path = config.path().join("logs").join("share-myapp-test.log");
+    for _ in 0..250 {
+        if fs::read_to_string(&log_path).is_ok_and(|log| log.contains("sharedwithexpose")) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // Default provider is cloudflared; the running tunnel is
+    // expose, and recovery must say so.
+    let recovered = client.ok("share.start", json!({"site": "myapp.test"})).await;
+    assert_eq!(recovered["provider"], "expose");
+    assert_eq!(recovered["url"], "https://calm-velvet-falcon.sharedwithexpose.com");
+    assert_eq!(recovered["dashboard"], "http://127.0.0.1:4040");
+    client.ok("share.stop", json!({"site": "myapp.test"})).await;
+}
+
+/// A system `expose` binary needs no resolved PHP: with the
+/// PATH dirs replaced by a fake bin holding only `expose` (no
+/// PHP anywhere), a fresh expose start still works. The PHP
+/// >= 8.2 gate applies to the managed PHAR only.
+#[tokio::test]
+async fn expose_system_binary_starts_without_php() {
+    let config = TempDirGuard::new("herd-share-expose-system");
+    let (mut client, _port) = start_daemon(config.path()).await;
+    known_myapp(&mut client, &config).await;
+    client.ok("share.set_token", json!({"token": "fake-token-123"})).await;
+
+    let fakebin = config.path().join("fakebin");
+    fs::create_dir_all(&fakebin).unwrap();
+    let argv_path = config.path().join("fake-argv.txt");
+    write_fake_expose_php(&fakebin.join("expose"), "quiet-marble-otter", &argv_path);
+    let _path = PathOverrideGuard::new(vec![fakebin.clone()]);
+
+    let started =
+        client.ok("share.start", json!({"site": "myapp.test", "provider": "expose"})).await;
+    assert_eq!(started["provider"], "expose");
+    assert_eq!(started["url"], "https://quiet-marble-otter.sharedwithexpose.com");
+    assert_eq!(started["dashboard"], "http://127.0.0.1:4040");
+    // The system binary ran directly: no PHAR prefix arg.
+    let argv = fs::read_to_string(&argv_path).unwrap();
+    assert!(argv.starts_with("share\n"), "{argv}");
+    assert!(!argv.contains("expose.phar"), "{argv}");
+    client.ok("share.stop", json!({"site": "myapp.test"})).await;
+}
+
 #[tokio::test]
 #[ignore]
 async fn live_cloudflared_download_install() {

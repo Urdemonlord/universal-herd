@@ -5704,13 +5704,28 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             // provider the caller asked for. The record names
             // the provider that is actually running.
             if let Some(record) = share_live_record(&state, &site).await {
+                // Same dashboard a fresh expose start returns:
+                // read it from the running tunnel's log. The
+                // record itself does not store it.
+                let dashboard = if record.provider == "expose" {
+                    let name = share::share_service_name(&site);
+                    let supervisor = state.supervisor.lock().await;
+                    supervisor
+                        .logs(&name, 50)
+                        .ok()
+                        .and_then(|lines| share::parse_expose_dashboard(&lines.join("\n")))
+                        .map(Value::String)
+                        .unwrap_or(Value::Null)
+                } else {
+                    Value::Null
+                };
                 return Response::success(
                     request.id,
                     json!({
                         "site": record.site,
                         "provider": record.provider,
                         "url": record.url,
-                        "dashboard": Value::Null,
+                        "dashboard": dashboard,
                     }),
                 );
             }
@@ -5752,7 +5767,11 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             }
             // A definition from the other provider is replaced,
             // not reused: its command and argv shape belong to
-            // that provider.
+            // that provider. The unfiltered definition still
+            // names the provider of a tunnel that is already
+            // running, which the recovery below must parse with
+            // that provider's parser, not the requested one.
+            let running_def = def.clone();
             let def = def.filter(|def| share::service_def_provider(def) == Some(provider.as_str()));
             {
                 let mut supervisor = state.supervisor.lock().await;
@@ -5764,8 +5783,10 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     // tunnel or reporting a start that never happened.
                     // The definition names the provider that is
                     // actually running, and its parser reads the log.
-                    let running_provider =
-                        def.as_ref().and_then(share::service_def_provider).unwrap_or("cloudflared");
+                    let running_provider = running_def
+                        .as_ref()
+                        .and_then(share::service_def_provider)
+                        .unwrap_or("cloudflared");
                     let found = supervisor.logs(&name, 50).ok().and_then(|lines| {
                         let text = lines.join("\n");
                         share::parse_share_url(running_provider, &text)
@@ -5837,52 +5858,12 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                                 .to_string(),
                         );
                     }
-                    // Resolve PHP like `projects.serve`: project
-                    // pin, then global default, then system.
-                    let (installs, defaults) = {
-                        let store = state.store.read().await;
-                        (store.state.runtime_installs.clone(), store.state.runtime_defaults.clone())
-                    };
-                    let detected = detect_runtimes_path_only().await;
-                    let companions = detect_runtimes_companions(&state).await;
-                    let pin = pin.clone();
-                    let resolved = match tokio::task::spawn_blocking(move || {
-                        resolve_runtime_for_project(
-                            &installs,
-                            &defaults,
-                            pin.as_ref(),
-                            &detected,
-                            &companions,
-                            "php",
-                        )
-                    })
-                    .await
-                    {
-                        Ok(Ok(resolved)) => resolved,
-                        Ok(Err(error)) => return resolve_error(request.id, error),
-                        Err(error) => {
-                            return internal_error(
-                                request.id,
-                                format!("resolve task failed: {error}"),
-                            );
-                        }
-                    };
-                    match share::php_version_at_least(&resolved.version, share::EXPOSE_MIN_PHP) {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            let (major, minor, _) = share::EXPOSE_MIN_PHP;
-                            return internal_error(
-                                request.id,
-                                format!(
-                                    "Expose needs PHP {major}.{minor} or newer; the resolved \
-                                    PHP is {} ({})",
-                                    resolved.version,
-                                    resolved.binary.display()
-                                ),
-                            );
-                        }
-                        Err(message) => return internal_error(request.id, message),
-                    }
+                    // Provision first: which client runs decides
+                    // whether PHP matters at all. A system
+                    // `expose` binary finds PHP through its own
+                    // shebang, so an old or missing resolved PHP
+                    // must not block it. Only the managed PHAR
+                    // needs the resolved PHP, gated at >= 8.2.
                     let provision_dir = config_dir.clone();
                     let installed = match tokio::task::spawn_blocking(move || {
                         share::install_expose(&provision_dir, &RustlsHttpClient::new())
@@ -5904,14 +5885,69 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                         return internal_error(request.id, message);
                     }
                     Some(match installed {
-                        share::ExposeBinary::ManagedPhar(phar) => share::expose_service_def(
-                            &resolved.binary,
-                            Some(&phar),
-                            &config_dir,
-                            &target,
-                        ),
                         share::ExposeBinary::System(binary) => {
                             share::expose_service_def(&binary, None, &config_dir, &target)
+                        }
+                        share::ExposeBinary::ManagedPhar(phar) => {
+                            // Resolve PHP like `projects.serve`:
+                            // project pin, then global default,
+                            // then system.
+                            let (installs, defaults) = {
+                                let store = state.store.read().await;
+                                (
+                                    store.state.runtime_installs.clone(),
+                                    store.state.runtime_defaults.clone(),
+                                )
+                            };
+                            let detected = detect_runtimes_path_only().await;
+                            let companions = detect_runtimes_companions(&state).await;
+                            let pin = pin.clone();
+                            let resolved = match tokio::task::spawn_blocking(move || {
+                                resolve_runtime_for_project(
+                                    &installs,
+                                    &defaults,
+                                    pin.as_ref(),
+                                    &detected,
+                                    &companions,
+                                    "php",
+                                )
+                            })
+                            .await
+                            {
+                                Ok(Ok(resolved)) => resolved,
+                                Ok(Err(error)) => return resolve_error(request.id, error),
+                                Err(error) => {
+                                    return internal_error(
+                                        request.id,
+                                        format!("resolve task failed: {error}"),
+                                    );
+                                }
+                            };
+                            match share::php_version_at_least(
+                                &resolved.version,
+                                share::EXPOSE_MIN_PHP,
+                            ) {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    let (major, minor, _) = share::EXPOSE_MIN_PHP;
+                                    return internal_error(
+                                        request.id,
+                                        format!(
+                                            "Expose needs PHP {major}.{minor} or newer; the \
+                                            resolved PHP is {} ({})",
+                                            resolved.version,
+                                            resolved.binary.display()
+                                        ),
+                                    );
+                                }
+                                Err(message) => return internal_error(request.id, message),
+                            }
+                            share::expose_service_def(
+                                &resolved.binary,
+                                Some(&phar),
+                                &config_dir,
+                                &target,
+                            )
                         }
                     })
                 } else {
@@ -6316,23 +6352,29 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     return invalid_params(request.id, "params.token must be a string");
                 }
             };
+            if !token.is_empty()
+                && let Err(message) = share::validate_expose_token(&token)
+            {
+                return invalid_params(request.id, message);
+            }
+            // File I/O on a blocking thread, like share.status:
+            // the async runtime must not stall on disk.
             let config_dir = state.config_dir().to_path_buf();
-            if token.is_empty() {
-                match share::clear_expose_token(&config_dir) {
-                    Ok(()) => {
-                        Response::success(request.id, json!({"stored": false, "token_set": false}))
-                    }
-                    Err(message) => internal_error(request.id, message),
+            let stored = tokio::task::spawn_blocking(move || {
+                if token.is_empty() {
+                    share::clear_expose_token(&config_dir).map(|()| false)
+                } else {
+                    share::store_expose_token(&config_dir, &token).map(|()| true)
                 }
-            } else {
-                if let Err(message) = share::validate_expose_token(&token) {
-                    return invalid_params(request.id, message);
+            })
+            .await;
+            match stored {
+                Ok(Ok(stored)) => {
+                    Response::success(request.id, json!({"stored": stored, "token_set": stored}))
                 }
-                match share::store_expose_token(&config_dir, &token) {
-                    Ok(()) => {
-                        Response::success(request.id, json!({"stored": true, "token_set": true}))
-                    }
-                    Err(message) => internal_error(request.id, message),
+                Ok(Err(message)) => internal_error(request.id, message),
+                Err(error) => {
+                    internal_error(request.id, format!("share token task failed: {error}"))
                 }
             }
         }

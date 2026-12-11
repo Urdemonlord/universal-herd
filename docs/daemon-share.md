@@ -5,7 +5,7 @@ provider share site lokal ke internet publik. Cloudflare Quick
 Tunnel adalah default (satu binary `cloudflared` statis, tanpa
 akun, URL acak `trycloudflare.com`). Expose (expose.dev)
 adalah provider kedua (Q7): client PHP PHAR + token akun,
-subdomain tetap / basic auth / Vite di plan Pro. Keduanya
+subdomain tetap / basic auth di plan Pro; Vite HMR adalah fitur client, gerbang plan-nya belum terverifikasi. Keduanya
 dijalankan daemon sebagai service `share-<site>` per site,
 dibaca desktop lewat method `share.*`. Protocol: **1.16**
 (1.14 untuk `share.*`, 1.16 untuk provider Expose +
@@ -262,7 +262,9 @@ herd fetch-share-url <site>
 
 `herd share` tanpa argumen memakai site dari direktori saat
 ini (proyek di direktori itu, atau leluhur terdekatnya, lewat
-`projects.list`).
+`projects.list`). Token yang diketik sebagai argumen
+`herd share token <TOKEN>` masuk shell history; field token di
+desktop adalah jalur tanpa history.
 
 ## Yang belum ada
 
