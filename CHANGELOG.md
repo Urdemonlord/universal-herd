@@ -3,7 +3,52 @@
 All notable changes to Universal Herd. The format follows Keep a Changelog
 in spirit: one section per release, grouped by area.
 
-## [Unreleased]
+## [0.4.0] - 2026-12-12
+
+### Share: Expose as second tunnel provider
+
+- `share.start` takes `provider: "cloudflared"` (default) or
+  `"expose"` (protocol 1.15 to 1.16, schema stays 3). Expose
+  options: `server`, `subdomain` (reserved subdomains need a
+  Pro plan or a self-hosted server), `basic_auth` as
+  `user:pass`. Cross-provider options are refused, as is an
+  unknown provider. New `share.set_token` plus `herd share
+  token <TOKEN>` / `--clear` and a token field in the desktop
+  Share tab; the token is stored mode 0600 in the config dir,
+  never in `state.db`, never logged, never returned. The
+  client runs with an isolated config under `<config>/expose/`,
+  so the operator's own `~/.expose` is untouched. Without a
+  stored token, an Expose start is refused before spawning
+  (the client would otherwise open a browser login flow and
+  poll). The Expose PHAR 3.2.4 is pinned by SHA-256 and needs
+  PHP 8.2 or newer; a system `expose` on PATH is used when
+  present and executable. `share.status` now reports both
+  providers. `share.list` / `share.url` / `share.stop` shapes
+  are unchanged, and each tunnel log is parsed with its own
+  provider's parser.
+- `share.start` (idempotent), `share.url`, and `share.list`
+  now cross-check the tunnel log, so a manual tunnel restart
+  returns the new URL instead of the cached dead one.
+- Live-only: a real Expose tunnel end-to-end needs an
+  expose.dev token; Hobby-plan subdomain rejection and
+  basic-auth plan gating are unverified.
+
+### Desktop: dark theme and runtime pin UI
+
+- Light / Dark / System theme control in Settings, default
+  System, persisted across launches, applied before first
+  paint. Dark tokens are AA-measured.
+- Projects rows show the pinned runtime with Change / Unpin;
+  the Runtimes tab badges the default and counts projects
+  pinned to each runtime. A pin applies on next serve.
+
+### Dumps: CLI capture
+
+- `herd php` and `herd composer` set `VAR_DUMPER_FORMAT=server`
+  when dump capture is on for the project containing the
+  working directory, so CLI `dump()` / `dd()` land in the
+  Dumps viewer. A user-set `VAR_DUMPER_FORMAT` is never
+  overridden, and every lookup failure runs PHP plain.
 
 ### Dumps (G8): dump viewer
 

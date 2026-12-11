@@ -2,8 +2,8 @@
 name = "universal-herd-desktop"
 # This crate is excluded from the root workspace (see root Cargo.toml),
 # so it cannot inherit workspace.package values. Keep these in sync
-# with the root workspace by hand: version 0.1.0, edition 2024, MIT.
-version = "0.1.0"
+# with the root workspace by hand: version 0.4.0, edition 2024, MIT.
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 
