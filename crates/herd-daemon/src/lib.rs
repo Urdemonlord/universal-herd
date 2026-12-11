@@ -1271,26 +1271,50 @@ async fn mail_start_failure_message(state: &DaemonState, reason: &str) -> String
     message
 }
 
+/// Cross-check one live record against its tunnel log. The
+/// log is the source of truth for the running tunnel's URL;
+/// the shares map is only a cache. A tunnel restarted outside
+/// `share` (`services.stop` + `services.start`) prints a NEW
+/// URL into the same append-only log while the map still
+/// holds the dead one, so a URL found in the log tail wins
+/// and corrects the record in place. Only the URL changes:
+/// `started_at` stays the original share start. A log with
+/// no URL (the tunnel is still starting, the tail rotated
+/// past the box) leaves the record as it is, never an error.
+/// The caller holds both locks, shares map first, supervisor
+/// second (see the `shares` field).
+fn share_correct_url(record: &mut ShareRecord, supervisor: &Supervisor) {
+    let name = share::share_service_name(&record.site);
+    if let Some(url) =
+        supervisor.logs(&name, 50).ok().and_then(|lines| share::parse_tunnel_url(&lines.join("\n")))
+    {
+        record.url = url;
+    }
+}
+
 /// The live share record for a site, if any: the shares map
 /// must hold the site AND the supervisor must still have the
 /// process. A map entry whose process died (a crash, a manual
 /// `services.stop`) is stale and is removed, so `share.list`/
-/// `share.url` never report a dead tunnel. The check and the
-/// fetch happen under one shares-lock acquisition: the old
-/// two-step read (ask, then fetch) could return a URL whose
-/// tunnel died between the two locks. Lock order: shares map
-/// first, supervisor second (see the `shares` field).
+/// `share.url` never report a dead tunnel. A live entry is
+/// cross-checked against the tunnel log first (see
+/// `share_correct_url`), so a manual restart cannot leave a
+/// dead URL in the map. The check and the fetch happen under
+/// one shares-lock acquisition: the old two-step read (ask,
+/// then fetch) could return a URL whose tunnel died between
+/// the two locks. Lock order: shares map first, supervisor
+/// second (see the `shares` field).
 async fn share_live_record(state: &DaemonState, site: &str) -> Option<ShareRecord> {
     let name = share::share_service_name(site);
     let mut shares = state.shares.lock().await;
-    let record = shares.get(site)?.clone();
     let mut supervisor = state.supervisor.lock().await;
-    if supervisor.is_running(&name) {
-        Some(record)
-    } else {
+    if !supervisor.is_running(&name) {
         shares.remove(site);
-        None
+        return None;
     }
+    let record = shares.get_mut(site)?;
+    share_correct_url(record, &supervisor);
+    Some(record.clone())
 }
 
 /// Start/readiness failure message for a share: the reason, the
@@ -5951,26 +5975,24 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             Response::success(request.id, json!({"site": site, "sharing": false}))
         }
         "share.list" => {
-            let records = {
-                let shares = state.shares.lock().await;
-                let mut records: Vec<ShareRecord> = shares.values().cloned().collect();
-                records.sort_by(|a, b| a.site.cmp(&b.site));
-                records
-            };
+            // One pass under both locks (shares map first,
+            // supervisor second): prune records whose process
+            // died, and cross-check each live record against
+            // its tunnel log, so a manual restart cannot leave
+            // a dead URL in the list either (see
+            // `share_correct_url`).
+            let mut shares = state.shares.lock().await;
             let mut supervisor = state.supervisor.lock().await;
+            let mut sites: Vec<String> = shares.keys().cloned().collect();
+            sites.sort();
             let mut live = Vec::new();
-            let mut stale = Vec::new();
-            for record in records {
-                if supervisor.is_running(&share::share_service_name(&record.site)) {
-                    live.push(record);
+            for site in sites {
+                if supervisor.is_running(&share::share_service_name(&site)) {
+                    if let Some(record) = shares.get_mut(&site) {
+                        share_correct_url(record, &supervisor);
+                        live.push(record.clone());
+                    }
                 } else {
-                    stale.push(record.site);
-                }
-            }
-            drop(supervisor);
-            if !stale.is_empty() {
-                let mut shares = state.shares.lock().await;
-                for site in stale {
                     shares.remove(&site);
                 }
             }

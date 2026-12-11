@@ -232,6 +232,38 @@ async fn seed_share_def(client: &mut Client, config: &TempDirGuard, fake: &std::
     seed_share_def_for(client, config, fake, "myapp.test").await;
 }
 
+/// Restart the tunnel outside `share`, exactly like an
+/// operator running `services.stop` + `services.start`: the
+/// new fake prints a different URL box into the same
+/// append-only supervisor log, and no `share.*` call happens
+/// in between, so the shares map still holds the old record.
+/// Waits until the new URL is in the log, so the assertions
+/// after it cannot race the fake's first print.
+async fn manual_restart_with_host(
+    client: &mut Client,
+    config: &TempDirGuard,
+    host: &str,
+    argv_path: &std::path::Path,
+) {
+    client.ok("services.stop", json!({"name": "share-myapp-test"})).await;
+    let fake_new = write_fake_cloudflared(
+        &config.path().join(format!("fake-cloudflared-{host}")),
+        host,
+        argv_path,
+    );
+    let managed = config.path().join("cloudflared").join("cloudflared");
+    fs::copy(&fake_new, &managed).unwrap();
+    client.ok("services.start", json!({"name": "share-myapp-test"})).await;
+    let log_path = config.path().join("logs").join("share-myapp-test.log");
+    for _ in 0..250 {
+        if fs::read_to_string(&log_path).is_ok_and(|log| log.contains(host)) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("new tunnel URL {host} never reached {}", log_path.display());
+}
+
 #[tokio::test]
 async fn share_status_uninstalled_and_protocol() {
     let config = TempDirGuard::new("herd-share-status");
@@ -583,6 +615,57 @@ async fn share_recovery_after_manual_restart_returns_the_new_url() {
     // Recovery must return the new tunnel's URL.
     let recovered = client.ok("share.start", json!({"site": "myapp.test"})).await;
     assert_eq!(recovered["url"], "https://fresh-velvet-falcon.trycloudflare.com");
+    client.ok("share.stop", json!({"site": "myapp.test"})).await;
+}
+
+/// A tunnel restarted manually while the shares map still
+/// holds its record: the new cloudflared prints a NEW URL
+/// into the supervisor log, but the map keeps the dead one.
+/// The log is the source of truth for the running tunnel, so
+/// `share.url`, `share.list`, and the idempotent
+/// `share.start` must all return the new URL, not the cached
+/// dead one. Each method is checked first after its own
+/// restart, so no method passes only because an earlier one
+/// already corrected the map.
+#[tokio::test]
+async fn share_reads_return_the_new_url_after_manual_restart() {
+    let config = TempDirGuard::new("herd-share-manual-restart-stale-map");
+    let (mut client, _port) = start_daemon(config.path()).await;
+    known_myapp(&mut client, &config).await;
+
+    let argv_path = config.path().join("fake-argv.txt");
+    let fake_old = write_fake_cloudflared(
+        &config.path().join("fake-cloudflared-old"),
+        "stale-velvet-falcon",
+        &argv_path,
+    );
+    seed_share_def(&mut client, &config, &fake_old).await;
+    let started = client.ok("share.start", json!({"site": "myapp.test"})).await;
+    assert_eq!(started["url"], "https://stale-velvet-falcon.trycloudflare.com");
+    let listed = client.ok("share.list", json!({})).await;
+    let started_at = listed["shares"][0]["started_at"].clone();
+
+    // share.url first after a manual restart.
+    manual_restart_with_host(&mut client, &config, "fresh-velvet-falcon", &argv_path).await;
+    let fetched = client.ok("share.url", json!({"site": "myapp.test"})).await;
+    assert_eq!(fetched["url"], "https://fresh-velvet-falcon.trycloudflare.com");
+
+    // share.list first after another manual restart. The
+    // correction changes only the URL: started_at is the
+    // original share start, not the restart.
+    manual_restart_with_host(&mut client, &config, "newer-velvet-falcon", &argv_path).await;
+    let listed = client.ok("share.list", json!({})).await;
+    let shares = listed["shares"].as_array().unwrap();
+    assert_eq!(shares.len(), 1);
+    assert_eq!(shares[0]["url"], "https://newer-velvet-falcon.trycloudflare.com");
+    assert_eq!(shares[0]["started_at"], started_at);
+
+    // The idempotent share.start first after another manual
+    // restart.
+    manual_restart_with_host(&mut client, &config, "newest-velvet-falcon", &argv_path).await;
+    let again = client.ok("share.start", json!({"site": "myapp.test"})).await;
+    assert_eq!(again["url"], "https://newest-velvet-falcon.trycloudflare.com");
+
     client.ok("share.stop", json!({"site": "myapp.test"})).await;
 }
 
