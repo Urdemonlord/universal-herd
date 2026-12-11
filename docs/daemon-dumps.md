@@ -160,11 +160,21 @@ mematikannya lagi; tanpa keduanya flag tidak berubah.
 `--type dd` cocok dengan nol entri di v0.4.0 (lihat `kind`
 di atas).
 
+`herd php` dan `herd composer` ikut menangkap dump dari
+proses CLI (`php artisan tinker`, dsb.) (Q17, sesudah
+v0.4.0). Bila capture ON untuk proyek yang memiliki
+direktori kerja saat ini, CLI menyetel env
+`VAR_DUMPER_FORMAT=server` dan
+`VAR_DUMPER_SERVER=127.0.0.1:9912` untuk proses anak. Env
+saja cukup: VarDumper membaca `$_SERVER` di SAPI CLI, jadi
+tidak perlu bootstrap prepend. `VAR_DUMPER_FORMAT` yang
+sudah disetel user sendiri tidak disentuh. Kegagalan query
+ke daemon berarti tanpa env: php tetap jalan polos.
+
 ## Yang belum ada (v0.4.0)
 
 - Hanya `dump()`/`dd()` (Q14): bukan queries, jobs, logs,
   HTTP, cache. Itu Insights penuh, di luar scope.
-- Tangkap dump dari proses CLI (`php artisan tinker`, dsb.) (Q17): di luar v0.4.0.
 - Persistensi `state.db` (Q15): entri hilang saat daemon
   restart, sengaja.
 - Field `env` di ServiceDef / skema 4 (Q13): capture

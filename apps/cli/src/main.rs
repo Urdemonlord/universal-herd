@@ -2,7 +2,10 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use herd_protocol::{Request, Response};
 use serde_json::{Value, json};
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::TcpStream,
@@ -1095,7 +1098,8 @@ async fn resolve_php_binary() -> Result<String> {
 /// exit code.
 async fn run_php(args: &[String]) -> Result<()> {
     let binary = resolve_php_binary().await?;
-    let code = spawn_inherit(&binary, args).await?;
+    let env = child_dump_env().await;
+    let code = spawn_inherit(&binary, args, &env).await?;
     std::process::exit(code);
 }
 
@@ -1111,17 +1115,105 @@ async fn run_composer(args: &[String]) -> Result<()> {
     let binary = resolve_php_binary().await?;
     let mut full_args = vec![phar.to_string_lossy().into_owned()];
     full_args.extend(args.iter().cloned());
-    let code = spawn_inherit(&binary, &full_args).await?;
+    let env = child_dump_env().await;
+    let code = spawn_inherit(&binary, &full_args, &env).await?;
     std::process::exit(code);
 }
 
+/// The dump capture env for a php child (`herd php`,
+/// `herd composer`), or no env at all.
+///
+/// Env alone is enough for CLI capture. Symfony VarDumper
+/// reads `$_SERVER['VAR_DUMPER_FORMAT']` in its private
+/// `register()`, called lazily on the first `dump()`. The
+/// value `server` selects a ServerDumper to
+/// `$_SERVER['VAR_DUMPER_SERVER']`. In the CLI SAPI the env
+/// vars land in `$_SERVER`, so no prepend bootstrap is
+/// needed. `setHandler()` also refuses to replace the
+/// handler once `VAR_DUMPER_FORMAT` is set, so Laravel
+/// cannot override it.
+///
+/// Capture is per site and opt-in (design Q17). The env is
+/// set only when capture is ON for the project that owns the
+/// current directory. A `VAR_DUMPER_FORMAT` the user set
+/// themselves is an explicit choice and is never touched.
+/// Every failure in these extra queries means no env: dump
+/// plumbing must never break `herd php`.
+async fn child_dump_env() -> Vec<(String, String)> {
+    if std::env::var_os("VAR_DUMPER_FORMAT").is_some() {
+        return Vec::new();
+    }
+    let Ok(status) = call("dumps.status", json!({})).await else {
+        return Vec::new();
+    };
+    let Some(capturing) = status["sites_capturing"].as_array() else {
+        return Vec::new();
+    };
+    let capturing: Vec<String> =
+        capturing.iter().filter_map(|site| site.as_str().map(str::to_string)).collect();
+    if capturing.is_empty() {
+        return Vec::new();
+    }
+    let Some(port) = status["port"].as_u64() else {
+        return Vec::new();
+    };
+    let Ok(cwd) = std::env::current_dir() else {
+        return Vec::new();
+    };
+    let Ok(cwd) = std::fs::canonicalize(&cwd) else {
+        return Vec::new();
+    };
+    let Ok(listed) = call("projects.list", json!({"max_depth": 3})).await else {
+        return Vec::new();
+    };
+    dump_env(&cwd, &listed["projects"], &capturing, port).unwrap_or_default()
+}
+
+/// Decide the dump capture env from plain data, with no
+/// daemon involved. `projects` is the `projects` array from
+/// `projects.list`. The project whose path is the longest
+/// prefix of `cwd` owns the directory. The prefix match is
+/// per path component, so `/a/app` never matches cwd
+/// `/a/app2/x`. The env is returned only when that project
+/// has a domain and the domain is in `sites_capturing`.
+fn dump_env(
+    cwd: &Path,
+    projects: &Value,
+    sites_capturing: &[String],
+    port: u64,
+) -> Option<Vec<(String, String)>> {
+    let projects = projects.as_array()?;
+    let mut best: Option<(usize, Option<&str>)> = None;
+    for project in projects {
+        let Some(path) = project["path"].as_str() else { continue };
+        let path = Path::new(path);
+        if cwd.starts_with(path) {
+            let depth = path.components().count();
+            if best.as_ref().is_none_or(|(best_depth, _)| depth > *best_depth) {
+                best = Some((depth, project["domain"].as_str()));
+            }
+        }
+    }
+    let domain = best?.1?;
+    if !sites_capturing.iter().any(|site| site == domain) {
+        return None;
+    }
+    Some(vec![
+        ("VAR_DUMPER_FORMAT".to_string(), "server".to_string()),
+        ("VAR_DUMPER_SERVER".to_string(), format!("127.0.0.1:{port}")),
+    ])
+}
+
 /// Spawn a binary with inherited stdio and wait for it,
-/// returning its exit code. On Unix a child killed by a signal
-/// reports 128 + the signal number, so callers can tell a signal
-/// death from a normal failure; elsewhere it is 1.
-async fn spawn_inherit(binary: &str, args: &[String]) -> Result<i32> {
+/// returning its exit code. `env` holds extra env vars for
+/// the child, on top of the inherited environment. On Unix a
+/// child killed by a signal reports 128 + the signal number,
+/// so callers can tell a signal death from a normal failure;
+/// elsewhere it is 1.
+async fn spawn_inherit(binary: &str, args: &[String], env: &[(String, String)]) -> Result<i32> {
     let mut child = tokio::process::Command::new(binary)
         .args(args)
+        .envs(env.iter().map(|(key, value)| (key, value)))
         .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit())
@@ -1326,8 +1418,95 @@ mod tests {
     #[tokio::test]
     #[cfg(unix)]
     async fn spawn_inherit_maps_signal_death_to_128_plus_signal() {
-        let code =
-            spawn_inherit("sh", &["-c".to_string(), "kill -TERM $$".to_string()]).await.unwrap();
+        let code = spawn_inherit("sh", &["-c".to_string(), "kill -TERM $$".to_string()], &[])
+            .await
+            .unwrap();
         assert_eq!(code, 128 + 15);
+    }
+
+    fn dump_projects() -> Value {
+        json!([
+            {"name": "app", "path": "/a/app", "domain": "app.test"},
+            {"name": "blog", "path": "/a/app/blog", "domain": "blog.test"},
+            {"name": "plain", "path": "/a/plain", "domain": null},
+        ])
+    }
+
+    fn capturing(sites: &[&str]) -> Vec<String> {
+        sites.iter().map(|site| site.to_string()).collect()
+    }
+
+    #[test]
+    fn dump_env_set_when_project_is_capturing() {
+        let env = dump_env(Path::new("/a/app"), &dump_projects(), &capturing(&["app.test"]), 9912);
+        assert_eq!(
+            env,
+            Some(vec![
+                ("VAR_DUMPER_FORMAT".to_string(), "server".to_string()),
+                ("VAR_DUMPER_SERVER".to_string(), "127.0.0.1:9912".to_string()),
+            ])
+        );
+    }
+
+    #[test]
+    fn dump_env_none_when_project_is_not_capturing() {
+        let env =
+            dump_env(Path::new("/a/app"), &dump_projects(), &capturing(&["other.test"]), 9912);
+        assert_eq!(env, None);
+    }
+
+    #[test]
+    fn dump_env_set_from_project_subdirectory() {
+        let env = dump_env(
+            Path::new("/a/app/app/Http/Controllers"),
+            &dump_projects(),
+            &capturing(&["app.test"]),
+            9912,
+        );
+        assert!(env.is_some());
+    }
+
+    #[test]
+    fn dump_env_longest_prefix_project_wins() {
+        // The nested blog project owns the directory. Capture
+        // on the parent alone does not set the env.
+        let env =
+            dump_env(Path::new("/a/app/blog"), &dump_projects(), &capturing(&["app.test"]), 9912);
+        assert_eq!(env, None);
+        let env = dump_env(
+            Path::new("/a/app/blog/posts"),
+            &dump_projects(),
+            &capturing(&["blog.test"]),
+            9912,
+        );
+        assert!(env.is_some());
+    }
+
+    #[test]
+    fn dump_env_sibling_prefix_does_not_match() {
+        let env =
+            dump_env(Path::new("/a/app2/x"), &dump_projects(), &capturing(&["app.test"]), 9912);
+        assert_eq!(env, None);
+    }
+
+    #[test]
+    fn dump_env_none_for_project_without_domain() {
+        let env =
+            dump_env(Path::new("/a/plain"), &dump_projects(), &capturing(&["app.test"]), 9912);
+        assert_eq!(env, None);
+    }
+
+    #[test]
+    fn dump_env_none_outside_all_projects() {
+        let env =
+            dump_env(Path::new("/elsewhere"), &dump_projects(), &capturing(&["app.test"]), 9912);
+        assert_eq!(env, None);
+    }
+
+    #[test]
+    fn dump_env_none_for_unexpected_projects_json() {
+        let env =
+            dump_env(Path::new("/a/app"), &json!({"nope": true}), &capturing(&["app.test"]), 9912);
+        assert_eq!(env, None);
     }
 }
