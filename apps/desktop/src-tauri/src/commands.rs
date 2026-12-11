@@ -95,6 +95,23 @@ pub async fn clear_runtime(path: String) -> Result<Value, String> {
     client::call("projects.clear_runtime", json!({"path": path})).await.map_err(err_string)
 }
 
+// Generic serve: one-line wrappers over projects.serve and
+// projects.unserve. Serve runs project code, so it only ever
+// runs from this explicit click. The UI shows the command
+// first (projects.list serve_command).
+#[tauri::command]
+pub async fn serve_project(path: String) -> Result<Value, String> {
+    let absolute = canonical_dir(&path)?;
+    client::call("projects.serve", json!({"path": absolute})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn unserve_project(path: String) -> Result<Value, String> {
+    // No canonical_dir: unserve must also work after the
+    // directory was deleted.
+    client::call("projects.unserve", json!({"path": path})).await.map_err(err_string)
+}
+
 #[tauri::command]
 pub async fn runtimes_use(runtime: String, version: Option<String>) -> Result<Value, String> {
     // A null `version` clears the global default for this runtime.

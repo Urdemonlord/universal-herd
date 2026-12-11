@@ -183,6 +183,7 @@ pub fn mailpit_service_def(binary: &Path, config_dir: &Path) -> ServiceDef {
         port: Some(MAILPIT_UI_PORT),
         workdir: Some(mailpit_dir(config_dir).to_string_lossy().into_owned()),
         kind: Some("mail".to_string()),
+        env: Vec::new(),
     }
 }
 

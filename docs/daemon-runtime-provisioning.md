@@ -20,16 +20,28 @@ baru, serve hanya menambah baris `services` lewat
 `"serving"`, `null` atau `{"port": N}`, turunan dari service
 yang berjalan, bukan field state baru.
 
+Generic serve (protocol 1.17, skema 4): proyek Node.js
+di-serve dengan `npm run dev` atau `npm run start` dari
+script `package.json`. Bagian di bawah menjelaskan jalurnya.
+Hasil serve Node membawa field `command` dan `port`, plus
+`warning` bila proses hidup tapi tidak menerima koneksi di
+port dalam 30 detik. `projects.list` menambah field
+`serve_command` untuk proyek Node.js, `null` untuk kind lain
+dan bila script tidak ada. `services.list` menambah field
+`env`. Skema 4 menambah kolom `env` di tabel `services`;
+definisi lama bermigrasi dengan env kosong.
+
 ## `projects.serve`
 
 1. Proyek harus dikenal (cek yang sama dengan
    `projects.set_runtime`) DAN punya domain (link menang, lalu
    auto-domain). Proyek bersarang tanpa domain ditolak dengan
    pesan yang menyebut `projects.link`.
-2. Pin ke runtime selain php ditolak dengan jelas (serve hanya
-   melayani PHP, desain Q6); tanpa penolakan ini pin node akan
-   diabaikan diam-diam karena resolver memfilter pin per
-   runtime.
+2. Serve bercabang per kind proyek: PHP dan Node.js saja.
+   Kind lain ditolak dengan menyebut kind-nya. Pin ke runtime
+   yang tidak cocok kind ditolak dengan jelas; tanpa
+   penolakan ini pin akan diabaikan diam-diam karena resolver
+   memfilter pin per runtime.
 3. PHP di-resolve mengikuti §4.4 (pin php -> default php ->
    sistem php), pola yang sama dengan `runtimes.which`:
    deteksi PATH-only + companion, resolve di blocking thread.
@@ -97,9 +109,42 @@ respons serve membawa field `note` yang menyatakannya
 concurrent requests queue"), dan CHANGELOG mencatatnya.
 Tidak ada php-fpm / FastCGI / nginx di PR ini.
 
+### Generic serve Node.js
+
+Perintah berasal dari script `package.json`: `dev` dulu,
+lalu `start`, dijalankan sebagai `npm run <script>` tanpa
+shell. Tidak ada script berarti ditolak dan pesannya menyebut
+script yang hilang. Herd tidak pernah menebak file untuk
+dijalankan. `package.json` rusak ditolak dengan error parse.
+
+Definisi service kind `"node"` bernama `site-<domain>`,
+workdir proyek, port loopback bebas dengan pola retry yang
+sama seperti `php -S`. Env child: `PORT` dan `HOST=127.0.0.1`
+dari Herd, plus direktori bin runtime hasil resolve di depan
+`PATH`, jadi node ter-pin adalah node yang dijalankan npm.
+Env daemon diwarisi. File `.env` proyek tidak dibaca Herd.
+Binary npm dicari di samping binary node dulu (`npm.cmd` di
+Windows, di-spawn lewat `cmd /C`), lalu di PATH.
+
+Kesiapan adalah koneksi TCP yang diterima di port, dipoll
+maks 30 detik. Proses yang mati sebelum menerima adalah
+error berisi ekor log, dan definisi service tetap ada supaya
+log tetap terbaca. Proses hidup yang tidak menerima dalam 30
+detik dilaporkan serving dengan field `warning`, karena
+sebagian framework bind terlambat atau bind port sendiri.
+Framework yang mengabaikan `PORT` atau `HOST` tidak bisa
+dipaksa Herd; rute proxy ke port alokasi akan mati dan
+warning menyebut untuk cek log.
+
+Serve hanya berjalan dari aksi eksplisit, klik desktop atau
+CLI. Perintah ditampilkan sebelum serve pertama di desktop
+dan dicetak CLI. Tidak ada restart otomatis saat file
+berubah; `npm run dev` biasanya watch sendiri.
+
 ## `projects.unserve`
 
-Mencari definisi serve berdasarkan workdir (kind `"php"`),
+Mencari definisi serve berdasarkan workdir (kind `"php"`
+atau `"node"`),
 bukan domain: domain tidak bisa diturunkan untuk proyek
 parked yang direktorinya sudah dihapus, dan satu proyek
 yang di-link dua kali bisa punya dua definisi serve.

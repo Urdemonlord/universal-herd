@@ -167,7 +167,7 @@ async fn g2_runtime_pin_and_g3_local_https() {
     let mut client = Client::connect(port).await;
 
     let status = client.ok("system.status", json!({})).await;
-    assert_eq!(status["protocol"], "1.16");
+    assert_eq!(status["protocol"], "1.17");
 
     // G2: `runtimes.list` reports detected runtimes. On Unix the
     // fixture pins node to 24.22.1 and python to 3.12.3, so the

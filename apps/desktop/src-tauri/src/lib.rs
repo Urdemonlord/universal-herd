@@ -25,6 +25,8 @@ pub fn run() {
             commands::list_runtimes,
             commands::set_runtime,
             commands::clear_runtime,
+            commands::serve_project,
+            commands::unserve_project,
             commands::runtimes_use,
             commands::runtimes_which,
             commands::list_services,

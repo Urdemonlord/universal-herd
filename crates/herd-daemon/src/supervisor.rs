@@ -67,6 +67,27 @@ pub struct Supervisor {
     logs_dir: PathBuf,
 }
 
+/// Build the spawn command for a service. On Windows a `.cmd`
+/// shim (npm, generic serve) cannot be spawned directly:
+/// `CreateProcess` does not run batch files, so it goes
+/// through `cmd /C` with the shim path as one argument. Same
+/// route as the npm version probe in runtimes.rs. Quoting is
+/// std's job: since Rust 1.77 `Command` escapes arguments for
+/// batch files (the CVE-2024-24576 fix), so a shim path with
+/// spaces or `&` stays one argument instead of splitting the
+/// `cmd` line.
+fn service_command(binary: &Path, args: &[String]) -> Command {
+    #[cfg(windows)]
+    if binary.extension().is_some_and(|ext| ext == "cmd") {
+        let mut command = Command::new("cmd");
+        command.arg("/C").arg(binary).args(args);
+        return command;
+    }
+    let mut command = Command::new(binary);
+    command.args(args);
+    command
+}
+
 impl Supervisor {
     pub fn new(logs_dir: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(&logs_dir)?;
@@ -205,13 +226,13 @@ impl Supervisor {
             log_file.try_clone().map_err(|error| format!("cannot open log file: {error}"))?,
         );
         let stderr = Stdio::from(log_file);
-        let mut command = Command::new(binary);
-        command
-            .args(&def.args)
-            .stdout(stdout)
-            .stderr(stderr)
-            .stdin(Stdio::null())
-            .kill_on_drop(false);
+        let mut command = service_command(&binary, &def.args);
+        command.stdout(stdout).stderr(stderr).stdin(Stdio::null()).kill_on_drop(false);
+        // Definition env over the inherited daemon environment
+        // (schema 4). Generic serve sets PORT and HOST here.
+        for (key, value) in &def.env {
+            command.env(key, value);
+        }
         if let Some(workdir) = &def.workdir {
             command.current_dir(workdir);
         }
@@ -481,6 +502,7 @@ mod tests {
             port,
             workdir: None,
             kind: None,
+            env: Vec::new(),
         }
     }
 
@@ -517,6 +539,28 @@ mod tests {
         assert!(own > 0);
         assert!(!group_gone(own as u32), "own process group reported gone");
         assert!(group_gone(2_000_000_000), "absent process group reported alive");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn service_command_routes_cmd_shims_through_cmd() {
+        let shim = Path::new(r"C:\Program Files\nodejs\npm.cmd");
+        let command = service_command(shim, &["run".to_string(), "dev".to_string()]);
+        assert_eq!(command.as_std().get_program(), "cmd");
+        let args: Vec<_> = command.as_std().get_args().collect();
+        assert_eq!(
+            args,
+            [
+                std::ffi::OsStr::new("/C"),
+                shim.as_os_str(),
+                std::ffi::OsStr::new("run"),
+                std::ffi::OsStr::new("dev"),
+            ]
+        );
+        // A real executable spawns directly, no cmd wrapper.
+        let exe = Path::new(r"C:\Program Files\nodejs\node.exe");
+        let command = service_command(exe, &["--version".to_string()]);
+        assert_eq!(command.as_std().get_program(), exe.as_os_str());
     }
 
     #[test]

@@ -21,6 +21,10 @@
     // design section 5.2): null when the project is not served.
     // Optional: an older daemon sends no field at all.
     serving?: { port: number } | null;
+    // Generic serve (protocol 1.17): the exact command a
+    // Node.js project runs on serve, shown before first serve.
+    // Null for other kinds and when no script exists.
+    serve_command?: string | null;
   }
   interface Runtime {
     name: string;
@@ -1002,6 +1006,47 @@
         msg += ' Applies on next serve.';
       }
       notice = msg;
+      await refreshLists();
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  // Generic serve: the button is the explicit action that runs
+  // project code. The command is shown in the row before the
+  // click, and the notice repeats what started.
+  async function doServe(p: Project) {
+    if (busy) return;
+    busy = `serve-${p.path}`;
+    error = '';
+    notice = '';
+    try {
+      const res = await invoke<{ url: string; command?: string; warning?: string }>(
+        'serve_project',
+        { path: p.path },
+      );
+      notice = res.command
+        ? `Serving ${res.url} with ${res.command}.`
+        : `Serving ${res.url}.`;
+      if (res.warning) notice += ` ${res.warning}`;
+      await refreshLists();
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function doUnserve(p: Project) {
+    if (busy) return;
+    busy = `unserve-${p.path}`;
+    error = '';
+    notice = '';
+    try {
+      await invoke('unserve_project', { path: p.path });
+      notice = `Stopped serving ${p.domain ?? p.name}.`;
       await refreshLists();
     } catch (e) {
       error = fail(e);
@@ -2234,7 +2279,19 @@
                     <td>{p.domain ?? '-'}</td>
                     <td>{p.source}</td>
                     <td class="mono-cell">{p.path}</td>
-                    <td>{#if p.domain}—{:else}<button class="text-action" onclick={() => prefillLink(p.path)}>Link</button>{/if}</td>
+                    <td>
+                      {#if !p.domain}
+                        <button class="text-action" onclick={() => prefillLink(p.path)}>Link</button>
+                      {:else if p.serving}
+                        <button class="text-action" onclick={() => doUnserve(p)} disabled={!!busy}>Unserve</button>
+                        <small class="pin-note">Serving on port {p.serving.port}</small>
+                      {:else if p.kind === 'PHP' || p.kind === 'Node.js'}
+                        <button class="text-action" onclick={() => doServe(p)} disabled={!!busy}>Serve</button>
+                        {#if p.serve_command}<small class="pin-note">Runs {p.serve_command}</small>{/if}
+                      {:else}
+                        -
+                      {/if}
+                    </td>
                   </tr>
                 {/each}
               </tbody>

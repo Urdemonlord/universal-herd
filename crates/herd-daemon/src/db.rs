@@ -1290,6 +1290,7 @@ pub fn postgres_service_def(bin_dir: &Path, data_dir: &Path, port: u16) -> Servi
         ],
         workdir: Some(data_dir.to_string_lossy().into_owned()),
         port: Some(port),
+        env: Vec::new(),
     }
 }
 
@@ -1591,6 +1592,7 @@ pub fn mysql_service_def(bin_dir: &Path, data_dir: &Path, port: u16) -> ServiceD
         args,
         workdir: Some(data_dir.to_string_lossy().into_owned()),
         port: Some(port),
+        env: Vec::new(),
     }
 }
 
@@ -1764,6 +1766,7 @@ pub fn redis_service_def(bin_dir: &Path, data_dir: &Path, port: u16) -> ServiceD
         ],
         workdir: Some(data_dir.to_string_lossy().into_owned()),
         port: Some(port),
+        env: Vec::new(),
     }
 }
 

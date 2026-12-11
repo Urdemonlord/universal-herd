@@ -1078,6 +1078,7 @@ mod tests {
             port,
             workdir: workdir.map(str::to_string),
             kind: None,
+            env: Vec::new(),
         }
     }
 

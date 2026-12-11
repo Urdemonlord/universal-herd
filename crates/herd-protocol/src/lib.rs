@@ -26,10 +26,14 @@ use serde_json::Value;
 /// `dumps.clear`/`dumps.status`), and 1.15 -> 1.16 for the
 /// Expose share provider (`share.set_token`, the expose
 /// `provider`/`server`/`subdomain`/`basic_auth` params, and
-/// the per-provider `share.status` shape); see BSD:
+/// the per-provider `share.status` shape), and 1.16 -> 1.17
+/// for generic serve (Node.js projects in `projects.serve`,
+/// the `command`/`port`/`warning` result fields, the
+/// `projects.list` `serve_command` field, and the service
+/// `env` in `services.list`); see BSD:
 /// method or field changes must raise the protocol version, not
 /// just the app version.
-pub const PROTOCOL_VERSION: &str = "1.16";
+pub const PROTOCOL_VERSION: &str = "1.17";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
