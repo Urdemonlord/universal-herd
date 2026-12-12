@@ -50,6 +50,26 @@ pub const DOCTOR_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 /// the app open. Every other method keeps the 3 second bound.
 pub const PROXY_STOP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Longer response bound for install methods. Installing a
+/// managed service downloads its binary first: MongoDB is
+/// 91,7 MB on Linux and 925 MB on Windows, Meilisearch
+/// about 356 MB. The 3 second bound made every desktop
+/// install click time out while the daemon kept working.
+/// 15 minutes covers a slow connection and stays bounded.
+pub const INSTALL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(900);
+
+fn response_deadline(method: &str) -> Duration {
+    match method {
+        "projects.scan" => SCAN_RESPONSE_TIMEOUT,
+        "system.doctor" => DOCTOR_RESPONSE_TIMEOUT,
+        "proxy.stop" => PROXY_STOP_RESPONSE_TIMEOUT,
+        _ if method.ends_with(".install") || method == "db.admin_install" => {
+            INSTALL_RESPONSE_TIMEOUT
+        }
+        _ => RESPONSE_TIMEOUT,
+    }
+}
+
 /// Call a daemon method with the token read from `daemon.token`.
 pub async fn call(method: &str, params: Value) -> Result<Value> {
     let token = herd_daemon::read_token()
@@ -88,12 +108,7 @@ pub async fn call_at(method: &str, params: Value, token: &str, addr: (&str, u16)
     // live probes, and `proxy.stop` waits out the daemon's 5 second
     // drain grace, so all three get a longer deadline; every other
     // method keeps the 3 second bound.
-    let response_timeout = match method {
-        "projects.scan" => SCAN_RESPONSE_TIMEOUT,
-        "system.doctor" => DOCTOR_RESPONSE_TIMEOUT,
-        "proxy.stop" => PROXY_STOP_RESPONSE_TIMEOUT,
-        _ => RESPONSE_TIMEOUT,
-    };
+    let response_timeout = response_deadline(method);
     timeout(response_timeout, reader.read_line(&mut line))
         .await
         .map_err(|_| {
@@ -156,6 +171,21 @@ mod tests {
             }
         });
         (port, task)
+    }
+
+    #[test]
+    fn install_methods_get_the_long_deadline() {
+        for method in [
+            "mongo.install",
+            "search.install",
+            "storage.install",
+            "mail.install",
+            "db.admin_install",
+        ] {
+            assert_eq!(response_deadline(method), INSTALL_RESPONSE_TIMEOUT, "{method}");
+        }
+        assert_eq!(response_deadline("mongo.status"), RESPONSE_TIMEOUT);
+        assert_eq!(response_deadline("projects.scan"), SCAN_RESPONSE_TIMEOUT);
     }
 
     #[tokio::test]

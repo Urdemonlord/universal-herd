@@ -463,6 +463,46 @@ pub async fn storage_wire_env(path: String) -> Result<Value, String> {
 }
 
 #[tauri::command]
+pub async fn mongo_status() -> Result<Value, String> {
+    client::call("mongo.status", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn mongo_config() -> Result<Value, String> {
+    client::call("mongo.config", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn mongo_install() -> Result<Value, String> {
+    client::call("mongo.install", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn mongo_uninstall(delete_data: Option<bool>) -> Result<Value, String> {
+    let mut params = serde_json::Map::new();
+    if let Some(delete_data) = delete_data {
+        params.insert("delete_data".into(), json!(delete_data));
+    }
+    client::call("mongo.uninstall", Value::Object(params)).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn mongo_start() -> Result<Value, String> {
+    client::call("mongo.start", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn mongo_stop() -> Result<Value, String> {
+    client::call("mongo.stop", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn mongo_wire_env(path: String) -> Result<Value, String> {
+    let absolute = canonical_dir(&path)?;
+    client::call("mongo.wire_env", json!({"path": absolute})).await.map_err(err_string)
+}
+
+#[tauri::command]
 pub async fn db_admin_status() -> Result<Value, String> {
     client::call("db.admin_status", json!({})).await.map_err(err_string)
 }

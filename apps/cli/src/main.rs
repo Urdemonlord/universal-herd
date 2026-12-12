@@ -63,6 +63,13 @@ enum Command {
         #[command(subcommand)]
         command: StorageCommand,
     },
+    /// Manage the MongoDB service (protocol 1.22):
+    /// install, start/stop, and wire `MONGODB_URI` into a
+    /// Laravel project's `.env`.
+    Mongo {
+        #[command(subcommand)]
+        command: MongoCommand,
+    },
     /// Manage Laravel Reverb for one project (protocol
     /// 1.21): start/stop the websocket server on loopback
     /// and wire the host, port, and scheme into the
@@ -471,6 +478,45 @@ enum StorageCommand {
     /// `.env`: `herd storage wire-env <path>`. Only the AWS
     /// keys are touched; a backup is taken before the
     /// first change.
+    WireEnv {
+        /// Project path (must be known to the daemon and
+        /// look like Laravel).
+        path: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum MongoCommand {
+    /// Install MongoDB Community (download the pinned
+    /// 8.3.18 archive from fastdl.mongodb.org, verified
+    /// against the SHA-256 pinned in the daemon source, or
+    /// use the system mongod when present). The download
+    /// is about 92 MB on Linux and macOS, about 925 MB on
+    /// Windows. MongoDB Community is SSPL licensed, not
+    /// OSI open source; it runs locally on loopback.
+    Install,
+    /// Uninstall MongoDB. Data is kept unless
+    /// `--delete-data` is given.
+    Uninstall {
+        /// Also remove the stored data.
+        #[arg(long)]
+        delete_data: bool,
+    },
+    /// Start the MongoDB service (127.0.0.1:27017, no
+    /// auth, loopback only).
+    Start,
+    /// Stop the MongoDB service.
+    Stop,
+    /// Show whether MongoDB is installed and running.
+    Status,
+    /// Show the URI plus the `.env` value Laravel needs.
+    /// No secret: the service runs without auth.
+    Config,
+    /// Write `MONGODB_URI` into a Laravel project's
+    /// `.env`: `herd mongo wire-env <path>`. Only that key
+    /// is touched; `DB_CONNECTION` stays your choice and
+    /// a backup is taken before the first change. The
+    /// project still needs the laravel/mongodb package.
     WireEnv {
         /// Project path (must be known to the daemon and
         /// look like Laravel).
@@ -975,6 +1021,27 @@ async fn main() -> Result<()> {
             let absolute = std::fs::canonicalize(&path)
                 .with_context(|| format!("cannot access {}", path.display()))?;
             print_call("storage.wire_env", json!({"path": absolute})).await
+        }
+        Command::Mongo { command: MongoCommand::Install } => {
+            print_call("mongo.install", json!({})).await
+        }
+        Command::Mongo { command: MongoCommand::Uninstall { delete_data } } => {
+            print_call("mongo.uninstall", json!({"delete_data": delete_data})).await
+        }
+        Command::Mongo { command: MongoCommand::Start } => {
+            print_call("mongo.start", json!({})).await
+        }
+        Command::Mongo { command: MongoCommand::Stop } => print_call("mongo.stop", json!({})).await,
+        Command::Mongo { command: MongoCommand::Status } => {
+            print_call("mongo.status", json!({})).await
+        }
+        Command::Mongo { command: MongoCommand::Config } => {
+            print_call("mongo.config", json!({})).await
+        }
+        Command::Mongo { command: MongoCommand::WireEnv { path } } => {
+            let absolute = std::fs::canonicalize(&path)
+                .with_context(|| format!("cannot access {}", path.display()))?;
+            print_call("mongo.wire_env", json!({"path": absolute})).await
         }
         Command::Reverb { command } => {
             let (method, path) = match command {

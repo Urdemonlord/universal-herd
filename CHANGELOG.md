@@ -3,6 +3,32 @@
 All notable changes to Universal Herd. The format follows Keep a Changelog
 in spirit: one section per release, grouped by area.
 
+## [Unreleased]
+
+### Database: managed MongoDB
+
+- `mongo.install/uninstall/start/stop/status/config/wire_env`
+  (protocol 1.21 to 1.22) run a pinned MongoDB Community
+  8.3.18 on loopback 27017 without auth, the same shape
+  as the other managed databases. The archive comes from
+  fastdl.mongodb.org, verified against the SHA-256 pinned
+  in the daemon source from the official `.sha256` files.
+  Download size is stated before install: about 92 MB on
+  Linux and macOS, about 925 MB on Windows. MongoDB
+  Community is SSPL licensed, not OSI open source; it
+  runs locally and the license files are kept next to the
+  binary. The WiredTiger cache is capped at 0.25 GB, the
+  documented minimum, instead of the default half of RAM.
+  Installed MongoDB autostarts with the daemon. Data
+  survives uninstall unless `delete_data` is given.
+- `mongo.wire_env` writes `MONGODB_URI` only.
+  `DB_CONNECTION` is never touched and the
+  `laravel/mongodb` package is never installed silently;
+  status, config, and wire results carry the hint.
+- CLI `herd mongo`, and a MongoDB card in the desktop
+  Services tab with install, start/stop, uninstall, and
+  wire controls.
+
 ## [0.6.0] - 2026-12-12
 
 ### Database: Adminer admin UI
