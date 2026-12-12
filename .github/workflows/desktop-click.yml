@@ -1,0 +1,74 @@
+name: Desktop click
+# Permanent regression proof that the real Tauri app opens,
+# the Start daemon button works, and the Services tab shows.
+# Separate from the main CI so it never slows it down. Only
+# runs when desktop or daemon code changes.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/desktop/**'
+      - 'crates/**'
+      - 'scripts/desktop-click.py'
+      - '.github/workflows/desktop-click.yml'
+  pull_request:
+    paths:
+      - 'apps/desktop/**'
+      - 'crates/**'
+      - 'scripts/desktop-click.py'
+      - '.github/workflows/desktop-click.yml'
+  workflow_dispatch:
+
+jobs:
+  click:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri -> target
+      - name: Install system dependencies
+        # WebKitGTK list from the tauri-action README, plus the
+        # click tooling: xvfb display, xdotool synthetic clicks,
+        # ffmpeg screenshots, dbus session bus.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils xvfb xdotool ffmpeg dbus
+      - name: Install frontend dependencies
+        working-directory: apps/desktop/ui
+        run: npm ci
+      - name: Build frontend
+        working-directory: apps/desktop/ui
+        run: npm run build
+      - name: Build herd CLI
+        run: cargo build --bin herd
+      - name: Stage herd as Tauri sidecar
+        run: |
+          mkdir -p apps/desktop/src-tauri/binaries
+          cp target/debug/herd apps/desktop/src-tauri/binaries/herd-x86_64-unknown-linux-gnu
+      - name: Build desktop with embedded frontend
+        # custom-protocol embeds ui/dist like the release build,
+        # instead of expecting the vite dev server.
+        working-directory: apps/desktop/src-tauri
+        run: cargo build --features custom-protocol
+      - name: Click proof under Xvfb
+        run: |
+          mkdir -p click-shots
+          xvfb-run -a -s "-screen 0 1440x1000x24" dbus-run-session -- \
+            python3 scripts/desktop-click.py \
+            apps/desktop/src-tauri/target/debug/universal-herd-desktop \
+            click-shots
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-click-shots
+          path: click-shots/
+          if-no-files-found: ignore
