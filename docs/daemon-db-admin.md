@@ -22,7 +22,7 @@ dengan password ter-generate.
   lewat argv. Password tidak masuk `ps`, log, atau
   `state.db`.
 - Password dibuat sekali, disimpan
-  `<config>/db-admin-password` mode 0600. Bertahan
+  `<config>/db-admin-password`, mode 0600 di Unix, ACL owner-only di Windows. Bertahan
   uninstall tanpa `delete_data` dan reinstall. Bila file
   hilang, password baru dibuat dan user di-reset ke nilai
   baru pada start berikutnya. Root kosong membuat reset

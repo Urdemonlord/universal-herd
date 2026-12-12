@@ -27,7 +27,7 @@ Urutan sumber: binary managed yang sudah ada di
 lalu unduhan terverifikasi. Binary sekitar 356 MB.
 
 Master key dibuat lokal saat install. Key disimpan di
-`<config>/meilisearch/master-key` mode 0600. Key tidak
+`<config>/meilisearch/master-key`, mode 0600 di Unix, ACL owner-only di Windows. Key tidak
 pernah masuk `state.db` dan tidak pernah masuk log. Key
 diberikan ke proses anak lewat env `MEILI_MASTER_KEY` saat
 start, tidak pernah lewat argv. Key keluar dari daemon

@@ -165,10 +165,10 @@ Token wajib sebelum spawn. Tanpa token, client resmi memulai
 alur login browser dan polling menunggu (terbukti di
 sandbox), jadi daemon menolak lebih dulu dengan error yang
 menyebut `herd share token` / Settings. Token disimpan lewat
-`share.set_token` ke `<config>/expose-token` mode 0600,
+`share.set_token` ke `<config>/expose-token` (mode 0600 di Unix, ACL owner-only di Windows),
 tidak pernah masuk `state.db`, tidak pernah di-log, tidak
 pernah dibalas RPC. Token diteruskan ke client lewat file
-config terisolasi `<config>/expose/.expose.php` (mode 0600,
+config terisolasi `<config>/expose/.expose.php` (mode 0600 di Unix, ACL owner-only di Windows,
 dibuat ulang dari token tiap start; client membaca
 `.expose.php` di direktori kerjanya, dan workdir service
 adalah `<config>/expose/`). Config Expose pribadi user
@@ -220,7 +220,7 @@ meminta PIN sekali pakai lewat email sebelum pengunjung masuk.
 Tidak ada auto-share: share hanya eksplisit, dan URL mati
 saat tunnel berhenti (URL baru tiap start).
 
-Token Expose mengikuti Q11: file mode 0600 di config dir,
+Token Expose mengikuti Q11: file mode 0600 di Unix dan ACL owner-only di Windows, di config dir,
 tidak pernah di `state.db` / log / argv (lihat bagian
 Expose). Quick Tunnel punya batas yang dinyatakan Cloudflare:
 tanpa jaminan uptime, maks 200 in-flight request per tunnel,

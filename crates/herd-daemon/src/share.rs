@@ -571,20 +571,97 @@ pub fn install_expose(config_dir: &Path, client: &dyn HttpClient) -> Result<Expo
     Ok(ExposeBinary::ManagedPhar(managed))
 }
 
-/// Write a secret file with mode 0600 on Unix (the certs
-/// `chmod_0600` pattern), via a temp file in the same
-/// directory plus rename, so a crash never leaves a
-/// half-written token and the final file is never briefly
-/// world-readable. Windows has no std chmod; the file still
-/// lives under the config dir.
+/// SDDL for a secret file DACL on Windows: protected (no
+/// inherited ACEs), one allow ACE, file full access, for
+/// OWNER RIGHTS (the file owner, the user who created it).
+/// Microsoft SDDL: `D:P` is a protected DACL, `A` allow,
+/// `FA` file full access, `OW` owner rights.
+#[cfg(any(windows, test))]
+const SECRET_FILE_SDDL: &str = "D:P(A;;FA;;;OW)";
+
+/// Restrict a file's Windows DACL to its owner. The DACL
+/// comes from `SECRET_FILE_SDDL` through
+/// ConvertStringSecurityDescriptorToSecurityDescriptorW,
+/// then SetNamedSecurityInfoW applies it with
+/// DACL_SECURITY_INFORMATION | PROTECTED_DACL, so folder
+/// ACLs no longer inherit into the file. Any failure is an
+/// error: a secret is never left with inherited access.
+#[cfg(windows)]
+fn restrict_secret_file_acl(path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+    };
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    };
+
+    let sddl: Vec<u16> = SECRET_FILE_SDDL.encode_utf16().chain([0]).collect();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SDDL_REVISION_1 is 1.
+    let converted = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    };
+    if converted == 0 || descriptor.is_null() {
+        return Err(format!(
+            "cannot build the secret file ACL for {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut dacl_present = 0;
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut dacl_defaulted = 0;
+    let read = unsafe {
+        GetSecurityDescriptorDacl(descriptor, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+    };
+    let result = if read == 0 || dacl_present == 0 || dacl.is_null() {
+        Err(format!(
+            "cannot read the secret file ACL for {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ))
+    } else {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let status = unsafe {
+            SetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null(),
+            )
+        };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(format!("cannot restrict the ACL of {}: windows error {status}", path.display()))
+        }
+    };
+    unsafe { LocalFree(descriptor) };
+    result
+}
+
+/// Write a secret file readable only by its owner: mode
+/// 0600 on Unix, an owner-only DACL on Windows. A temp
+/// file in the same directory plus rename means a crash
+/// never leaves a half-written secret. The temp file is
+/// restricted before any secret byte is written, so the
+/// contents are never briefly readable by others.
 pub(crate) fn write_secret_file(path: &Path, contents: &str) -> Result<(), String> {
     let dir = path.parent().ok_or_else(|| format!("{} has no parent directory", path.display()))?;
     fs::create_dir_all(dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
     let temp = dir.join(format!(".secret-{}", unique_suffix()));
-    // Create the temp file mode 0600 from the first byte on
-    // Unix: writing first and chmodding after would leave the
-    // token briefly world-readable.
-    let write_result = (|| -> std::io::Result<()> {
+    let write_result = (|| -> Result<(), String> {
         use std::io::Write;
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -593,12 +670,17 @@ pub(crate) fn write_secret_file(path: &Path, contents: &str) -> Result<(), Strin
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(&temp)?;
+        let mut file = options
+            .open(&temp)
+            .map_err(|error| format!("cannot write {}: {error}", temp.display()))?;
+        #[cfg(windows)]
+        restrict_secret_file_acl(&temp)?;
         file.write_all(contents.as_bytes())
+            .map_err(|error| format!("cannot write {}: {error}", temp.display()))
     })();
     if let Err(error) = write_result {
         let _ = fs::remove_file(&temp);
-        return Err(format!("cannot write {}: {error}", temp.display()));
+        return Err(error);
     }
     if let Err(error) = fs::rename(&temp, path) {
         let _ = fs::remove_file(&temp);
@@ -1859,6 +1941,57 @@ mod tests {
         assert!(!expose_local_config_path(&dir).exists());
         // Clearing again is idempotent.
         clear_expose_token(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_file_sddl_is_owner_only_and_protected() {
+        assert_eq!(SECRET_FILE_SDDL, "D:P(A;;FA;;;OW)");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn secret_file_windows_acl_has_one_ace() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+        use windows_sys::Win32::Security::{
+            ACL, ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION,
+            GetAclInformation, PSECURITY_DESCRIPTOR,
+        };
+        let dir = std::env::temp_dir().join(format!("herd-secret-acl-test-{}", unique_suffix()));
+        let path = dir.join("secret");
+        write_secret_file(&path, "s3cret\n").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "s3cret\n");
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        assert_eq!(status, 0);
+        assert!(!dacl.is_null());
+        let mut info = ACL_SIZE_INFORMATION::default();
+        let ok = unsafe {
+            GetAclInformation(
+                dacl,
+                &mut info as *mut _ as *mut std::ffi::c_void,
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        };
+        assert_ne!(ok, 0);
+        assert_eq!(info.AceCount, 1);
+        unsafe { LocalFree(descriptor) };
         let _ = fs::remove_dir_all(&dir);
     }
 
