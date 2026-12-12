@@ -67,6 +67,7 @@ pub mod install;
 pub mod mail;
 pub mod managed_http;
 pub mod proxy;
+pub mod reverb;
 pub mod runtimes;
 pub mod search;
 pub mod share;
@@ -1890,6 +1891,125 @@ async fn db_admin_database_rows(state: &DaemonState) -> Value {
     Value::Array(rows)
 }
 
+/// One known project resolved for the `reverb.*` methods:
+/// canonical path, domain when it has one, project name,
+/// and the runtime pin nearest the path.
+struct ReverbProject {
+    path: PathBuf,
+    domain: Option<String>,
+    name: String,
+    pin: Option<RuntimePin>,
+}
+
+/// Resolve `params.path` to a known project, same scope as
+/// `projects.serve` and the wire methods: park or link
+/// first. A domain is not required; Reverb binds its own
+/// loopback port.
+async fn resolve_reverb_project(
+    state: &DaemonState,
+    request: &Request,
+) -> Result<ReverbProject, Response> {
+    let path = canonical_dir(request, "path")?;
+    let store = state.store.read().await;
+    let found = known_projects(&store, KNOWN_SCAN_DEPTH);
+    let Some((project, domain, _)) = found.iter().find(|(p, _, _)| same_project(&p.path, &path))
+    else {
+        return Err(invalid_params(
+            request.id.clone(),
+            format!("path {} is not a known project; park or link it first", path.display()),
+        ));
+    };
+    let known_paths: Vec<PathBuf> =
+        found.iter().map(|(project, _, _)| project.path.clone()).collect();
+    let pin = pin_for_nearest_project(&store.state.runtime_pins, &known_paths, &path);
+    Ok(ReverbProject { path, domain: domain.clone(), name: project.name.clone(), pin })
+}
+
+/// The stored Reverb definition for one project, found by
+/// kind plus workdir, so a domain change cannot orphan it.
+async fn reverb_definition(state: &DaemonState, project: &Path) -> Option<ServiceDef> {
+    let store = state.store.read().await;
+    store
+        .state
+        .services
+        .iter()
+        .find(|def| {
+            def.kind.as_deref() == Some(reverb::REVERB_KIND)
+                && def
+                    .workdir
+                    .as_deref()
+                    .is_some_and(|workdir| same_project(Path::new(workdir), project))
+        })
+        .cloned()
+}
+
+/// Service name for a project's Reverb: `reverb-<domain>`
+/// with the serve escaping, or the project name plus a
+/// path hash when the project has no domain. Unique per
+/// project either way.
+fn reverb_service_name(project: &ReverbProject) -> String {
+    match &project.domain {
+        Some(domain) => format!("reverb-{}", encode_service_domain(domain)),
+        None => {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            let mut hasher = DefaultHasher::new();
+            project.path.hash(&mut hasher);
+            let slug: String = project
+                .name
+                .to_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect();
+            let slug = slug.trim_matches('-');
+            let slug = if slug.is_empty() { "project" } else { slug };
+            format!("reverb-{slug}-{:08x}", hasher.finish() as u32)
+        }
+    }
+}
+
+/// First free loopback port at or after `preferred`,
+/// scanning upward. The bind is released immediately; the
+/// start handler retries when the child loses the race.
+/// Falls back to an ephemeral port when the scan window
+/// is full.
+async fn reverb_free_port(preferred: u16, exclude: &[u16]) -> u16 {
+    for candidate in preferred..preferred.saturating_add(100) {
+        if exclude.contains(&candidate) {
+            continue;
+        }
+        if tokio::net::TcpListener::bind(("127.0.0.1", candidate)).await.is_ok() {
+            return candidate;
+        }
+    }
+    free_loopback_port().await.unwrap_or(preferred)
+}
+
+/// Status JSON shared by `reverb.status` and the start and
+/// stop results.
+async fn reverb_status_json(state: &DaemonState, project: &ReverbProject) -> Value {
+    let def = reverb_definition(state, &project.path).await;
+    let running = match &def {
+        Some(def) => {
+            let mut supervisor = state.supervisor.lock().await;
+            supervisor.is_running(&def.name)
+        }
+        None => false,
+    };
+    let detected = reverb::reverb_detected(&project.path);
+    json!({
+        "path": project.path.display().to_string(),
+        "domain": project.domain,
+        "laravel": env::looks_like_laravel(&project.path),
+        "detected": detected,
+        "running": running,
+        "port": def.as_ref().and_then(|def| def.port),
+        "default_port": reverb::REVERB_DEFAULT_PORT,
+        "service": def.as_ref().map(|def| def.name.clone()),
+        "install_hint": if detected { Value::Null } else { json!(reverb::REVERB_INSTALL_HINT) },
+    })
+}
+
 fn delete_data_param(request: &Request) -> Result<bool, Response> {
     match request.params.get("delete_data") {
         None | Some(Value::Null) => Ok(false),
@@ -2728,7 +2848,8 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     .services
                     .iter()
                     .find(|def| {
-                        def.port.is_some()
+                        def.kind.as_deref() != Some(reverb::REVERB_KIND)
+                            && def.port.is_some()
                             && running.contains(&def.name)
                             && def
                                 .workdir
@@ -2746,10 +2867,33 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 } else {
                     None
                 };
+                // Reverb (protocol 1.21): per Laravel project
+                // status for the desktop row. Null for other
+                // kinds. `port` is the stored definition port,
+                // null before the first start.
+                let reverb_status = if p.kind == "PHP" {
+                    let def = store.state.services.iter().find(|def| {
+                        def.kind.as_deref() == Some(reverb::REVERB_KIND)
+                            && def
+                                .workdir
+                                .as_deref()
+                                .is_some_and(|workdir| same_project(Path::new(workdir), &p.path))
+                    });
+                    let detected = reverb::reverb_detected(&p.path);
+                    json!({
+                        "laravel": env::looks_like_laravel(&p.path),
+                        "detected": detected,
+                        "running": def.is_some_and(|def| running.contains(&def.name)),
+                        "port": def.and_then(|def| def.port),
+                        "install_hint": if detected { Value::Null } else { json!(reverb::REVERB_INSTALL_HINT) },
+                    })
+                } else {
+                    Value::Null
+                };
                 projects.push(json!({
                     "name": p.name, "path": p.path, "kind": p.kind, "manifest": p.manifest,
                     "domain": domain, "source": source, "runtime": runtime, "serving": serving,
-                    "serve_command": serve_command,
+                    "serve_command": serve_command, "reverb": reverb_status,
                 }));
             }
             Response::success(
@@ -7213,6 +7357,247 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     "databases": db_admin_database_rows(&state).await,
                 }),
             )
+        }
+        "reverb.status" => {
+            let project = match resolve_reverb_project(&state, &request).await {
+                Ok(project) => project,
+                Err(response) => return response,
+            };
+            Response::success(request.id, reverb_status_json(&state, &project).await)
+        }
+        "reverb.start" => {
+            // One runtime-operation lock for the whole handler,
+            // same as `projects.serve`: resolve plus create plus
+            // start cannot interleave with an uninstall removing
+            // the resolved PHP.
+            let _runtime_lock = state.runtimes.lock().await;
+            let project = match resolve_reverb_project(&state, &request).await {
+                Ok(project) => project,
+                Err(response) => return response,
+            };
+            if !env::looks_like_laravel(&project.path) {
+                return invalid_params(
+                    request.id,
+                    format!(
+                        "project {} does not look like Laravel (no artisan file and no laravel/framework in composer.json); reverb.start only runs Laravel projects",
+                        project.path.display()
+                    ),
+                );
+            }
+            if !reverb::reverb_detected(&project.path) {
+                return invalid_params(
+                    request.id,
+                    format!(
+                        "laravel/reverb is not installed in {}; run {} in the project first",
+                        project.path.display(),
+                        reverb::REVERB_INSTALL_HINT
+                    ),
+                );
+            }
+            if let Some(pin) = &project.pin
+                && pin.runtime != "php"
+            {
+                let pinned = match &pin.version {
+                    Some(version) => format!("{} {version}", pin.runtime),
+                    None => format!("{} (default)", pin.runtime),
+                };
+                return invalid_params(
+                    request.id,
+                    format!(
+                        "project {} is pinned to {pinned}; reverb.start runs it with php, clear the pin with `projects.clear_runtime` first",
+                        project.path.display()
+                    ),
+                );
+            }
+            // Idempotent: a running Reverb for this project is
+            // the answer, whatever port it holds.
+            if let Some(def) = reverb_definition(&state, &project.path).await {
+                let mut supervisor = state.supervisor.lock().await;
+                if supervisor.is_running(&def.name) {
+                    drop(supervisor);
+                    return Response::success(
+                        request.id,
+                        reverb_status_json(&state, &project).await,
+                    );
+                }
+            }
+            // Resolve the project PHP, pin included, same
+            // pattern as `projects.serve`.
+            let (installs, defaults) = {
+                let store = state.store.read().await;
+                (store.state.runtime_installs.clone(), store.state.runtime_defaults.clone())
+            };
+            let detected = detect_runtimes_path_only().await;
+            let companions = detect_runtimes_companions(&state).await;
+            let pin = project.pin.clone();
+            let resolved = match tokio::task::spawn_blocking(move || {
+                resolve_runtime_for_project(
+                    &installs,
+                    &defaults,
+                    pin.as_ref(),
+                    &detected,
+                    &companions,
+                    "php",
+                )
+            })
+            .await
+            {
+                Ok(Ok(resolved)) => resolved,
+                Ok(Err(error)) => return resolve_error(request.id, error),
+                Err(error) => {
+                    return internal_error(request.id, format!("resolve task failed: {error}"));
+                }
+            };
+            let name = match reverb_definition(&state, &project.path).await {
+                Some(def) => def.name,
+                None => reverb_service_name(&project),
+            };
+            if name.len() > MAX_SERVICE_NAME_LEN {
+                return invalid_params(
+                    request.id,
+                    format!(
+                        "service name {name:?} exceeds {MAX_SERVICE_NAME_LEN} characters; link the project under a shorter domain first"
+                    ),
+                );
+            }
+            // A foreign service with our name is the user's,
+            // never silently replaced. Ours is kind reverb on
+            // this workdir, handled above.
+            {
+                let store = state.store.read().await;
+                if let Some(existing) = store.service(&name) {
+                    let ours = existing.kind.as_deref() == Some(reverb::REVERB_KIND)
+                        && existing
+                            .workdir
+                            .as_deref()
+                            .is_some_and(|workdir| same_project(Path::new(workdir), &project.path));
+                    if !ours {
+                        return invalid_params(
+                            request.id,
+                            format!(
+                                "service {name:?} already exists; remove it with `services.remove` first"
+                            ),
+                        );
+                    }
+                }
+            }
+            // Port: the stored port when free (wire stays
+            // true), else 8080, else the next free port up.
+            // A lost bind race retries on a fresh port.
+            let preferred = reverb_definition(&state, &project.path)
+                .await
+                .and_then(|def| def.port)
+                .unwrap_or(reverb::REVERB_DEFAULT_PORT);
+            let mut tried: Vec<u16> = Vec::new();
+            let mut last_error = String::new();
+            for _attempt in 0..SERVE_PORT_ATTEMPTS {
+                let port = reverb_free_port(preferred, &tried).await;
+                tried.push(port);
+                let def = reverb::reverb_service_def(&name, &resolved.binary, &project.path, port);
+                {
+                    let mut store = state.store.write().await;
+                    let def = def.clone();
+                    let name = name.clone();
+                    if let Err(error) = store.apply(|s| {
+                        let _ = s.remove_service(&name);
+                        s.add_service(def)
+                    }) {
+                        return state_error(request.id, error);
+                    }
+                }
+                let started = {
+                    let mut supervisor = state.supervisor.lock().await;
+                    supervisor.start(&def).await
+                };
+                if let Err(error) = started {
+                    last_error = format!("could not start reverb: {error}");
+                    continue;
+                }
+                match reverb::wait_reverb_ready(port).await {
+                    Ok(()) => {
+                        let alive = {
+                            let mut supervisor = state.supervisor.lock().await;
+                            supervisor.is_running(&name)
+                        };
+                        if alive {
+                            return Response::success(
+                                request.id,
+                                reverb_status_json(&state, &project).await,
+                            );
+                        }
+                        last_error =
+                            "reverb exited during startup; the port may be held by another process"
+                                .to_string();
+                    }
+                    Err(error) => {
+                        let alive = {
+                            let mut supervisor = state.supervisor.lock().await;
+                            supervisor.is_running(&name)
+                        };
+                        if alive {
+                            // The child runs but never accepted:
+                            // a project config problem, not a
+                            // port race. Stop it and say so.
+                            let mut supervisor = state.supervisor.lock().await;
+                            let _ = supervisor.stop(&name).await;
+                            drop(supervisor);
+                            let message = managed_start_failure_message(
+                                &state,
+                                &name,
+                                &format!("reverb started but did not become ready: {error}"),
+                            )
+                            .await;
+                            return internal_error(request.id, message);
+                        }
+                        last_error = format!("reverb exited during startup: {error}");
+                    }
+                }
+            }
+            let message = managed_start_failure_message(
+                &state,
+                &name,
+                &format!(
+                    "could not start reverb after {SERVE_PORT_ATTEMPTS} attempts; last error: {last_error}"
+                ),
+            )
+            .await;
+            internal_error(request.id, message)
+        }
+        "reverb.stop" => {
+            let project = match resolve_reverb_project(&state, &request).await {
+                Ok(project) => project,
+                Err(response) => return response,
+            };
+            // Idempotent. The definition stays, like search
+            // and storage stop: the stored port keeps the
+            // wired `.env` true on the next start. Unserve
+            // deletes its definition because the proxy route
+            // derives from it; no route derives from Reverb.
+            if let Some(def) = reverb_definition(&state, &project.path).await {
+                let mut supervisor = state.supervisor.lock().await;
+                if supervisor.is_running(&def.name)
+                    && let Err(error) = supervisor.stop(&def.name).await
+                {
+                    return internal_error(request.id, error);
+                }
+            }
+            Response::success(request.id, reverb_status_json(&state, &project).await)
+        }
+        "reverb.wire_env" => {
+            let project = match resolve_reverb_project(&state, &request).await {
+                Ok(project) => project,
+                Err(response) => return response,
+            };
+            // The stored port when a definition exists, else
+            // the default the first start will prefer. The
+            // shared wire path revalidates known plus Laravel
+            // and writes atomically with a one-time backup.
+            let port = reverb_definition(&state, &project.path)
+                .await
+                .and_then(|def| def.port)
+                .unwrap_or(reverb::REVERB_DEFAULT_PORT);
+            managed_wire_env(&state, &request, "reverb.wire_env", reverb::reverb_env_writes(port))
+                .await
         }
         "share.start" => {
             let _share_lock = state.share.lock().await;

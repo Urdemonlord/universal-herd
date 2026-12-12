@@ -137,7 +137,13 @@ fn route_target(state: &State, running: &HashSet<String>, project: &Path) -> Rou
         .services
         .iter()
         .find(|def| {
-            def.workdir.as_deref().is_some_and(|workdir| same_project(Path::new(workdir), project))
+            // A Reverb websocket server shares the project
+            // workdir but never serves the site.
+            def.kind.as_deref() != Some(crate::reverb::REVERB_KIND)
+                && def
+                    .workdir
+                    .as_deref()
+                    .is_some_and(|workdir| same_project(Path::new(workdir), project))
                 && def.port.is_some()
                 && running.contains(&def.name)
         })
