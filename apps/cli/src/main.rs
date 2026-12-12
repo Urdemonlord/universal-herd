@@ -289,6 +289,14 @@ enum DbCommand {
     /// `herd db wire-env <path> redis --category cache`.
     /// Only the category's keys are touched; a backup is taken
     /// before the first change. No auto-install, no auto-start.
+    /// Manage the DB admin UI (Adminer, protocol 1.20):
+    /// `herd db admin install|start|stop|status|config`.
+    /// Login user `herd_admin` with a generated password;
+    /// root stays empty for wired projects.
+    Admin {
+        #[command(subcommand)]
+        command: DbAdminCommand,
+    },
     WireEnv {
         /// Project path (must be known to the daemon and look
         /// like Laravel).
@@ -303,6 +311,33 @@ enum DbCommand {
         #[arg(long)]
         database: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum DbAdminCommand {
+    /// Install Adminer (download the pinned file, verified
+    /// against the SHA-256 pinned in the daemon source) and
+    /// create the `herd_admin` login user in running
+    /// MySQL and PostgreSQL services.
+    Install,
+    /// Uninstall Adminer. The generated password is kept
+    /// unless `--delete-data` is given.
+    Uninstall {
+        /// Also remove the stored password.
+        #[arg(long)]
+        delete_data: bool,
+    },
+    /// Start Adminer on 127.0.0.1:8081 and ensure the
+    /// `herd_admin` user in running databases.
+    Start,
+    /// Stop Adminer.
+    Stop,
+    /// Show whether Adminer is installed and running, and
+    /// which databases have the login user ready.
+    Status,
+    /// Show the login URL, user, and generated password.
+    /// This prints the password.
+    Config,
 }
 
 #[derive(Subcommand)]
@@ -803,6 +838,16 @@ async fn main() -> Result<()> {
             }
             print_call("db.wire_env", params).await
         }
+        Command::Db { command: DbCommand::Admin { command } } => match command {
+            DbAdminCommand::Install => print_call("db.admin_install", json!({})).await,
+            DbAdminCommand::Uninstall { delete_data } => {
+                print_call("db.admin_uninstall", json!({"delete_data": delete_data})).await
+            }
+            DbAdminCommand::Start => print_call("db.admin_start", json!({})).await,
+            DbAdminCommand::Stop => print_call("db.admin_stop", json!({})).await,
+            DbAdminCommand::Status => print_call("db.admin_status", json!({})).await,
+            DbAdminCommand::Config => print_call("db.admin_config", json!({})).await,
+        },
         Command::Mail { command: MailCommand::Install } => {
             print_call("mail.install", json!({})).await
         }

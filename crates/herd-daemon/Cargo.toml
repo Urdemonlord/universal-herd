@@ -47,3 +47,6 @@ hickory-resolver.workspace = true
 hickory-server.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization"] }

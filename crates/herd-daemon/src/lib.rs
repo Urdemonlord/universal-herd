@@ -7,8 +7,8 @@ use certs::{
 use certs::{leaf_crt_path, leaf_key_path};
 use db::{
     DB_READY_TIMEOUT, DbInstallAction, DbInstalled, autostart_services, connection_info, db_backup,
-    db_create, db_drop, db_ready, db_restore, db_service_def, db_tools_dir, default_port,
-    install_mysql_archive, install_plan as db_install_plan, install_postgres_archive,
+    db_create, db_drop, db_ensure_admin_user, db_ready, db_restore, db_service_def, db_tools_dir,
+    default_port, install_mysql_archive, install_plan as db_install_plan, install_postgres_archive,
     install_postgres_system, install_redis_system, pinned_version, wait_ready,
 };
 use directories::ProjectDirs;
@@ -58,6 +58,7 @@ use tracing::{info, warn};
 
 pub mod certs;
 pub mod db;
+pub mod db_admin;
 pub mod dns;
 pub mod dumps;
 pub mod env;
@@ -234,6 +235,12 @@ pub struct DaemonState {
     /// order: this lock before any store or supervisor lock,
     /// never the reverse, like `share`.
     dumps: Mutex<DumpsState>,
+    /// Database names whose `herd_admin` user this daemon
+    /// session has created or reset (protocol 1.20). Memory
+    /// only: after a restart the user still exists in the
+    /// database, but status reports not-ready until the next
+    /// `db.admin_install` or `db.admin_start` re-ensures it.
+    db_admin_ready: Mutex<std::collections::HashSet<String>>,
     /// The running HTTP proxy (PR-1), if `proxy.start` was called.
     /// Only the proxy handlers touch this slot; the HTTP request
     /// handler never locks it, so it cannot deadlock against the
@@ -284,6 +291,7 @@ impl DaemonState {
             share: Mutex::new(()),
             shares: Mutex::new(HashMap::new()),
             dumps: Mutex::new(DumpsState::default()),
+            db_admin_ready: Mutex::new(std::collections::HashSet::new()),
             proxy: Mutex::new(None),
             dns: Mutex::new(None),
         }))
@@ -1784,6 +1792,102 @@ async fn managed_uninstall(
         }
     }
     Ok(())
+}
+
+/// Resolve the PHP binary for DB admin, same resolution as
+/// project serve without a pin: Herd default, then system.
+/// Returns an error response on failure.
+async fn resolve_db_admin_php(state: &DaemonState, request_id: Value) -> Result<PathBuf, Response> {
+    let (installs, defaults) = {
+        let store = state.store.read().await;
+        (store.state.runtime_installs.clone(), store.state.runtime_defaults.clone())
+    };
+    let detected = detect_runtimes_path_only().await;
+    let companions = detect_runtimes_companions(state).await;
+    match tokio::task::spawn_blocking(move || {
+        resolve_runtime_for_project(&installs, &defaults, None, &detected, &companions, "php")
+    })
+    .await
+    {
+        Ok(Ok(resolved)) => Ok(resolved.binary),
+        Ok(Err(error)) => Err(resolve_error(request_id, error)),
+        Err(error) => Err(internal_error(request_id, format!("resolve task failed: {error}"))),
+    }
+}
+
+/// Installed MySQL and PostgreSQL services with live
+/// running flags, for DB admin status and user creation.
+async fn db_admin_databases(state: &DaemonState) -> Vec<(DbService, bool)> {
+    let services: Vec<DbService> = {
+        let store = state.store.read().await;
+        store
+            .state
+            .db_services
+            .iter()
+            .filter(|service| matches!(service.db_type.as_str(), "mysql" | "postgres"))
+            .cloned()
+            .collect()
+    };
+    let mut supervisor = state.supervisor.lock().await;
+    services
+        .into_iter()
+        .map(|service| {
+            let running = supervisor.is_running(&service.name);
+            (service, running)
+        })
+        .collect()
+}
+
+/// Create or reset `herd_admin` in every running managed
+/// MySQL and PostgreSQL. A stopped database is skipped:
+/// its user is created on the next `db.admin_start` after
+/// it runs, and status says so through `user_ready`.
+/// Returns per-database results for the caller to report.
+/// The caller holds the managed lock.
+async fn ensure_db_admin_users(
+    state: &DaemonState,
+    password: &str,
+) -> Vec<(String, Result<(), String>)> {
+    let mut results = Vec::new();
+    for (service, running) in db_admin_databases(state).await {
+        if !running {
+            continue;
+        }
+        let bin_dir = db_tools_dir(&service.source, Path::new(&service.binary_dir));
+        let db_type = service.db_type.clone();
+        let port = service.port;
+        let password = password.to_string();
+        let result = tokio::task::spawn_blocking(move || {
+            db_ensure_admin_user(&db_type, &bin_dir, port, &password)
+        })
+        .await
+        .unwrap_or_else(|error| Err(format!("admin user task failed: {error}")));
+        if result.is_ok() {
+            state.db_admin_ready.lock().await.insert(service.name.clone());
+        }
+        results.push((service.name, result));
+    }
+    results
+}
+
+/// JSON rows for DB admin status and config.
+async fn db_admin_database_rows(state: &DaemonState) -> Value {
+    let ready = state.db_admin_ready.lock().await.clone();
+    let rows: Vec<Value> = db_admin_databases(state)
+        .await
+        .into_iter()
+        .map(|(service, running)| {
+            json!({
+                "name": service.name,
+                "type": service.db_type,
+                "port": service.port,
+                "running": running,
+                "user_ready": ready.contains(&service.name),
+                "login_url": db_admin::db_admin_login_url(&service.db_type, service.port),
+            })
+        })
+        .collect();
+    Value::Array(rows)
 }
 
 fn delete_data_param(request: &Request) -> Result<bool, Response> {
@@ -6784,6 +6888,331 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 storage::storage_env_writes(&credentials),
             )
             .await
+        }
+        "db.admin_install" => {
+            let _managed_lock = state.managed.lock().await;
+            {
+                let store = state.store.read().await;
+                if store.service(db_admin::DB_ADMIN_SERVICE_NAME).is_some() {
+                    return invalid_params(request.id, "db admin is already installed");
+                }
+            }
+            let php = match resolve_db_admin_php(&state, request.id.clone()).await {
+                Ok(php) => php,
+                Err(response) => return response,
+            };
+            let extensions = {
+                let php = php.clone();
+                match tokio::task::spawn_blocking(move || db_admin::php_db_extensions(&php)).await {
+                    Ok(Ok(extensions)) => extensions,
+                    Ok(Err(message)) => return internal_error(request.id, message),
+                    Err(error) => {
+                        return internal_error(
+                            request.id,
+                            format!("php extension check failed: {error}"),
+                        );
+                    }
+                }
+            };
+            let config_dir = state.config_dir().to_path_buf();
+            let installed = match tokio::task::spawn_blocking(move || {
+                db_admin::install_adminer(&config_dir, &RustlsHttpClient::new())
+            })
+            .await
+            {
+                Ok(Ok(installed)) => installed,
+                Ok(Err(message)) => return internal_error(request.id, message),
+                Err(error) => {
+                    return internal_error(
+                        request.id,
+                        format!("db admin install task failed: {error}"),
+                    );
+                }
+            };
+            let def = db_admin::db_admin_service_def(&php, state.config_dir());
+            {
+                let mut store = state.store.write().await;
+                if let Err(error) = store.apply(|s| s.add_service(def)) {
+                    return state_error(request.id, error);
+                }
+            }
+            let config_dir = state.config_dir().to_path_buf();
+            let password = match tokio::task::spawn_blocking(move || {
+                db_admin::ensure_admin_password(&config_dir)
+            })
+            .await
+            {
+                Ok(Ok(password)) => password,
+                Ok(Err(message)) => return internal_error(request.id, message),
+                Err(error) => {
+                    return internal_error(
+                        request.id,
+                        format!("admin password task failed: {error}"),
+                    );
+                }
+            };
+            let user_results = ensure_db_admin_users(&state, &password).await;
+            let user_errors: Vec<Value> = user_results
+                .iter()
+                .filter_map(|(name, result)| {
+                    result.as_ref().err().map(|message| json!({"name": name, "error": message}))
+                })
+                .collect();
+            Response::success(
+                request.id,
+                json!({
+                    "version": installed.version,
+                    "source": installed.source,
+                    "path": installed.path.display().to_string(),
+                    "port": db_admin::DB_ADMIN_PORT,
+                    "url": format!("http://127.0.0.1:{}/", db_admin::DB_ADMIN_PORT),
+                    "user": db_admin::DB_ADMIN_USER,
+                    "php": php.display().to_string(),
+                    "php_extensions": {
+                        "mysqli": extensions.mysqli,
+                        "pgsql": extensions.pgsql,
+                    },
+                    "databases": db_admin_database_rows(&state).await,
+                    "user_errors": user_errors,
+                }),
+            )
+        }
+        "db.admin_uninstall" => {
+            let delete_data = match delete_data_param(&request) {
+                Ok(value) => value,
+                Err(response) => return response,
+            };
+            let _managed_lock = state.managed.lock().await;
+            {
+                let store = state.store.read().await;
+                if store.service(db_admin::DB_ADMIN_SERVICE_NAME).is_none() {
+                    return invalid_params(
+                        request.id,
+                        "db admin is not installed; run db.admin_install first",
+                    );
+                }
+            }
+            {
+                let mut supervisor = state.supervisor.lock().await;
+                if supervisor.is_running(db_admin::DB_ADMIN_SERVICE_NAME)
+                    && let Err(message) = supervisor.stop(db_admin::DB_ADMIN_SERVICE_NAME).await
+                {
+                    return internal_error(request.id, message);
+                }
+            }
+            if let Err(error) =
+                remove_file_if_exists(&db_admin::adminer_file_path(state.config_dir()))
+            {
+                return internal_error(request.id, error);
+            }
+            {
+                let mut store = state.store.write().await;
+                if let Err(error) =
+                    store.apply(|s| s.remove_service(db_admin::DB_ADMIN_SERVICE_NAME))
+                {
+                    return state_error(request.id, error);
+                }
+            }
+            state.db_admin_ready.lock().await.clear();
+            if delete_data {
+                let dir = db_admin::adminer_dir(state.config_dir());
+                match fs::remove_dir_all(&dir) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return internal_error(
+                            request.id,
+                            format!(
+                                "db admin was uninstalled but {} could not be removed: {error}",
+                                dir.display()
+                            ),
+                        );
+                    }
+                }
+                if let Err(error) =
+                    remove_file_if_exists(&db_admin::db_admin_password_path(state.config_dir()))
+                {
+                    return internal_error(request.id, error);
+                }
+            }
+            Response::success(request.id, json!({"removed": true}))
+        }
+        "db.admin_start" => {
+            let _managed_lock = state.managed.lock().await;
+            {
+                let store = state.store.read().await;
+                if store.service(db_admin::DB_ADMIN_SERVICE_NAME).is_none() {
+                    return invalid_params(
+                        request.id,
+                        "db admin is not installed; run db.admin_install first",
+                    );
+                }
+            }
+            // Ensure the login user in every running database
+            // first, also when Adminer already runs: a
+            // database started after Adminer gets its user on
+            // the next Open, which calls start again.
+            let config_dir = state.config_dir().to_path_buf();
+            let password = match tokio::task::spawn_blocking(move || {
+                db_admin::ensure_admin_password(&config_dir)
+            })
+            .await
+            {
+                Ok(Ok(password)) => password,
+                Ok(Err(message)) => return internal_error(request.id, message),
+                Err(error) => {
+                    return internal_error(
+                        request.id,
+                        format!("admin password task failed: {error}"),
+                    );
+                }
+            };
+            let user_results = ensure_db_admin_users(&state, &password).await;
+            let user_errors: Vec<Value> = user_results
+                .iter()
+                .filter_map(|(name, result)| {
+                    result.as_ref().err().map(|message| json!({"name": name, "error": message}))
+                })
+                .collect();
+            {
+                let mut supervisor = state.supervisor.lock().await;
+                if supervisor.is_running(db_admin::DB_ADMIN_SERVICE_NAME) {
+                    return Response::success(
+                        request.id,
+                        json!({
+                            "running": true,
+                            "url": format!("http://127.0.0.1:{}/", db_admin::DB_ADMIN_PORT),
+                            "databases": db_admin_database_rows(&state).await,
+                            "user_errors": user_errors,
+                        }),
+                    );
+                }
+            }
+            let php = match resolve_db_admin_php(&state, request.id.clone()).await {
+                Ok(php) => php,
+                Err(response) => return response,
+            };
+            let def = db_admin::db_admin_service_def(&php, state.config_dir());
+            {
+                // Refresh the stored definition: the resolved
+                // PHP may have changed since install.
+                let mut store = state.store.write().await;
+                let def = def.clone();
+                if let Err(error) = store.apply(|s| {
+                    let _ = s.remove_service(db_admin::DB_ADMIN_SERVICE_NAME);
+                    s.add_service(def)
+                }) {
+                    return state_error(request.id, error);
+                }
+            }
+            if let Err(error) = {
+                let mut supervisor = state.supervisor.lock().await;
+                supervisor.start(&def).await
+            } {
+                let message = managed_start_failure_message(
+                    &state,
+                    db_admin::DB_ADMIN_SERVICE_NAME,
+                    &format!("could not start db admin: {error}"),
+                )
+                .await;
+                return internal_error(request.id, message);
+            }
+            if let Err(error) = db_admin::wait_db_admin_ready().await {
+                {
+                    let mut supervisor = state.supervisor.lock().await;
+                    let _ = supervisor.stop(db_admin::DB_ADMIN_SERVICE_NAME).await;
+                }
+                let message = managed_start_failure_message(
+                    &state,
+                    db_admin::DB_ADMIN_SERVICE_NAME,
+                    &format!("db admin started but did not become ready: {error}"),
+                )
+                .await;
+                return internal_error(request.id, message);
+            }
+            {
+                let mut supervisor = state.supervisor.lock().await;
+                if !supervisor.is_running(db_admin::DB_ADMIN_SERVICE_NAME) {
+                    drop(supervisor);
+                    let message = managed_start_failure_message(
+                        &state,
+                        db_admin::DB_ADMIN_SERVICE_NAME,
+                        "db admin exited during startup; the port may be held by another process",
+                    )
+                    .await;
+                    return internal_error(request.id, message);
+                }
+            }
+            Response::success(
+                request.id,
+                json!({
+                    "running": true,
+                    "url": format!("http://127.0.0.1:{}/", db_admin::DB_ADMIN_PORT),
+                    "databases": db_admin_database_rows(&state).await,
+                    "user_errors": user_errors,
+                }),
+            )
+        }
+        "db.admin_stop" => {
+            let _managed_lock = state.managed.lock().await;
+            let mut supervisor = state.supervisor.lock().await;
+            if !supervisor.is_running(db_admin::DB_ADMIN_SERVICE_NAME) {
+                return Response::success(request.id, json!({"running": false}));
+            }
+            match supervisor.stop(db_admin::DB_ADMIN_SERVICE_NAME).await {
+                Ok(_) => Response::success(request.id, json!({"running": false})),
+                Err(error) => internal_error(request.id, error),
+            }
+        }
+        "db.admin_status" => {
+            let installed = {
+                let store = state.store.read().await;
+                store.service(db_admin::DB_ADMIN_SERVICE_NAME).is_some()
+            };
+            let running = {
+                let mut supervisor = state.supervisor.lock().await;
+                supervisor.is_running(db_admin::DB_ADMIN_SERVICE_NAME)
+            };
+            Response::success(
+                request.id,
+                json!({
+                    "installed": installed,
+                    "running": running,
+                    "port": db_admin::DB_ADMIN_PORT,
+                    "url": format!("http://127.0.0.1:{}/", db_admin::DB_ADMIN_PORT),
+                    "version": db_admin::ADMINER_VERSION,
+                    "user": db_admin::DB_ADMIN_USER,
+                    "databases": db_admin_database_rows(&state).await,
+                }),
+            )
+        }
+        "db.admin_config" => {
+            let _managed_lock = state.managed.lock().await;
+            let config_dir = state.config_dir().to_path_buf();
+            let password = match tokio::task::spawn_blocking(move || {
+                db_admin::ensure_admin_password(&config_dir)
+            })
+            .await
+            {
+                Ok(Ok(password)) => password,
+                Ok(Err(message)) => return internal_error(request.id, message),
+                Err(error) => {
+                    return internal_error(
+                        request.id,
+                        format!("admin password task failed: {error}"),
+                    );
+                }
+            };
+            Response::success(
+                request.id,
+                json!({
+                    "url": format!("http://127.0.0.1:{}/", db_admin::DB_ADMIN_PORT),
+                    "port": db_admin::DB_ADMIN_PORT,
+                    "user": db_admin::DB_ADMIN_USER,
+                    "password": password,
+                    "databases": db_admin_database_rows(&state).await,
+                }),
+            )
         }
         "share.start" => {
             let _share_lock = state.share.lock().await;

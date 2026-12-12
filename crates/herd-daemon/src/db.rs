@@ -49,6 +49,7 @@ use crate::install::{
 };
 use crate::runtimes::{
     SOURCE_SYSTEM_MANAGER, extract_version, find_program, path_dirs, run_child_with_timeout,
+    run_child_with_timeout_stdin,
 };
 use crate::state::{DbService, ServiceDef};
 use serde::{Deserialize, Serialize};
@@ -1682,6 +1683,139 @@ pub fn mysql_drop(bin_dir: &Path, port: u16, database: &str) -> Result<(), Strin
         DB_CLIENT_TIMEOUT,
     )?;
     Ok(())
+}
+
+/// SQL that creates or resets the DB admin user in MySQL.
+/// The password is generated hex, validated before it is
+/// interpolated. `ALTER USER` after `CREATE USER IF NOT
+/// EXISTS` covers the lost-password-file case: the user
+/// exists with an old password, the file holds a new one,
+/// and root with an empty password can always reset it.
+pub fn mysql_admin_user_sql(password: &str) -> Result<String, String> {
+    validate_admin_password(password)?;
+    Ok(format!(
+        "CREATE USER IF NOT EXISTS 'herd_admin'@'127.0.0.1' IDENTIFIED BY '{password}';\n\
+         ALTER USER 'herd_admin'@'127.0.0.1' IDENTIFIED BY '{password}';\n\
+         GRANT ALL PRIVILEGES ON *.* TO 'herd_admin'@'127.0.0.1' WITH GRANT OPTION;\n"
+    ))
+}
+
+/// SQL that creates or resets the DB admin role in
+/// PostgreSQL. `DO` block because PostgreSQL has no
+/// `CREATE ROLE IF NOT EXISTS`.
+pub fn postgres_admin_user_sql(password: &str) -> Result<String, String> {
+    validate_admin_password(password)?;
+    Ok(format!(
+        "DO $$ BEGIN\n\
+         IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'herd_admin') THEN\n\
+         CREATE ROLE herd_admin LOGIN SUPERUSER PASSWORD '{password}';\n\
+         END IF;\n\
+         END $$;\n\
+         ALTER ROLE herd_admin LOGIN SUPERUSER PASSWORD '{password}';\n"
+    ))
+}
+
+fn validate_admin_password(password: &str) -> Result<(), String> {
+    if password.len() < 16 || !password.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("admin password must be generated hex".to_string());
+    }
+    Ok(())
+}
+
+/// Create or reset `herd_admin` in a running MySQL. The SQL
+/// rides stdin, never argv, so the password stays out of
+/// `ps` output and out of error messages: a failure names
+/// the tool and its stderr, which does not echo stdin.
+pub fn mysql_ensure_admin_user(bin_dir: &Path, port: u16, password: &str) -> Result<(), String> {
+    let sql = mysql_admin_user_sql(password)?;
+    let binary = db_tool_path(bin_dir, "mysql");
+    let port = port.to_string();
+    let args: Vec<&str> = vec!["-h", "127.0.0.1", "-P", &port, "-u", "root", "--protocol=TCP"];
+    let output = run_child_with_timeout_stdin(
+        &binary,
+        &args,
+        DB_CLIENT_TIMEOUT,
+        &[("MYSQL_PWD", None)],
+        Some(sql.as_bytes()),
+    )
+    .map_err(|e| {
+        if e.kind() == std::io::ErrorKind::TimedOut {
+            format!("mysql timed out after {DB_CLIENT_TIMEOUT:?}")
+        } else {
+            format!("failed to run {}: {e}", binary.display())
+        }
+    })?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr.trim();
+        if stderr.is_empty() {
+            Err(format!("mysql exited with status {}", output.status))
+        } else {
+            Err(format!("mysql failed: {stderr}"))
+        }
+    }
+}
+
+/// Create or reset `herd_admin` in a running PostgreSQL.
+/// Same stdin rule as the MySQL side.
+pub fn postgres_ensure_admin_user(bin_dir: &Path, port: u16, password: &str) -> Result<(), String> {
+    let sql = postgres_admin_user_sql(password)?;
+    let binary = db_tool_path(bin_dir, "psql");
+    let port = port.to_string();
+    let args: Vec<&str> = vec![
+        "-h",
+        "127.0.0.1",
+        "-p",
+        &port,
+        "-U",
+        "root",
+        "-d",
+        "postgres",
+        "-v",
+        "ON_ERROR_STOP=1",
+    ];
+    let output = run_child_with_timeout_stdin(
+        &binary,
+        &args,
+        DB_CLIENT_TIMEOUT,
+        &[("PGCONNECT_TIMEOUT", Some("5")), ("PGPASSWORD", None)],
+        Some(sql.as_bytes()),
+    )
+    .map_err(|e| {
+        if e.kind() == std::io::ErrorKind::TimedOut {
+            format!("psql timed out after {DB_CLIENT_TIMEOUT:?}")
+        } else {
+            format!("failed to run {}: {e}", binary.display())
+        }
+    })?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr.trim();
+        if stderr.is_empty() {
+            Err(format!("psql exited with status {}", output.status))
+        } else {
+            Err(format!("psql failed: {stderr}"))
+        }
+    }
+}
+
+/// Create or reset the DB admin user for one engine.
+/// Redis has no admin UI in v1 and is refused.
+pub fn db_ensure_admin_user(
+    db_type: &str,
+    bin_dir: &Path,
+    port: u16,
+    password: &str,
+) -> Result<(), String> {
+    match db_type {
+        "mysql" => mysql_ensure_admin_user(bin_dir, port, password),
+        "postgres" => postgres_ensure_admin_user(bin_dir, port, password),
+        other => Err(format!("db admin does not apply to {other:?}")),
+    }
 }
 
 /// Dump one MySQL database to `file` with `mysqldump`. The
@@ -3379,6 +3513,22 @@ mod tests {
             assert_eq!(install_plan("redis").unwrap(), DbInstallAction::ViaSystemManager);
         }
         assert!(install_plan("mariadb").is_err());
+    }
+
+    #[test]
+    fn admin_user_sql_creates_and_resets() {
+        let pw = "0123456789abcdef0123456789abcdef";
+        let sql = mysql_admin_user_sql(pw).unwrap();
+        assert!(sql.contains("CREATE USER IF NOT EXISTS 'herd_admin'@'127.0.0.1'"), "{sql}");
+        assert!(sql.contains("ALTER USER 'herd_admin'@'127.0.0.1'"), "{sql}");
+        assert!(sql.contains("GRANT ALL PRIVILEGES ON *.*"), "{sql}");
+        assert!(sql.contains(pw));
+        let sql = postgres_admin_user_sql(pw).unwrap();
+        assert!(sql.contains("CREATE ROLE herd_admin LOGIN SUPERUSER"), "{sql}");
+        assert!(sql.contains("ALTER ROLE herd_admin LOGIN SUPERUSER"), "{sql}");
+        assert!(mysql_admin_user_sql("short").is_err());
+        assert!(mysql_admin_user_sql("not-hex-but-long-enough!!").is_err());
+        assert!(postgres_admin_user_sql("x'; DROP TABLE users; --").is_err());
     }
 
     #[test]

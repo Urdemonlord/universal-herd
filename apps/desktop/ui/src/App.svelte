@@ -134,6 +134,31 @@
   interface ManagedConfig {
     env: string[];
   }
+  // `db.admin_status` / `db.admin_config` (protocol 1.20).
+  interface DbAdminDatabase {
+    name: string;
+    type: string;
+    port: number;
+    running: boolean;
+    user_ready: boolean;
+    login_url: string | null;
+  }
+  interface DbAdminStatus {
+    installed: boolean;
+    running: boolean;
+    port: number;
+    url: string;
+    version: string;
+    user: string;
+    databases: DbAdminDatabase[];
+  }
+  interface DbAdminConfig {
+    url: string;
+    port: number;
+    user: string;
+    password: string;
+    databases: DbAdminDatabase[];
+  }
   // One Mailpit message, as the daemon proxies it: the summary
   // fields from `GET /api/v1/messages` plus the detail fields from
   // `GET /api/v1/message/{id}`. The body arrives as `Text`/`HTML`
@@ -469,6 +494,13 @@
   let storageConfig = $state<ManagedConfig | null>(null);
   let storageDeleteData = $state(false);
   let storageGen = 0;
+  // DB Admin card in Services (protocol 1.20). The password
+  // loads only on explicit reveal, cleared on disconnect
+  // and on tab switch away from Services.
+  let dbAdminStatus = $state<DbAdminStatus | null>(null);
+  let dbAdminConfig = $state<DbAdminConfig | null>(null);
+  let dbAdminDeleteData = $state(false);
+  let dbAdminGen = 0;
   let wirePath = $state('');
   let wireUsername = $state('');
   let wireResult = $state<{ path: string; keys: string[]; backup: string | null } | null>(null);
@@ -691,8 +723,10 @@
     if (page === 'Mail') void loadMail();
     if (page === 'Search') void loadSearch();
     if (page === 'Storage') void loadStorage();
+    if (page === 'Services') void loadDbAdmin();
     if (page !== 'Search') searchConfig = null;
     if (page !== 'Storage') storageConfig = null;
+    if (page !== 'Services') dbAdminConfig = null;
     if (page === 'Share') void loadShare();
     if (page === 'Dumps') {
       void loadDumps();
@@ -770,6 +804,9 @@
     storageStatus = null;
     storageConfig = null;
     storageGen++;
+    dbAdminStatus = null;
+    dbAdminConfig = null;
+    dbAdminGen++;
     shareStatus = null;
     shareShares = [];
     shareTokenInput = '';
@@ -1832,6 +1869,70 @@
     }
   }
 
+  async function loadDbAdmin() {
+    const gen = ++dbAdminGen;
+    try {
+      const status = await invoke<DbAdminStatus>('db_admin_status');
+      if (gen !== dbAdminGen) return;
+      dbAdminStatus = status;
+    } catch (e) {
+      if (gen !== dbAdminGen) return;
+      error = fail(e);
+    }
+  }
+
+  async function doDbAdminReveal() {
+    if (busy) return;
+    busy = 'db-admin-config';
+    error = '';
+    try {
+      dbAdminConfig = await invoke<DbAdminConfig>('db_admin_config');
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function doDbAdminUninstall() {
+    if (busy) return;
+    if (
+      !(await askConfirm(
+        dbAdminDeleteData
+          ? 'Uninstall DB Admin and delete the generated password? The herd_admin database user keeps its old password.'
+          : 'Uninstall DB Admin? The generated password is kept.',
+      )) || busy
+    )
+      return;
+    dbAdminConfig = null;
+    await doManaged(
+      'db-admin-uninstall',
+      'db_admin_uninstall',
+      { delete_data: dbAdminDeleteData },
+      'DB Admin uninstalled.',
+      loadDbAdmin,
+    );
+  }
+
+  // Open starts Adminer first: start also ensures the
+  // herd_admin user in running databases. The login page
+  // opens prefilled with server and user. The password is
+  // never in the URL; paste it from Reveal.
+  async function openDbAdmin(database: DbAdminDatabase) {
+    if (busy) return;
+    busy = `db-admin-open-${database.name}`;
+    error = '';
+    try {
+      await invoke('db_admin_start');
+      await loadDbAdmin();
+      if (database.login_url) await openUrl(database.login_url);
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
   async function doSearchReveal() {
     if (busy) return;
     busy = 'search-config';
@@ -2750,6 +2851,46 @@
             </div>
           {/if}
         {/if}
+        <div class="section-head"><h3><span class="sec-num">02</span>DB Admin</h3><span style="display: flex; align-items: center; gap: 12px;"><button class="btn-small" onclick={() => void loadDbAdmin()} disabled={!connected}>Refresh</button></span></div>
+        <div class="panel">
+          <div class="panel-head"><h3>Adminer</h3><span class="panel-side">{dbAdminStatus ? (dbAdminStatus.running ? 'RUNNING' : dbAdminStatus.installed ? 'INSTALLED, STOPPED' : 'NOT INSTALLED') : 'UNKNOWN'}</span></div>
+          {#if dbAdminStatus}
+            <div class="kv-row"><span class="kv-key">URL</span><span class="kv-val mono">{dbAdminStatus.url}</span></div>
+            <div class="kv-row"><span class="kv-key">Version</span><span class="kv-val mono">{dbAdminStatus.version}</span></div>
+            <div class="kv-row"><span class="kv-key">Login user</span><span class="kv-val mono">{dbAdminStatus.user}</span></div>
+            {#each dbAdminStatus.databases as d (d.name)}
+              <div class="kv-row"><span class="kv-key">{d.name}</span><span class="kv-val">{d.running ? (d.user_ready ? 'login user ready' : 'running, login user pending') : 'stopped'} <button class="text-action" onclick={() => void openDbAdmin(d)} aria-disabled={busy === `db-admin-open-${d.name}`}>{busy === `db-admin-open-${d.name}` ? 'Opening…' : 'Open'}</button></span></div>
+            {/each}
+            {#if dbAdminStatus.databases.length === 0}
+              <p class="panel-sub">No MySQL or PostgreSQL service installed yet. Install one first, then open it here.</p>
+            {/if}
+          {:else}
+            <p class="panel-sub">DB Admin status unknown. Open the Services tab to load it.</p>
+          {/if}
+          <div style="margin-top: 16px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+            {#if dbAdminStatus?.running}
+              <button class="btn-small" onclick={() => void doManaged('db-admin-stop', 'db_admin_stop', undefined, 'DB Admin stopped.', loadDbAdmin)} aria-disabled={busy === 'db-admin-stop'}>{busy === 'db-admin-stop' ? 'Stopping…' : 'Stop'}</button>
+            {:else}
+              <button class="btn-small" onclick={() => void doManaged('db-admin-start', 'db_admin_start', undefined, 'DB Admin started.', loadDbAdmin)} aria-disabled={busy === 'db-admin-start'}>{busy === 'db-admin-start' ? 'Starting…' : 'Start'}</button>
+            {/if}
+            {#if !dbAdminStatus?.installed}
+              <button class="btn-small" onclick={() => void doManaged('db-admin-install', 'db_admin_install', undefined, 'DB Admin installed.', loadDbAdmin)} aria-disabled={busy === 'db-admin-install'}>{busy === 'db-admin-install' ? 'Installing…' : 'Install'}</button>
+            {/if}
+            <button class="btn-small" onclick={() => void doDbAdminUninstall()} aria-disabled={busy === 'db-admin-uninstall'}>{busy === 'db-admin-uninstall' ? 'Uninstalling…' : 'Uninstall'}</button>
+            <label style="display: flex; gap: 6px; align-items: center; font-size: 12px;"><input type="checkbox" bind:checked={dbAdminDeleteData} /> Delete password on uninstall</label>
+          </div>
+          <p class="panel-sub" style="margin-top: 10px; margin-bottom: 0;">Adminer manages the managed MySQL and PostgreSQL databases in the browser. Open pre-fills the server and the herd_admin user. Paste the password from Reveal below. Root keeps its empty password for wired projects.</p>
+          <div style="margin-top: 16px;">
+            {#if dbAdminConfig}
+              <div class="kv-row"><span class="kv-key">User</span><span class="kv-val mono">{dbAdminConfig.user}</span></div>
+              <div class="kv-row"><span class="kv-key">Password</span><span class="kv-val mono">{dbAdminConfig.password}</span></div>
+              <button class="btn-small" onclick={() => (dbAdminConfig = null)}>Hide</button>
+            {:else}
+              <p class="panel-sub">The generated password is hidden. Reveal loads it from the daemon.</p>
+              <button class="btn-small" onclick={() => void doDbAdminReveal()} aria-disabled={busy === 'db-admin-config'}>{busy === 'db-admin-config' ? 'Loading…' : 'Reveal'}</button>
+            {/if}
+          </div>
+        </div>
       {:else if active === 'Mail'}
         <div class="section-head"><h3><span class="sec-num">01</span>Mail</h3><span style="display: flex; align-items: center; gap: 12px;"><span class="sec-side">{connected ? `${mailTotal} MESSAGE${mailTotal === 1 ? '' : 'S'}` : ''}</span><button class="btn-small" onclick={() => void loadMail()} disabled={!connected || mailLoading}>{mailLoading ? 'Loading…' : 'Refresh'}</button></span></div>
         <div class="panel">

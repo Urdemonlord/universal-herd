@@ -40,7 +40,7 @@ sudah ada di `<config>/minio/`, lalu binary `silo` atau
 `minio` di PATH, lalu unduhan terverifikasi.
 
 Root credentials dibuat lokal saat install. Credentials
-disimpan di `<config>/minio/credentials` mode 0600.
+disimpan di `<config>/minio/credentials`, mode 0600 di Unix, ACL owner-only di Windows.
 Credentials tidak pernah masuk `state.db` dan tidak
 pernah masuk log. Credentials diberikan ke proses anak
 lewat env saat start. Credentials keluar dari daemon
