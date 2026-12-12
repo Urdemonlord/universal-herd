@@ -3,6 +3,47 @@
 All notable changes to Universal Herd. The format follows Keep a Changelog
 in spirit: one section per release, grouped by area.
 
+## [0.5.0] - 2026-12-12
+
+### Serve: Node.js and Python projects
+
+- `projects.serve` now serves Node.js and Python projects
+  next to PHP (protocol 1.16 to 1.17 for Node, schema 3 to
+  4; Python under the same shape). Node runs `npm run dev`
+  or `npm run start` from `package.json`, never a guessed
+  entry file. Python runs Django `manage.py runserver`,
+  uvicorn for FastAPI, or `main.py` / `app.py`, detected
+  from project markers, with `.venv` preferred over PATH.
+  Both get a free loopback port, `PORT` and `HOST` env, a
+  readiness wait, and a warning when the process lives but
+  never accepts connections. The desktop shows the exact
+  command before you click Serve.
+
+### Services: log viewer live tail
+
+- `services.logs` takes an optional byte offset (protocol
+  1.17 to 1.18). The desktop Logs panel gains Follow,
+  Pause, a text filter, and 100/500/1000 initial lines.
+  `herd services logs <name> --follow` tails until Ctrl-C.
+
+### Services: managed Meilisearch and MinIO
+
+- `search.*` runs Meilisearch v1.60.1 on loopback 7700
+  (protocol 1.18 to 1.19). First install downloads about
+  356 MB.
+- `storage.*` runs S3-compatible object storage on 9000
+  with the console on 9001. Upstream MinIO ended community
+  builds, so the engine is Silo, the maintained community
+  fork with the same API and data format; status names the
+  engine honestly.
+- Both follow the Mail pattern: pinned version and SHA-256,
+  managed then system then verified download, secrets
+  generated locally in 0600 files, never in argv, logs, or
+  `state.db`. `wire_env` writes `MEILISEARCH_*` and the
+  Laravel `AWS_*` keys into known Laravel projects. The
+  `herd` bucket is not created automatically; create it in
+  the console first.
+
 ## [0.4.0] - 2026-12-12
 
 ### Share: Expose as second tunnel provider
