@@ -29,6 +29,24 @@ in spirit: one section per release, grouped by area.
   Services tab with install, start/stop, uninstall, and
   wire controls.
 
+## [0.7.0] - 2026-12-13
+
+### Services: managed MongoDB
+
+- `mongo.install/uninstall/start/stop/status/config/wire_env`
+  (protocol 1.21 to 1.22) run a pinned MongoDB 8.3.18 on
+  loopback 27017, no auth, WiredTiger cache capped at
+  0.25 GB, autostart with the daemon. Wire writes
+  `MONGODB_URI` only. The SSPL license and download sizes
+  are stated in the docs.
+
+### Desktop: install deadline
+
+- Install methods get a 15 minute response deadline in
+  the desktop client. The old 3 second bound made every
+  install click time out while the daemon downloaded the
+  binary.
+
 ## [0.6.0] - 2026-12-12
 
 ### Database: Adminer admin UI
