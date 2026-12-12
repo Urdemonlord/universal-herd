@@ -6466,6 +6466,19 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 .await;
                 return internal_error(request.id, message);
             }
+            {
+                let mut supervisor = state.supervisor.lock().await;
+                if !supervisor.is_running(search::MEILISEARCH_SERVICE_NAME) {
+                    drop(supervisor);
+                    let message = managed_start_failure_message(
+                        &state,
+                        search::MEILISEARCH_SERVICE_NAME,
+                        "meilisearch exited during startup; the port may be held by another process",
+                    )
+                    .await;
+                    return internal_error(request.id, message);
+                }
+            }
             Response::success(request.id, json!({"running": true}))
         }
         "search.stop" => {
@@ -6500,6 +6513,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             )
         }
         "search.config" => {
+            let _managed_lock = state.managed.lock().await;
             let config_dir = state.config_dir().to_path_buf();
             let key =
                 match tokio::task::spawn_blocking(move || search::ensure_master_key(&config_dir))
@@ -6524,6 +6538,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             )
         }
         "search.wire_env" => {
+            let _managed_lock = state.managed.lock().await;
             let config_dir = state.config_dir().to_path_buf();
             let key =
                 match tokio::task::spawn_blocking(move || search::ensure_master_key(&config_dir))
@@ -6669,6 +6684,19 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 .await;
                 return internal_error(request.id, message);
             }
+            {
+                let mut supervisor = state.supervisor.lock().await;
+                if !supervisor.is_running(storage::MINIO_SERVICE_NAME) {
+                    drop(supervisor);
+                    let message = managed_start_failure_message(
+                        &state,
+                        storage::MINIO_SERVICE_NAME,
+                        "minio exited during startup; the port may be held by another process",
+                    )
+                    .await;
+                    return internal_error(request.id, message);
+                }
+            }
             Response::success(request.id, json!({"running": true}))
         }
         "storage.stop" => {
@@ -6706,6 +6734,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             )
         }
         "storage.config" => {
+            let _managed_lock = state.managed.lock().await;
             let config_dir = state.config_dir().to_path_buf();
             let credentials =
                 match tokio::task::spawn_blocking(move || storage::ensure_credentials(&config_dir))
@@ -6733,6 +6762,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             )
         }
         "storage.wire_env" => {
+            let _managed_lock = state.managed.lock().await;
             let config_dir = state.config_dir().to_path_buf();
             let credentials =
                 match tokio::task::spawn_blocking(move || storage::ensure_credentials(&config_dir))
