@@ -49,6 +49,20 @@ enum Command {
         #[command(subcommand)]
         command: MailCommand,
     },
+    /// Manage the Meilisearch search service (protocol 1.19):
+    /// install, start/stop, and wire the Scout settings into
+    /// a Laravel project's `.env`.
+    Search {
+        #[command(subcommand)]
+        command: SearchCommand,
+    },
+    /// Manage the MinIO-compatible object storage service
+    /// (protocol 1.19): install, start/stop, and wire the
+    /// S3 disk settings into a Laravel project's `.env`.
+    Storage {
+        #[command(subcommand)]
+        command: StorageCommand,
+    },
     /// Share a local site on the public internet (protocol
     /// 1.16): `herd share <site>` starts a Cloudflare Quick
     /// Tunnel, `--provider expose` an Expose tunnel (set the
@@ -351,6 +365,73 @@ enum MailCommand {
         /// project's `APP_NAME`.
         #[arg(long)]
         username: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SearchCommand {
+    /// Install Meilisearch (download the pinned release,
+    /// verified against the SHA-256 pinned in the daemon
+    /// source, or use the system binary when present).
+    Install,
+    /// Uninstall Meilisearch. Indexes and the master key are
+    /// kept unless `--delete-data` is given.
+    Uninstall {
+        /// Also remove the stored indexes and master key.
+        #[arg(long)]
+        delete_data: bool,
+    },
+    /// Start the Meilisearch service (127.0.0.1:7700).
+    Start,
+    /// Stop the Meilisearch service.
+    Stop,
+    /// Show whether Meilisearch is installed and running.
+    Status,
+    /// Show the host plus the `.env` values Scout needs.
+    /// This prints the master key.
+    Config,
+    /// Write the Scout settings into a Laravel project's
+    /// `.env`: `herd search wire-env <path>`. Only the
+    /// Meilisearch keys are touched; a backup is taken
+    /// before the first change.
+    WireEnv {
+        /// Project path (must be known to the daemon and
+        /// look like Laravel).
+        path: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum StorageCommand {
+    /// Install MinIO-compatible storage (Silo fork of the
+    /// open-source MinIO server; download the pinned
+    /// release, verified against the SHA-256 pinned in the
+    /// daemon source, or use a system silo/minio binary).
+    Install,
+    /// Uninstall storage. Objects and root credentials are
+    /// kept unless `--delete-data` is given.
+    Uninstall {
+        /// Also remove the stored objects and credentials.
+        #[arg(long)]
+        delete_data: bool,
+    },
+    /// Start the storage service (API 9000, console 9001).
+    Start,
+    /// Stop the storage service.
+    Stop,
+    /// Show whether storage is installed and running.
+    Status,
+    /// Show the endpoint plus the `.env` values the Laravel
+    /// S3 disk needs. This prints the root credentials.
+    Config,
+    /// Write the S3 disk settings into a Laravel project's
+    /// `.env`: `herd storage wire-env <path>`. Only the AWS
+    /// keys are touched; a backup is taken before the
+    /// first change.
+    WireEnv {
+        /// Project path (must be known to the daemon and
+        /// look like Laravel).
+        path: PathBuf,
     },
 }
 
@@ -763,6 +844,52 @@ async fn main() -> Result<()> {
                 params["username"] = json!(username);
             }
             print_call("mail.wire_env", params).await
+        }
+        Command::Search { command: SearchCommand::Install } => {
+            print_call("search.install", json!({})).await
+        }
+        Command::Search { command: SearchCommand::Uninstall { delete_data } } => {
+            print_call("search.uninstall", json!({"delete_data": delete_data})).await
+        }
+        Command::Search { command: SearchCommand::Start } => {
+            print_call("search.start", json!({})).await
+        }
+        Command::Search { command: SearchCommand::Stop } => {
+            print_call("search.stop", json!({})).await
+        }
+        Command::Search { command: SearchCommand::Status } => {
+            print_call("search.status", json!({})).await
+        }
+        Command::Search { command: SearchCommand::Config } => {
+            print_call("search.config", json!({})).await
+        }
+        Command::Search { command: SearchCommand::WireEnv { path } } => {
+            let absolute = std::fs::canonicalize(&path)
+                .with_context(|| format!("cannot access {}", path.display()))?;
+            print_call("search.wire_env", json!({"path": absolute})).await
+        }
+        Command::Storage { command: StorageCommand::Install } => {
+            print_call("storage.install", json!({})).await
+        }
+        Command::Storage { command: StorageCommand::Uninstall { delete_data } } => {
+            print_call("storage.uninstall", json!({"delete_data": delete_data})).await
+        }
+        Command::Storage { command: StorageCommand::Start } => {
+            print_call("storage.start", json!({})).await
+        }
+        Command::Storage { command: StorageCommand::Stop } => {
+            print_call("storage.stop", json!({})).await
+        }
+        Command::Storage { command: StorageCommand::Status } => {
+            print_call("storage.status", json!({})).await
+        }
+        Command::Storage { command: StorageCommand::Config } => {
+            print_call("storage.config", json!({})).await
+        }
+        Command::Storage { command: StorageCommand::WireEnv { path } } => {
+            let absolute = std::fs::canonicalize(&path)
+                .with_context(|| format!("cannot access {}", path.display()))?;
+            print_call("storage.wire_env", json!({"path": absolute})).await
         }
         Command::Share { site, command, provider, server, subdomain, basic_auth, allowed_mail } => {
             match command {

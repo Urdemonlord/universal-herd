@@ -577,7 +577,7 @@ pub fn install_expose(config_dir: &Path, client: &dyn HttpClient) -> Result<Expo
 /// half-written token and the final file is never briefly
 /// world-readable. Windows has no std chmod; the file still
 /// lives under the config dir.
-fn write_secret_file(path: &Path, contents: &str) -> Result<(), String> {
+pub(crate) fn write_secret_file(path: &Path, contents: &str) -> Result<(), String> {
     let dir = path.parent().ok_or_else(|| format!("{} has no parent directory", path.display()))?;
     fs::create_dir_all(dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
     let temp = dir.join(format!(".secret-{}", unique_suffix()));

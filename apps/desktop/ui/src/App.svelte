@@ -111,6 +111,29 @@
     ui_port: number;
     env: string[];
   }
+  // `search.status` / `storage.status` (protocol 1.19).
+  interface SearchStatus {
+    installed: boolean;
+    running: boolean;
+    port: number;
+    host: string;
+    version: string;
+  }
+  interface StorageStatus {
+    installed: boolean;
+    running: boolean;
+    api_port: number;
+    console_port: number;
+    endpoint: string;
+    console: string;
+    version: string;
+    engine: string;
+  }
+  // `search.config` / `storage.config`: env lines carry the
+  // secret. The UI masks them until the operator reveals.
+  interface ManagedConfig {
+    env: string[];
+  }
   // One Mailpit message, as the daemon proxies it: the summary
   // fields from `GET /api/v1/messages` plus the detail fields from
   // `GET /api/v1/message/{id}`. The body arrives as `Text`/`HTML`
@@ -435,6 +458,17 @@
   let mailDetailGen = 0;
   let mailConfig = $state<MailConfig | null>(null);
   let mailDeleteData = $state(false);
+  // Search + Storage tabs (protocol 1.19). Config env lines
+  // carry secrets, so they load only on explicit reveal and
+  // are cleared on disconnect and on tab switch away.
+  let searchStatus = $state<SearchStatus | null>(null);
+  let searchConfig = $state<ManagedConfig | null>(null);
+  let searchDeleteData = $state(false);
+  let searchGen = 0;
+  let storageStatus = $state<StorageStatus | null>(null);
+  let storageConfig = $state<ManagedConfig | null>(null);
+  let storageDeleteData = $state(false);
+  let storageGen = 0;
   let wirePath = $state('');
   let wireUsername = $state('');
   let wireResult = $state<{ path: string; keys: string[]; backup: string | null } | null>(null);
@@ -495,6 +529,10 @@
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>',
     Mail:
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>',
+    Search:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>',
+    Storage:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg>',
     Share:
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>',
     Dumps:
@@ -515,6 +553,8 @@
     'Runtimes',
     'Services',
     'Mail',
+    'Search',
+    'Storage',
     'Share',
     'Dumps',
     'Domains',
@@ -531,6 +571,8 @@
     Runtimes: { sub: 'Languages and tools available on this machine.' },
     Services: { sub: 'Databases, caches, and background services.' },
     Mail: { sub: 'Captured mail from local apps (Mailpit).' },
+    Search: { sub: 'Full-text search for local apps (Meilisearch).' },
+    Storage: { sub: 'S3-compatible object storage (MinIO).' },
     Share: { sub: 'Share local sites on the public internet (Cloudflare or Expose).' },
     Dumps: { sub: 'Captured dump() output from local apps.' },
     Domains: { sub: 'Local domains and reverse proxy.' },
@@ -647,6 +689,10 @@
     active = page;
     notice = '';
     if (page === 'Mail') void loadMail();
+    if (page === 'Search') void loadSearch();
+    if (page === 'Storage') void loadStorage();
+    if (page !== 'Search') searchConfig = null;
+    if (page !== 'Storage') storageConfig = null;
     if (page === 'Share') void loadShare();
     if (page === 'Dumps') {
       void loadDumps();
@@ -718,6 +764,12 @@
     mailConfig = null;
     mailGen++;
     mailDetailGen++;
+    searchStatus = null;
+    searchConfig = null;
+    searchGen++;
+    storageStatus = null;
+    storageConfig = null;
+    storageGen++;
     shareStatus = null;
     shareShares = [];
     shareTokenInput = '';
@@ -1729,6 +1781,172 @@
     }
   }
 
+  // Search + Storage tabs (protocol 1.19). Status loads on
+  // tab open. Config env lines carry secrets, so they load
+  // only when the operator clicks Reveal.
+  async function loadSearch() {
+    const gen = ++searchGen;
+    error = '';
+    try {
+      const status = await invoke<SearchStatus>('search_status');
+      if (gen !== searchGen) return;
+      searchStatus = status;
+    } catch (e) {
+      if (gen !== searchGen) return;
+      error = fail(e);
+    }
+  }
+
+  async function loadStorage() {
+    const gen = ++storageGen;
+    error = '';
+    try {
+      const status = await invoke<StorageStatus>('storage_status');
+      if (gen !== storageGen) return;
+      storageStatus = status;
+    } catch (e) {
+      if (gen !== storageGen) return;
+      error = fail(e);
+    }
+  }
+
+  async function doManaged(
+    busyKey: string,
+    command: string,
+    args: Record<string, unknown> | undefined,
+    done: string,
+    reload: () => Promise<void>,
+  ) {
+    if (busy) return;
+    busy = busyKey;
+    error = '';
+    notice = '';
+    try {
+      await invoke(command, args);
+      notice = done;
+      await reload();
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function doSearchReveal() {
+    if (busy) return;
+    busy = 'search-config';
+    error = '';
+    try {
+      searchConfig = await invoke<ManagedConfig>('search_config');
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function doStorageReveal() {
+    if (busy) return;
+    busy = 'storage-config';
+    error = '';
+    try {
+      storageConfig = await invoke<ManagedConfig>('storage_config');
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function doSearchUninstall() {
+    if (busy) return;
+    if (
+      !(await askConfirm(
+        searchDeleteData
+          ? 'Uninstall Meilisearch and delete all indexes and the master key? This cannot be undone.'
+          : 'Uninstall Meilisearch? Indexes and the master key are kept.',
+      )) || busy
+    )
+      return;
+    searchConfig = null;
+    await doManaged(
+      'search-uninstall',
+      'search_uninstall',
+      { delete_data: searchDeleteData },
+      'Meilisearch uninstalled.',
+      loadSearch,
+    );
+  }
+
+  async function doStorageUninstall() {
+    if (busy) return;
+    if (
+      !(await askConfirm(
+        storageDeleteData
+          ? 'Uninstall MinIO storage and delete all objects and root credentials? This cannot be undone.'
+          : 'Uninstall MinIO storage? Objects and root credentials are kept.',
+      )) || busy
+    )
+      return;
+    storageConfig = null;
+    await doManaged(
+      'storage-uninstall',
+      'storage_uninstall',
+      { delete_data: storageDeleteData },
+      'MinIO storage uninstalled.',
+      loadStorage,
+    );
+  }
+
+  async function doSearchWireEnv() {
+    if (busy) return;
+    busy = 'search-wire-env';
+    error = '';
+    notice = '';
+    try {
+      const res = await invoke<{ path: string; keys: string[]; backup: string | null }>(
+        'search_wire_env',
+        { path: wirePath },
+      );
+      wireResult = res;
+      notice = `Wired ${res.keys.length} search key(s) into ${res.path}.`;
+      await loadSearch();
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function doStorageWireEnv() {
+    if (busy) return;
+    busy = 'storage-wire-env';
+    error = '';
+    notice = '';
+    try {
+      const res = await invoke<{ path: string; keys: string[]; backup: string | null }>(
+        'storage_wire_env',
+        { path: wirePath },
+      );
+      wireResult = res;
+      notice = `Wired ${res.keys.length} storage key(s) into ${res.path}.`;
+      await loadStorage();
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function openStorageConsole() {
+    const port = storageStatus?.console_port ?? 9001;
+    try {
+      await openUrl(`http://127.0.0.1:${port}`);
+    } catch (e) {
+      error = fail(e);
+    }
+  }
+
   // Share tab: fetch status + live shares when the tab opens, and
   // on manual Refresh. Same generation pattern as loadMail: a load
   // superseded by a newer one must not apply its results. The site
@@ -2641,6 +2859,100 @@
               <span class="row-label">USERNAME</span>
               <input type="text" placeholder="SMTP username (empty for APP_NAME)" bind:value={wireUsername} aria-label="SMTP username, empty for the project's APP_NAME" />
               <button class="btn-small" onclick={() => void doMailWireEnv()} disabled={busy === 'mail-wire-env' || !connected || !wirePath}>{busy === 'mail-wire-env' ? 'Wiring…' : 'Wire'}</button>
+            </div>
+            {#if wireResult}
+              <p class="panel-sub">Wired {wireResult.keys.length} key(s) into {wireResult.path}. Backup: {wireResult.backup ?? 'none (no previous backup)'}.</p>
+            {/if}
+          </div>
+        </div>
+      {:else if active === 'Search'}
+        <div class="section-head"><h3><span class="sec-num">01</span>Search</h3><span style="display: flex; align-items: center; gap: 12px;"><button class="btn-small" onclick={() => void loadSearch()} disabled={!connected}>Refresh</button></span></div>
+        <div class="panel">
+          <div class="panel-head"><h3>Meilisearch</h3><span class="panel-side">{searchStatus ? (searchStatus.running ? 'RUNNING' : searchStatus.installed ? 'INSTALLED, STOPPED' : 'NOT INSTALLED') : 'UNKNOWN'}</span></div>
+          {#if searchStatus}
+            <div class="kv-row"><span class="kv-key">Host</span><span class="kv-val mono">{searchStatus.host}</span></div>
+            <div class="kv-row"><span class="kv-key">Version</span><span class="kv-val mono">{searchStatus.version}</span></div>
+          {:else}
+            <p class="panel-sub">Search status unknown. Open the Search tab to load it.</p>
+          {/if}
+          <div style="margin-top: 16px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+            {#if searchStatus?.running}
+              <button class="btn-small" onclick={() => void doManaged('search-stop', 'search_stop', undefined, 'Meilisearch stopped.', loadSearch)} aria-disabled={busy === 'search-stop'}>{busy === 'search-stop' ? 'Stopping…' : 'Stop'}</button>
+            {:else}
+              <button class="btn-small" onclick={() => void doManaged('search-start', 'search_start', undefined, 'Meilisearch started.', loadSearch)} aria-disabled={busy === 'search-start'}>{busy === 'search-start' ? 'Starting…' : 'Start'}</button>
+            {/if}
+            {#if !searchStatus?.installed}
+              <button class="btn-small" onclick={() => void doManaged('search-install', 'search_install', undefined, 'Meilisearch installed.', loadSearch)} aria-disabled={busy === 'search-install'}>{busy === 'search-install' ? 'Installing…' : 'Install'}</button>
+            {/if}
+            <button class="btn-small" onclick={() => void doSearchUninstall()} aria-disabled={busy === 'search-uninstall'}>{busy === 'search-uninstall' ? 'Uninstalling…' : 'Uninstall'}</button>
+            <label style="display: flex; gap: 6px; align-items: center; font-size: 12px;"><input type="checkbox" bind:checked={searchDeleteData} /> Delete indexes on uninstall</label>
+          </div>
+          <p class="panel-sub" style="margin-top: 10px; margin-bottom: 0;">Meilisearch indexes local app data for fast full-text search. Laravel Scout reads the settings below.</p>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h3>Scout settings (.env)</h3></div>
+          {#if searchConfig}
+            <pre class="log-body">{searchConfig.env.join('\n')}</pre>
+            <button class="btn-small" onclick={() => (searchConfig = null)}>Hide</button>
+          {:else}
+            <p class="panel-sub">The master key is hidden. Reveal loads it from the daemon.</p>
+            <button class="btn-small" onclick={() => void doSearchReveal()} aria-disabled={busy === 'search-config'}>{busy === 'search-config' ? 'Loading…' : 'Reveal'}</button>
+          {/if}
+          <div class="forms-panel" style="margin-top: 16px;">
+            <h4>Wire into a project</h4>
+            <p>Write the Meilisearch keys into a Laravel project's .env. Only those keys are touched; a backup is taken before the first change.</p>
+            <div class="form-row">
+              <span class="row-label">PATH</span>
+              <input type="text" placeholder="Project path" bind:value={wirePath} aria-label="Project path to wire search settings into" />
+              <button class="btn-small" onclick={() => void doSearchWireEnv()} disabled={busy === 'search-wire-env' || !connected || !wirePath}>{busy === 'search-wire-env' ? 'Wiring…' : 'Wire'}</button>
+            </div>
+            {#if wireResult}
+              <p class="panel-sub">Wired {wireResult.keys.length} key(s) into {wireResult.path}. Backup: {wireResult.backup ?? 'none (no previous backup)'}.</p>
+            {/if}
+          </div>
+        </div>
+      {:else if active === 'Storage'}
+        <div class="section-head"><h3><span class="sec-num">01</span>Storage</h3><span style="display: flex; align-items: center; gap: 12px;"><button class="btn-small" onclick={() => void loadStorage()} disabled={!connected}>Refresh</button></span></div>
+        <div class="panel">
+          <div class="panel-head"><h3>MinIO</h3><span class="panel-side">{storageStatus ? (storageStatus.running ? 'RUNNING' : storageStatus.installed ? 'INSTALLED, STOPPED' : 'NOT INSTALLED') : 'UNKNOWN'}</span></div>
+          {#if storageStatus}
+            <div class="kv-row"><span class="kv-key">Endpoint</span><span class="kv-val mono">{storageStatus.endpoint}</span></div>
+            <div class="kv-row"><span class="kv-key">Console</span><span class="kv-val mono">{storageStatus.console}</span></div>
+            <div class="kv-row"><span class="kv-key">Engine</span><span class="kv-val">{storageStatus.engine} {storageStatus.version}</span></div>
+          {:else}
+            <p class="panel-sub">Storage status unknown. Open the Storage tab to load it.</p>
+          {/if}
+          <div style="margin-top: 16px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+            {#if storageStatus?.running}
+              <button class="btn-small" onclick={() => void doManaged('storage-stop', 'storage_stop', undefined, 'MinIO storage stopped.', loadStorage)} aria-disabled={busy === 'storage-stop'}>{busy === 'storage-stop' ? 'Stopping…' : 'Stop'}</button>
+            {:else}
+              <button class="btn-small" onclick={() => void doManaged('storage-start', 'storage_start', undefined, 'MinIO storage started.', loadStorage)} aria-disabled={busy === 'storage-start'}>{busy === 'storage-start' ? 'Starting…' : 'Start'}</button>
+            {/if}
+            {#if !storageStatus?.installed}
+              <button class="btn-small" onclick={() => void doManaged('storage-install', 'storage_install', undefined, 'MinIO storage installed.', loadStorage)} aria-disabled={busy === 'storage-install'}>{busy === 'storage-install' ? 'Installing…' : 'Install'}</button>
+            {/if}
+            <button class="btn-small" onclick={() => void doStorageUninstall()} aria-disabled={busy === 'storage-uninstall'}>{busy === 'storage-uninstall' ? 'Uninstalling…' : 'Uninstall'}</button>
+            <label style="display: flex; gap: 6px; align-items: center; font-size: 12px;"><input type="checkbox" bind:checked={storageDeleteData} /> Delete objects on uninstall</label>
+            <button class="btn-small" onclick={() => void openStorageConsole()}>Open console</button>
+          </div>
+          <p class="panel-sub" style="margin-top: 10px; margin-bottom: 0;">S3-compatible object storage for local apps. Upstream MinIO ended community builds, so Herd runs Silo, the maintained community fork with the same API and data format.</p>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h3>S3 disk settings (.env)</h3></div>
+          {#if storageConfig}
+            <pre class="log-body">{storageConfig.env.join('\n')}</pre>
+            <button class="btn-small" onclick={() => (storageConfig = null)}>Hide</button>
+          {:else}
+            <p class="panel-sub">Root credentials are hidden. Reveal loads them from the daemon.</p>
+            <button class="btn-small" onclick={() => void doStorageReveal()} aria-disabled={busy === 'storage-config'}>{busy === 'storage-config' ? 'Loading…' : 'Reveal'}</button>
+          {/if}
+          <div class="forms-panel" style="margin-top: 16px;">
+            <h4>Wire into a project</h4>
+            <p>Write the AWS keys into a Laravel project's .env. Only those keys are touched; a backup is taken before the first change. Create the bucket in the console first.</p>
+            <div class="form-row">
+              <span class="row-label">PATH</span>
+              <input type="text" placeholder="Project path" bind:value={wirePath} aria-label="Project path to wire storage settings into" />
+              <button class="btn-small" onclick={() => void doStorageWireEnv()} disabled={busy === 'storage-wire-env' || !connected || !wirePath}>{busy === 'storage-wire-env' ? 'Wiring…' : 'Wire'}</button>
             </div>
             {#if wireResult}
               <p class="panel-sub">Wired {wireResult.keys.length} key(s) into {wireResult.path}. Backup: {wireResult.backup ?? 'none (no previous backup)'}.</p>
