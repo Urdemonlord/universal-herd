@@ -63,6 +63,14 @@ enum Command {
         #[command(subcommand)]
         command: StorageCommand,
     },
+    /// Manage Laravel Reverb for one project (protocol
+    /// 1.21): start/stop the websocket server on loopback
+    /// and wire the host, port, and scheme into the
+    /// project's `.env`. Herd never installs the package.
+    Reverb {
+        #[command(subcommand)]
+        command: ReverbCommand,
+    },
     /// Share a local site on the public internet (protocol
     /// 1.16): `herd share <site>` starts a Cloudflare Quick
     /// Tunnel, `--provider expose` an Expose tunnel (set the
@@ -463,6 +471,38 @@ enum StorageCommand {
     /// `.env`: `herd storage wire-env <path>`. Only the AWS
     /// keys are touched; a backup is taken before the
     /// first change.
+    WireEnv {
+        /// Project path (must be known to the daemon and
+        /// look like Laravel).
+        path: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum ReverbCommand {
+    /// Show whether Reverb is detected and running for a
+    /// project, and on which port.
+    Status {
+        /// Project path (must be known to the daemon).
+        path: PathBuf,
+    },
+    /// Start Reverb for a project: `php artisan
+    /// reverb:start` on 127.0.0.1, port 8080 or the next
+    /// free port.
+    Start {
+        /// Project path (must be known to the daemon, look
+        /// like Laravel, and carry laravel/reverb).
+        path: PathBuf,
+    },
+    /// Stop Reverb for a project. The stored port is kept.
+    Stop {
+        /// Project path (must be known to the daemon).
+        path: PathBuf,
+    },
+    /// Write REVERB_HOST, REVERB_PORT, and REVERB_SCHEME
+    /// into a Laravel project's `.env`: `herd reverb
+    /// wire-env <path>`. Credentials are never touched; a
+    /// backup is taken before the first change.
     WireEnv {
         /// Project path (must be known to the daemon and
         /// look like Laravel).
@@ -935,6 +975,17 @@ async fn main() -> Result<()> {
             let absolute = std::fs::canonicalize(&path)
                 .with_context(|| format!("cannot access {}", path.display()))?;
             print_call("storage.wire_env", json!({"path": absolute})).await
+        }
+        Command::Reverb { command } => {
+            let (method, path) = match command {
+                ReverbCommand::Status { path } => ("reverb.status", path),
+                ReverbCommand::Start { path } => ("reverb.start", path),
+                ReverbCommand::Stop { path } => ("reverb.stop", path),
+                ReverbCommand::WireEnv { path } => ("reverb.wire_env", path),
+            };
+            let absolute = std::fs::canonicalize(&path)
+                .with_context(|| format!("cannot access {}", path.display()))?;
+            print_call(method, json!({"path": absolute})).await
         }
         Command::Share { site, command, provider, server, subdomain, basic_auth, allowed_mail } => {
             match command {

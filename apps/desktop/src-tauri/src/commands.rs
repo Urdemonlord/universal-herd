@@ -497,6 +497,30 @@ pub async fn db_admin_stop() -> Result<Value, String> {
 }
 
 #[tauri::command]
+pub async fn reverb_status(path: String) -> Result<Value, String> {
+    let absolute = canonical_dir(&path)?;
+    client::call("reverb.status", json!({"path": absolute})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn reverb_start(path: String) -> Result<Value, String> {
+    let absolute = canonical_dir(&path)?;
+    client::call("reverb.start", json!({"path": absolute})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn reverb_stop(path: String) -> Result<Value, String> {
+    let absolute = canonical_dir(&path)?;
+    client::call("reverb.stop", json!({"path": absolute})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn reverb_wire_env(path: String) -> Result<Value, String> {
+    let absolute = canonical_dir(&path)?;
+    client::call("reverb.wire_env", json!({"path": absolute})).await.map_err(err_string)
+}
+
+#[tauri::command]
 pub async fn share_start(
     site: String,
     provider: Option<String>,

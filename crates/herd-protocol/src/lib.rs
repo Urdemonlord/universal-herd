@@ -39,10 +39,15 @@ use serde_json::Value;
 /// (`db.admin_install`/`db.admin_uninstall`/
 /// `db.admin_start`/`db.admin_stop`/`db.admin_status`/
 /// `db.admin_config`, Adminer on loopback 8081 with a
-/// generated `herd_admin` database user); see BSD:
+/// generated `herd_admin` database user), and 1.20 ->
+/// 1.21 for the per-project Reverb methods
+/// (`reverb.status`/`reverb.start`/`reverb.stop`/
+/// `reverb.wire_env`, Laravel Reverb on loopback with an
+/// auto-shifted port, plus the `projects.list` `reverb`
+/// field); see BSD:
 /// method or field changes must raise the protocol version, not
 /// just the app version.
-pub const PROTOCOL_VERSION: &str = "1.20";
+pub const PROTOCOL_VERSION: &str = "1.21";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {

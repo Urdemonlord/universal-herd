@@ -25,6 +25,15 @@
     // Node.js project runs on serve, shown before first serve.
     // Null for other kinds and when no script exists.
     serve_command?: string | null;
+    // Reverb (protocol 1.21): per Laravel project status.
+    // Null for other kinds and from an older daemon.
+    reverb?: {
+      laravel: boolean;
+      detected: boolean;
+      running: boolean;
+      port: number | null;
+      install_hint: string | null;
+    } | null;
   }
   interface Runtime {
     name: string;
@@ -1135,6 +1144,34 @@
         ? `Serving ${res.url} with ${res.command}.`
         : `Serving ${res.url}.`;
       if (res.warning) notice += ` ${res.warning}`;
+      await refreshLists();
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  // Reverb (protocol 1.21): Start/Stop/Wire per Laravel
+  // project row. The daemon forces loopback and shifts the
+  // port when 8080 is busy; the notice names the real port.
+  async function doReverb(p: Project, action: 'start' | 'stop' | 'wire') {
+    if (busy) return;
+    busy = `reverb-${action}-${p.path}`;
+    error = '';
+    notice = '';
+    try {
+      const command =
+        action === 'start' ? 'reverb_start' : action === 'stop' ? 'reverb_stop' : 'reverb_wire_env';
+      const res = await invoke<{ running?: boolean; port?: number | null }>(command, {
+        path: p.path,
+      });
+      notice =
+        action === 'start'
+          ? `Reverb running for ${p.name} on 127.0.0.1:${res.port ?? 8080}.`
+          : action === 'stop'
+            ? `Reverb stopped for ${p.name}.`
+            : `Reverb settings wired into ${p.name} .env. Run php artisan config:clear in the project.`;
       await refreshLists();
     } catch (e) {
       error = fail(e);
@@ -2676,6 +2713,21 @@
                         {#if p.serve_command}<small class="pin-note">Runs {p.serve_command}</small>{/if}
                       {:else}
                         -
+                      {/if}
+                      {#if p.reverb?.laravel}
+                        <div class="pin-actions">
+                          {#if p.reverb.detected}
+                            {#if p.reverb.running}
+                              <button class="text-action" onclick={() => doReverb(p, 'stop')} disabled={!!busy}>Stop Reverb</button>
+                              <small class="pin-note">Reverb on port {p.reverb.port}</small>
+                            {:else}
+                              <button class="text-action" onclick={() => doReverb(p, 'start')} disabled={!!busy}>Start Reverb</button>
+                            {/if}
+                            <button class="text-action" onclick={() => doReverb(p, 'wire')} disabled={!!busy}>Wire .env</button>
+                          {:else}
+                            <small class="pin-note">Reverb not installed: {p.reverb.install_hint}</small>
+                          {/if}
+                        </div>
                       {/if}
                     </td>
                   </tr>

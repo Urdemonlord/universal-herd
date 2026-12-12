@@ -559,7 +559,7 @@ async fn proxy_http_routes_start_stop_and_serve() {
     let mut client = Client::connect(port).await;
 
     let status = client.ok("system.status", json!({})).await;
-    assert_eq!(status["protocol"], "1.20");
+    assert_eq!(status["protocol"], "1.21");
 
     // Proxy starts stopped; stopping a stopped proxy is -32602.
     let proxy_status = client.ok("proxy.status", json!({})).await;
@@ -780,7 +780,7 @@ async fn x_forwarded_proto_is_replaced_not_appended() {
     });
     let mut client = Client::connect(port).await;
     let status = client.ok("system.status", json!({})).await;
-    assert_eq!(status["protocol"], "1.20");
+    assert_eq!(status["protocol"], "1.21");
 
     // Securing a domain needs the OpenSSL CLI; skip like the TLS
     // tests when it is missing.
