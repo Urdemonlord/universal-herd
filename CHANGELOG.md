@@ -3,6 +3,43 @@
 All notable changes to Universal Herd. The format follows Keep a Changelog
 in spirit: one section per release, grouped by area.
 
+## [0.6.0] - 2026-12-12
+
+### Database: Adminer admin UI
+
+- `db.admin_install/start/stop/status/config` (protocol
+  1.19 to 1.20) serve a pinned Adminer 6.3.2 on loopback
+  8081. A generated `herd_admin` user holds MySQL GRANT
+  ALL and PostgreSQL SUPERUSER, its password in a secret
+  file. Root keeps its empty password, wired projects keep
+  working. Open prefills server and user, the password is
+  pasted from Reveal, never in a URL.
+
+### Security: owner-only secret files on Windows
+
+- `write_secret_file` now restricts the Windows ACL to
+  the file owner before any secret byte is written, next
+  to mode 0600 on Unix. Every secret benefits: database
+  admin password, Expose token, Meilisearch master key,
+  MinIO credentials.
+
+### Laravel: per-project Reverb
+
+- `reverb.status/start/stop/wire_env` (protocol 1.20 to
+  1.21) run `artisan reverb:start` per Laravel project
+  with the project PHP pin, loopback bind forced, port
+  8080 shifting up when busy. Detection reads
+  `composer.json` or `config/reverb.php`, Herd never
+  installs the package silently. Wire writes
+  `REVERB_HOST`, `REVERB_PORT`, `REVERB_SCHEME` only,
+  credentials untouched.
+
+### CI: desktop click test
+
+- A separate xvfb workflow builds the desktop, clicks
+  Start daemon and Services, asserts the daemon port
+  opens, and uploads screenshots as artifacts.
+
 ## [0.5.0] - 2026-12-12
 
 ### Serve: Node.js and Python projects
