@@ -34,10 +34,15 @@ use serde_json::Value;
 /// tail `offset`/`next_offset`/`truncated` fields in
 /// `services.logs`, and 1.18 -> 1.19 for the managed
 /// search and storage methods (`search.*` Meilisearch,
-/// `storage.*` MinIO-compatible object storage); see BSD:
+/// `storage.*` MinIO-compatible object storage), and
+/// 1.19 -> 1.20 for the DB admin methods
+/// (`db.admin_install`/`db.admin_uninstall`/
+/// `db.admin_start`/`db.admin_stop`/`db.admin_status`/
+/// `db.admin_config`, Adminer on loopback 8081 with a
+/// generated `herd_admin` database user); see BSD:
 /// method or field changes must raise the protocol version, not
 /// just the app version.
-pub const PROTOCOL_VERSION: &str = "1.19";
+pub const PROTOCOL_VERSION: &str = "1.20";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {

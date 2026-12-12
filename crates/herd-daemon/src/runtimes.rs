@@ -675,10 +675,29 @@ pub(crate) fn run_child_with_timeout(
     timeout: Duration,
     envs: &[(&str, Option<&str>)],
 ) -> io::Result<std::process::Output> {
+    run_child_with_timeout_stdin(binary, args, timeout, envs, None)
+}
+
+/// Same as `run_child_with_timeout`, plus optional stdin
+/// bytes. The DB admin user creation sends SQL with a
+/// password through stdin, so the secret never rides in
+/// argv where `ps` would show it.
+pub(crate) fn run_child_with_timeout_stdin(
+    binary: &Path,
+    args: &[&str],
+    timeout: Duration,
+    envs: &[(&str, Option<&str>)],
+    stdin_bytes: Option<&[u8]>,
+) -> io::Result<std::process::Output> {
     use std::process::Stdio;
     let mut command =
         probe_command(binary, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-    command.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if stdin_bytes.is_some() {
+        command.stdin(Stdio::piped());
+    } else {
+        command.stdin(Stdio::null());
+    }
     for (key, value) in envs {
         match value {
             Some(value) => {
@@ -695,6 +714,20 @@ pub(crate) fn run_child_with_timeout(
         command.process_group(0);
     }
     let mut child = command.spawn()?;
+    if let Some(bytes) = stdin_bytes {
+        use std::io::Write;
+        // Write on a thread: a child that never reads stdin
+        // must not block the timeout loop. The SQL payloads
+        // here are a few hundred bytes, far below the pipe
+        // buffer, so this finishes immediately in practice.
+        let mut stdin = child.stdin.take();
+        let bytes = bytes.to_vec();
+        std::thread::spawn(move || {
+            if let Some(stdin) = stdin.as_mut() {
+                let _ = stdin.write_all(&bytes);
+            }
+        });
+    }
     let (stdout_tx, stdout_rx) = mpsc::sync_channel(DRAIN_CHANNEL_BOUND);
     let (stderr_tx, stderr_rx) = mpsc::sync_channel(DRAIN_CHANNEL_BOUND);
     let stdout_cancel = Arc::new(AtomicBool::new(false));

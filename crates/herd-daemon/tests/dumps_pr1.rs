@@ -439,7 +439,7 @@ async fn dumps_flow_capture_list_clear_status() {
     let mut client = Client::connect(port).await;
 
     let status = client.ok("system.status", json!({})).await;
-    assert_eq!(status["protocol"], "1.19");
+    assert_eq!(status["protocol"], "1.20");
 
     // Status before any capture: the server is up (lazy ensure),
     // nothing is capturing, the ring is empty. Poll: a previous

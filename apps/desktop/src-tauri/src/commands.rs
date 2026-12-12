@@ -463,6 +463,40 @@ pub async fn storage_wire_env(path: String) -> Result<Value, String> {
 }
 
 #[tauri::command]
+pub async fn db_admin_status() -> Result<Value, String> {
+    client::call("db.admin_status", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn db_admin_config() -> Result<Value, String> {
+    client::call("db.admin_config", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn db_admin_install() -> Result<Value, String> {
+    client::call("db.admin_install", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn db_admin_uninstall(delete_data: Option<bool>) -> Result<Value, String> {
+    let mut params = serde_json::Map::new();
+    if let Some(delete_data) = delete_data {
+        params.insert("delete_data".into(), json!(delete_data));
+    }
+    client::call("db.admin_uninstall", Value::Object(params)).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn db_admin_start() -> Result<Value, String> {
+    client::call("db.admin_start", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
+pub async fn db_admin_stop() -> Result<Value, String> {
+    client::call("db.admin_stop", json!({})).await.map_err(err_string)
+}
+
+#[tauri::command]
 pub async fn share_start(
     site: String,
     provider: Option<String>,
