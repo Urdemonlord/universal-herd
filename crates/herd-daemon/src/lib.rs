@@ -66,6 +66,7 @@ pub mod gpg;
 pub mod install;
 pub mod mail;
 pub mod managed_http;
+pub mod mongo;
 pub mod proxy;
 pub mod reverb;
 pub mod runtimes;
@@ -1657,7 +1658,8 @@ async fn mail_is_running(state: &DaemonState) -> bool {
     supervisor.is_running(MAILPIT_SERVICE_NAME)
 }
 
-/// Search and storage (protocol 1.19): installed services
+/// Search, storage, and MongoDB (protocols 1.19, 1.22):
+/// installed services
 /// start with the daemon, same rule as Mail. The secret env
 /// is injected into the spawn definition only; the stored
 /// definition never carries it.
@@ -1677,6 +1679,9 @@ async fn start_autostart_managed(state: &DaemonState) {
                 ]
             }),
         ),
+        // MongoDB (protocol 1.22) has no secret: loopback,
+        // no auth. Empty env, autostart like the others.
+        (mongo::MONGO_SERVICE_NAME, Some(Vec::new())),
     ] {
         let def = {
             let store = state.store.read().await;
@@ -2018,7 +2023,7 @@ fn delete_data_param(request: &Request) -> Result<bool, Response> {
     }
 }
 
-/// Shared `wire_env` for search and storage. Same scope and
+/// Shared `wire_env` for search, storage, MongoDB, Reverb. Same scope and
 /// locking shape as `mail.wire_env`: known Laravel project
 /// only, scope check before any side effect, `wire` lock
 /// held from revalidation through the atomic `.env` write
@@ -2030,6 +2035,7 @@ async fn managed_wire_env(
     request: &Request,
     method: &str,
     writes: Vec<(String, String)>,
+    hint: Option<&str>,
 ) -> Response {
     let path = match canonical_dir(request, "path") {
         Ok(path) => path,
@@ -2125,15 +2131,16 @@ async fn managed_wire_env(
         }
     };
     let backup = result.backup.map(|path| path.to_string_lossy().into_owned());
-    Response::success(
-        request.id.clone(),
-        json!({
-            "path": path.display().to_string(),
-            "keys": result.keys,
-            "backup": backup,
-            "note": "run `php artisan config:clear` in the project so Laravel picks up the new values (cached config ignores .env changes)",
-        }),
-    )
+    let mut result = json!({
+        "path": path.display().to_string(),
+        "keys": result.keys,
+        "backup": backup,
+        "note": "run `php artisan config:clear` in the project so Laravel picks up the new values (cached config ignores .env changes)",
+    });
+    if let Some(hint) = hint {
+        result["hint"] = json!(hint);
+    }
+    Response::success(request.id.clone(), result)
 }
 
 /// Start/readiness failure message: the reason, the supervisor
@@ -6801,8 +6808,14 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                         );
                     }
                 };
-            managed_wire_env(&state, &request, "search.wire_env", search::search_env_writes(&key))
-                .await
+            managed_wire_env(
+                &state,
+                &request,
+                "search.wire_env",
+                search::search_env_writes(&key),
+                None,
+            )
+            .await
         }
         "storage.install" => {
             let _managed_lock = state.managed.lock().await;
@@ -7030,6 +7043,200 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 &request,
                 "storage.wire_env",
                 storage::storage_env_writes(&credentials),
+                None,
+            )
+            .await
+        }
+        "mongo.install" => {
+            let _managed_lock = state.managed.lock().await;
+            {
+                let store = state.store.read().await;
+                if store.service(mongo::MONGO_SERVICE_NAME).is_some() {
+                    return invalid_params(request.id, "mongodb is already installed");
+                }
+            }
+            let config_dir = state.config_dir().to_path_buf();
+            let installed = match tokio::task::spawn_blocking(move || {
+                mongo::install_mongo(&config_dir, &RustlsHttpClient::new())
+            })
+            .await
+            {
+                Ok(Ok(installed)) => installed,
+                Ok(Err(message)) => return internal_error(request.id, message),
+                Err(error) => {
+                    return internal_error(
+                        request.id,
+                        format!("mongo install task failed: {error}"),
+                    );
+                }
+            };
+            let def = mongo::mongo_service_def(&installed.path, state.config_dir());
+            let mut store = state.store.write().await;
+            match store.apply(|s| s.add_service(def)) {
+                Ok(()) => Response::success(
+                    request.id,
+                    json!({
+                        "version": installed.version,
+                        "source": installed.source,
+                        "path": installed.path.display().to_string(),
+                        "port": mongo::MONGO_PORT,
+                        "uri": mongo::mongo_uri(),
+                    }),
+                ),
+                Err(error) => {
+                    if installed.source == "downloaded" {
+                        let _ = fs::remove_file(&installed.path);
+                    }
+                    state_error(request.id, error)
+                }
+            }
+        }
+        "mongo.uninstall" => {
+            let delete_data = match delete_data_param(&request) {
+                Ok(value) => value,
+                Err(response) => return response,
+            };
+            let _managed_lock = state.managed.lock().await;
+            match managed_uninstall(
+                &state,
+                request.id.clone(),
+                mongo::MONGO_SERVICE_NAME,
+                "mongodb",
+                mongo::mongo_binary_path(state.config_dir()),
+                mongo::mongo_dir(state.config_dir()),
+                delete_data,
+            )
+            .await
+            {
+                Ok(()) => Response::success(request.id, json!({"removed": true})),
+                Err(response) => response,
+            }
+        }
+        "mongo.start" => {
+            let _managed_lock = state.managed.lock().await;
+            let def = {
+                let store = state.store.read().await;
+                match store.service(mongo::MONGO_SERVICE_NAME).cloned() {
+                    Some(def) => def,
+                    None => {
+                        return invalid_params(
+                            request.id,
+                            "mongodb is not installed; run mongo.install first",
+                        );
+                    }
+                }
+            };
+            {
+                let mut supervisor = state.supervisor.lock().await;
+                if supervisor.is_running(mongo::MONGO_SERVICE_NAME) {
+                    return Response::success(request.id, json!({"running": true}));
+                }
+            }
+            // mongod refuses a missing dbpath. Recreate it so
+            // a data dir removed by hand does not brick start.
+            if let Err(error) = fs::create_dir_all(mongo::mongo_data_dir(state.config_dir())) {
+                return internal_error(
+                    request.id,
+                    format!(
+                        "cannot create {}: {error}",
+                        mongo::mongo_data_dir(state.config_dir()).display()
+                    ),
+                );
+            }
+            if let Err(error) = {
+                let mut supervisor = state.supervisor.lock().await;
+                supervisor.start(&def).await
+            } {
+                let message = managed_start_failure_message(
+                    &state,
+                    mongo::MONGO_SERVICE_NAME,
+                    &format!("could not start mongodb: {error}"),
+                )
+                .await;
+                return internal_error(request.id, message);
+            }
+            if let Err(error) = mongo::wait_mongo_ready().await {
+                {
+                    let mut supervisor = state.supervisor.lock().await;
+                    let _ = supervisor.stop(mongo::MONGO_SERVICE_NAME).await;
+                }
+                let message = managed_start_failure_message(
+                    &state,
+                    mongo::MONGO_SERVICE_NAME,
+                    &format!("mongodb started but did not become ready: {error}"),
+                )
+                .await;
+                return internal_error(request.id, message);
+            }
+            {
+                let mut supervisor = state.supervisor.lock().await;
+                if !supervisor.is_running(mongo::MONGO_SERVICE_NAME) {
+                    drop(supervisor);
+                    let message = managed_start_failure_message(
+                        &state,
+                        mongo::MONGO_SERVICE_NAME,
+                        "mongodb exited during startup; the port may be held by another process",
+                    )
+                    .await;
+                    return internal_error(request.id, message);
+                }
+            }
+            Response::success(request.id, json!({"running": true}))
+        }
+        "mongo.stop" => {
+            let _managed_lock = state.managed.lock().await;
+            let mut supervisor = state.supervisor.lock().await;
+            if !supervisor.is_running(mongo::MONGO_SERVICE_NAME) {
+                return Response::success(request.id, json!({"running": false}));
+            }
+            match supervisor.stop(mongo::MONGO_SERVICE_NAME).await {
+                Ok(_) => Response::success(request.id, json!({"running": false})),
+                Err(error) => internal_error(request.id, error),
+            }
+        }
+        "mongo.status" => {
+            let (installed, running) = {
+                let store = state.store.read().await;
+                let installed = store.service(mongo::MONGO_SERVICE_NAME).is_some();
+                drop(store);
+                let mut supervisor = state.supervisor.lock().await;
+                let running = supervisor.is_running(mongo::MONGO_SERVICE_NAME);
+                (installed, running)
+            };
+            Response::success(
+                request.id,
+                json!({
+                    "installed": installed,
+                    "running": running,
+                    "port": mongo::MONGO_PORT,
+                    "uri": mongo::mongo_uri(),
+                    "version": mongo::MONGO_VERSION,
+                    "install_hint": mongo::MONGO_INSTALL_HINT,
+                }),
+            )
+        }
+        "mongo.config" => {
+            // No secret exists to protect, so no managed lock:
+            // the answer is static and stays available while
+            // an install download runs.
+            Response::success(
+                request.id,
+                json!({
+                    "uri": mongo::mongo_uri(),
+                    "port": mongo::MONGO_PORT,
+                    "env": mongo::mongo_config_env(),
+                    "install_hint": mongo::MONGO_INSTALL_HINT,
+                }),
+            )
+        }
+        "mongo.wire_env" => {
+            let _managed_lock = state.managed.lock().await;
+            managed_wire_env(
+                &state,
+                &request,
+                "mongo.wire_env",
+                mongo::mongo_env_writes(),
+                Some(mongo::MONGO_INSTALL_HINT),
             )
             .await
         }
@@ -7596,8 +7803,14 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 .await
                 .and_then(|def| def.port)
                 .unwrap_or(reverb::REVERB_DEFAULT_PORT);
-            managed_wire_env(&state, &request, "reverb.wire_env", reverb::reverb_env_writes(port))
-                .await
+            managed_wire_env(
+                &state,
+                &request,
+                "reverb.wire_env",
+                reverb::reverb_env_writes(port),
+                None,
+            )
+            .await
         }
         "share.start" => {
             let _share_lock = state.share.lock().await;

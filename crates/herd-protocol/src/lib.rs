@@ -44,10 +44,15 @@ use serde_json::Value;
 /// (`reverb.status`/`reverb.start`/`reverb.stop`/
 /// `reverb.wire_env`, Laravel Reverb on loopback with an
 /// auto-shifted port, plus the `projects.list` `reverb`
-/// field); see BSD:
+/// field), and 1.21 -> 1.22 for the managed MongoDB
+/// methods (`mongo.install`/`mongo.uninstall`/
+/// `mongo.start`/`mongo.stop`/`mongo.status`/
+/// `mongo.config`/`mongo.wire_env`, MongoDB Community on
+/// loopback 27017 without auth, wire writes
+/// `MONGODB_URI` only); see BSD:
 /// method or field changes must raise the protocol version, not
 /// just the app version.
-pub const PROTOCOL_VERSION: &str = "1.21";
+pub const PROTOCOL_VERSION: &str = "1.22";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {

@@ -143,6 +143,16 @@
   interface ManagedConfig {
     env: string[];
   }
+  // `mongo.status` (protocol 1.22). No secret: loopback,
+  // no auth, so the URI shows without a reveal step.
+  interface MongoStatus {
+    installed: boolean;
+    running: boolean;
+    port: number;
+    uri: string;
+    version: string;
+    install_hint: string;
+  }
   // `db.admin_status` / `db.admin_config` (protocol 1.20).
   interface DbAdminDatabase {
     name: string;
@@ -506,6 +516,10 @@
   // DB Admin card in Services (protocol 1.20). The password
   // loads only on explicit reveal, cleared on disconnect
   // and on tab switch away from Services.
+  // MongoDB card in Services (protocol 1.22).
+  let mongoStatus = $state<MongoStatus | null>(null);
+  let mongoDeleteData = $state(false);
+  let mongoGen = 0;
   let dbAdminStatus = $state<DbAdminStatus | null>(null);
   let dbAdminConfig = $state<DbAdminConfig | null>(null);
   let dbAdminDeleteData = $state(false);
@@ -732,7 +746,7 @@
     if (page === 'Mail') void loadMail();
     if (page === 'Search') void loadSearch();
     if (page === 'Storage') void loadStorage();
-    if (page === 'Services') void loadDbAdmin();
+    if (page === 'Services') { void loadDbAdmin(); void loadMongo(); }
     if (page !== 'Search') searchConfig = null;
     if (page !== 'Storage') storageConfig = null;
     if (page !== 'Services') dbAdminConfig = null;
@@ -816,6 +830,8 @@
     dbAdminStatus = null;
     dbAdminConfig = null;
     dbAdminGen++;
+    mongoStatus = null;
+    mongoGen++;
     shareStatus = null;
     shareShares = [];
     shareTokenInput = '';
@@ -1918,6 +1934,57 @@
     }
   }
 
+  async function loadMongo() {
+    const gen = ++mongoGen;
+    try {
+      const status = await invoke<MongoStatus>('mongo_status');
+      if (gen !== mongoGen) return;
+      mongoStatus = status;
+    } catch (e) {
+      if (gen !== mongoGen) return;
+      error = fail(e);
+    }
+  }
+
+  async function doMongoUninstall() {
+    if (busy) return;
+    if (
+      !(await askConfirm(
+        mongoDeleteData
+          ? 'Uninstall MongoDB and delete all stored data? This cannot be undone.'
+          : 'Uninstall MongoDB? Stored data is kept.',
+      )) || busy
+    )
+      return;
+    await doManaged(
+      'mongo-uninstall',
+      'mongo_uninstall',
+      { delete_data: mongoDeleteData },
+      'MongoDB uninstalled.',
+      loadMongo,
+    );
+  }
+
+  async function doMongoWireEnv() {
+    if (busy) return;
+    busy = 'mongo-wire-env';
+    error = '';
+    notice = '';
+    try {
+      const res = await invoke<{ path: string; keys: string[]; backup: string | null; hint?: string }>(
+        'mongo_wire_env',
+        { path: wirePath },
+      );
+      wireResult = res;
+      notice = `Wired ${res.keys.length} MongoDB key(s) into ${res.path}. DB_CONNECTION was not touched.`;
+      await loadMongo();
+    } catch (e) {
+      error = fail(e);
+    } finally {
+      busy = '';
+    }
+  }
+
   async function doDbAdminReveal() {
     if (busy) return;
     busy = 'db-admin-config';
@@ -2940,6 +3007,42 @@
             {:else}
               <p class="panel-sub">The generated password is hidden. Reveal loads it from the daemon.</p>
               <button class="btn-small" onclick={() => void doDbAdminReveal()} aria-disabled={busy === 'db-admin-config'}>{busy === 'db-admin-config' ? 'Loading…' : 'Reveal'}</button>
+            {/if}
+          </div>
+        </div>
+        <div class="section-head"><h3><span class="sec-num">03</span>MongoDB</h3><span style="display: flex; align-items: center; gap: 12px;"><button class="btn-small" onclick={() => void loadMongo()} disabled={!connected}>Refresh</button></span></div>
+        <div class="panel">
+          <div class="panel-head"><h3>MongoDB</h3><span class="panel-side">{mongoStatus ? (mongoStatus.running ? 'RUNNING' : mongoStatus.installed ? 'INSTALLED, STOPPED' : 'NOT INSTALLED') : 'UNKNOWN'}</span></div>
+          {#if mongoStatus}
+            <div class="kv-row"><span class="kv-key">URI</span><span class="kv-val mono">{mongoStatus.uri}</span></div>
+            <div class="kv-row"><span class="kv-key">Version</span><span class="kv-val mono">{mongoStatus.version}</span></div>
+            <div class="kv-row"><span class="kv-key">Auth</span><span class="kv-val">none, loopback only (127.0.0.1:{mongoStatus.port})</span></div>
+          {:else}
+            <p class="panel-sub">MongoDB status unknown. Open the Services tab to load it.</p>
+          {/if}
+          <div style="margin-top: 16px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+            {#if mongoStatus?.running}
+              <button class="btn-small" onclick={() => void doManaged('mongo-stop', 'mongo_stop', undefined, 'MongoDB stopped.', loadMongo)} aria-disabled={busy === 'mongo-stop'}>{busy === 'mongo-stop' ? 'Stopping…' : 'Stop'}</button>
+            {:else}
+              <button class="btn-small" onclick={() => void doManaged('mongo-start', 'mongo_start', undefined, 'MongoDB started.', loadMongo)} aria-disabled={busy === 'mongo-start'}>{busy === 'mongo-start' ? 'Starting…' : 'Start'}</button>
+            {/if}
+            {#if !mongoStatus?.installed}
+              <button class="btn-small" onclick={() => void doManaged('mongo-install', 'mongo_install', undefined, 'MongoDB installed.', loadMongo)} aria-disabled={busy === 'mongo-install'}>{busy === 'mongo-install' ? 'Installing…' : 'Install'}</button>
+            {/if}
+            <button class="btn-small" onclick={() => void doMongoUninstall()} aria-disabled={busy === 'mongo-uninstall'}>{busy === 'mongo-uninstall' ? 'Uninstalling…' : 'Uninstall'}</button>
+            <label style="display: flex; gap: 6px; align-items: center; font-size: 12px;"><input type="checkbox" bind:checked={mongoDeleteData} /> Delete data on uninstall</label>
+          </div>
+          <p class="panel-sub" style="margin-top: 10px; margin-bottom: 0;">MongoDB Community runs locally for development. Install downloads the pinned archive (about 92 MB on Linux and macOS, about 925 MB on Windows). The license is SSPL, not OSI open source. The WiredTiger cache is capped at 0.25 GB.</p>
+          <div class="forms-panel" style="margin-top: 16px;">
+            <h4>Wire into a project</h4>
+            <p>Write MONGODB_URI into a Laravel project's .env. Only that key is touched; DB_CONNECTION stays your choice and a backup is taken before the first change. The project still needs the laravel/mongodb package.</p>
+            <div class="form-row">
+              <span class="row-label">PATH</span>
+              <input type="text" placeholder="Project path" bind:value={wirePath} aria-label="Project path to wire MongoDB settings into" />
+              <button class="btn-small" onclick={() => void doMongoWireEnv()} disabled={busy === 'mongo-wire-env' || !connected || !wirePath}>{busy === 'mongo-wire-env' ? 'Wiring…' : 'Wire'}</button>
+            </div>
+            {#if wireResult}
+              <p class="panel-sub">Wired {wireResult.keys.length} key(s) into {wireResult.path}. Backup: {wireResult.backup ?? 'none (no previous backup)'}.</p>
             {/if}
           </div>
         </div>
